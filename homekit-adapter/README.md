@@ -136,15 +136,28 @@ These are private IPC guarantees; the independent HDS transport bounds are descr
 
 ## Recording and encrypted HDS
 
-Python owns independent recording/warm leases, the bounded prebuffer and native
-H.264/AAC fMP4 workers. The child requests one scoped init/fragment at a time;
-exact READY metadata authorizes the bounded bulk transfer before OPEN. One
-fragment of lookahead marks the real final fragment as EOS. Trusted Ring incident
-time defines pre-roll; a delayed controller request cannot relabel later footage
-as pre-event history. Quiet completion includes two seconds of tail; a150second
-natural cutoff precedes the180second absolute job limit. Missing history/events
-fail closed. Ordinary quality changes apply to the next job; privacy/audio-off
-changes immediately fence affected delivery. Audio-off MP4 has no audio track.
+Python owns event-scoped recording leases and the native H.264/AAC fMP4
+workers. The server requires a fresh eligible Ring trigger and a matching
+HomeKit request. No saved preference, notification or format update starts an
+idle stream. A cold source can miss the beginning of an event. Live View is
+independent of recording.
+
+The adapter requests one initialization packet or fragment at a time. Exact
+READY metadata authorizes the bounded bulk transfer before OPEN. A fragment's
+optional `is_last` field comes from the native muxer's final drain. Current
+senders deliver each complete fragment immediately. Older senders require
+lookahead. A missing terminal fragment is a failed transfer.
+
+Recording ends after 30 seconds of quiet plus two seconds of tail, a different
+incident, cancellation, a policy change or an earlier failure. The server
+requests a finish at 150 seconds with a hard job limit of 180 seconds. A new
+quality choice applies to the next job. Privacy and microphone revocations
+fence affected delivery immediately. Audio-off MP4 has no audio track.
+
+The read-only `recording_transport` notice carries a scoped job ID and a final
+HDS acknowledgment or close reason. It cannot acquire or cancel a source. A
+late receipt cannot update the next job. Only playback of a real timeline
+entry verifies recording in Apple Home.
 
 The shared policy preserves independent live and recording permissions.
 HomeKitCameraActive disables all camera media. A unique transport AbortSignal

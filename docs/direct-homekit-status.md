@@ -23,7 +23,7 @@ their historical validation boundaries. See [managed releases](managed-releases.
 
 **Current recording policy.** The S11–S12 recording work below describes the
 transport and media experiments. The current policy allows one recording
-attempt per fresh authorized incident, only when Apple Home requests a matching
+attempt per distinct fresh authorized trigger, only when Apple Home requests a matching
 recording for that camera. Startup, saved preferences, status reads and Ring
 events alone open no recording streams. There is no idle recording source or
 guaranteed pre-event history. Apple Home acceptance of a post-trigger clip
@@ -507,8 +507,10 @@ Recording delegates now consume bounded Python init/fragment output over scoped
 private RPC/bulk IPC. Frozen codec choices survive ordinary quality changes;
 active/audio-off/source/privacy changes fence delivery. HDS cancellation uses its
 unique AbortSignal, and numeric stream IDs alone never authorize local cleanup.
-One-fragment lookahead delivers the whole final tail with truthful EOS. Wrong or
-early ACKs are ignored; missing ACKs retire the physical connection as well as
+The muxer marks its last drained fragment so complete fragments can leave
+immediately. Older senders without that field still need one fragment of
+lookahead. The adapter reports a final acknowledgment or close reason under the
+private job identity. Wrong or early ACKs are ignored. Missing ACKs retire the physical connection as well as
 the logical stream. Full-queue CLOSE and failed initial OPEN still run their
 synchronous cancellation fences. Multi-chunk initialization retains its data type.
 
@@ -521,7 +523,10 @@ legacy HAP messages retain their format under the same writer/serializer bounds.
 
 Recording permission defaults off. Each selected camera needs video capability,
 owner permission, active Apple Home recording, a selected format and current
-privacy authorization. A fresh Ring incident creates one short-lived permission.
+privacy authorization. A new eligible trigger can create one permission for at
+most 12 seconds, including time already spent in transit. A distinct trigger
+can replace an unused one even while motion remains asserted. Replays, older
+observations, recovered state and configuration changes cannot rearm it.
 Only a matching Apple Home request can consume it. Halo checks scope, incident,
 format and permissions again and spends the grant before source acquisition.
 A failed or canceled acquisition cannot reuse the same grant. A change in power
@@ -533,9 +538,13 @@ reports zero capacity and zero reservations. See the [status labels](web-interfa
 One recording job can run per camera. Pending cleanup stays owned. Shared bulk
 transport stays bounded and waits briefly for capacity.
 
-Ring incident time defines the event boundary. Halo cannot supply footage it
-never captured. Trusted incident quiet completion includes two seconds of
-tail. A 150-second natural finish precedes the 180-second hard lifetime.
+The accepted trigger anchors the first-media delays. Additional signals in
+that incident extend its 30-second quiet period without changing the anchor
+or reserving a second stream. A new incident can be admitted after the
+previous one releases its source, within the new trigger's original window.
+Quiet completion includes two seconds of tail. A 150-second finish request
+precedes the 180-second hard lifetime. This is independent of any clip
+duration configured in Ring. Halo cannot supply footage it never captured.
 Native finish freezes admitted input and drains the
 final MP4 fragment. Selected keyframe intervals are honored by both eligible copy
 and native adaptation. AAC-LC is mono VBR16/24/48kHz; audio-off init omits audio.

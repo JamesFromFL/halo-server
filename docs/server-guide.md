@@ -288,6 +288,13 @@ startup. Whether Apple Home will accept clips without pre-event footage still
 needs hardware verification. Check the timeline and play the clip to verify
 picture and sound.
 
+Halo accepts a matching Home request for up to 12 seconds from a fresh trigger.
+A later distinct signal can extend the current event. Halo normally allows 30
+seconds of quiet and two seconds of tail, then finishes the clip. The server
+requests a finish after 150 seconds at the latest and enforces a 180-second
+absolute limit. Apple Home can end the transfer earlier. The Ring app’s clip
+duration does not determine the length of a HomeKit recording.
+
 **Waiting for Apple Home format** means the Home hub has yet to select a
 recording format. **Waiting for event** means the camera is eligible for a new
 event. Neither status confirms a saved clip. See [recording status details](web-interface.md#event-recording).

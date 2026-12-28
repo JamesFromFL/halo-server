@@ -201,8 +201,22 @@ or guaranteed pre-event footage. A clip can miss the start of the event.
 | Waiting for event | Halo can accept a new eligible event. A matching request is still required. |
 | Unknown | Refresh camera details to get a current, recognized status. |
 
+Expand **Recording activity** to see which steps Halo observed for this
+camera. Refresh the camera details for an updated view. The panel shows the
+last time and outcome of each observed stage during this service run. It
+keeps no pictures, audio, pairing codes or event payloads.
+
+- A restored format came from saved settings. It cannot confirm a new write by the hub.
+- An offered event allows one matching request. It does not start a stream.
+- First video and audio measure how long Halo waited for usable source samples
+  after the Ring trigger. A missing measurement means there is no observation.
+- A sent fragment reached the adapter. Acknowledgment means the Home hub
+  acknowledged the final transfer. Apple Home still decides whether to save it.
+- A cleanup failure leaves release unconfirmed. Stop testing and verify that
+  all source sessions have ended before another attempt.
+
 HomeKit Secure Video is experimental. Check the Apple Home timeline and play
-the clip to confirm delivery.
+the clip with sound to confirm delivery.
 
 ### Camera privacy
 
