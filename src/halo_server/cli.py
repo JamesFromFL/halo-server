@@ -117,9 +117,17 @@ def build_parser() -> argparse.ArgumentParser:
     selection = commands.add_parser("select", help="Replace the explicit selected camera set")
     selection.add_argument("camera_ids", nargs="*")
     selection.add_argument("--none", action="store_true", help="Explicitly deselect every camera")
-    warm = commands.add_parser("warm", help="Opt a selected camera into warm recording")
-    warm.add_argument("camera_id")
-    warm.add_argument("state", choices=("on", "off"))
+    recording = commands.add_parser(
+        "recording",
+        aliases=["warm"],
+        help="Allow or block HomeKit event recording for a selected camera",
+        description=(
+            "Allow or block event recording. Halo requires a new Ring event and a matching "
+            "Apple Home request before opening a recording stream. No idle capture."
+        ),
+    )
+    recording.add_argument("camera_id")
+    recording.add_argument("state", choices=("on", "off"))
     pairing = commands.add_parser("pairing", help="Inspect or explicitly reveal/reset setup data")
     pairing_commands = pairing.add_subparsers(dest="pairing_command", required=True)
     pairing_commands.add_parser("list")
@@ -478,7 +486,7 @@ async def _homekit_command(client, args: argparse.Namespace):
         return await client.homekit_select(
             page["profile_id"], page["account_generation"], args.camera_ids, page["revision"]
         )
-    if args.homekit_command == "warm":
+    if args.homekit_command in {"recording", "warm"}:
         page = await client.homekit_recording_cameras()
         _camera_row(page, args.camera_id)
         return await client.homekit_recording_warm(

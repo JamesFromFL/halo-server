@@ -741,7 +741,11 @@ class HaloService:
         if method == "plugin_list":
             _require_only(params, set())
             return self._plugin_status()
-        if method in {"homekit_recording_list", "homekit_recording_warm"}:
+        if method in {
+            "homekit_recording_list",
+            "homekit_recording_permission",
+            "homekit_recording_warm",
+        }:
             bridge = self._homekit_bridge
             if bridge is None:
                 raise AdminProtocolError(

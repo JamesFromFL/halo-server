@@ -21,6 +21,14 @@ Real Apple/Ring qualification remains S15; the per-slice descriptions below reta
 their historical validation boundaries. See [managed releases](managed-releases.md),
 [activation](managed-release-activation.md), and [acceptance](homekit-acceptance.md).
 
+**Current recording policy.** The S11–S12 recording work below describes the
+transport and media experiments. The current policy allows one recording
+attempt per fresh authorized incident, only when Apple Home requests a matching
+recording for that camera. Startup, saved preferences, status reads and Ring
+events alone open no recording streams. There is no idle recording source or
+guaranteed pre-event history. Apple Home acceptance of a post-trigger clip
+remains unverified. See the [one-camera recording check](homekit-acceptance.md#hksv-event-recording).
+
 The current source dependency is HAP 2.3.0-halo.1 as of 2026-11-02. It retains
 Halo's transport and storage guarantees while incorporating upstream native
 pairing crypto and input validation; see the [dependency qualification](../homekit-adapter/vendor/README.md).
@@ -197,7 +205,7 @@ retaining ownership after the parent descriptor closes. This path is qualified
 for Linux `/proc/self/fd`; native support elsewhere remains unqualified. These
 checks do not add crash durability to HAP's own persistence.
 
-Motion is published from source facts before media warming, with an independent
+Motion is published independently of media capture, with a separate
 finite deadline. A doorbell does not invent motion, and unseen SDK press updates
 do not become fresh edges. Event synchronization restores state and cursor without
 replaying button presses. Full source/privacy scope, boot, source health and expiry
@@ -332,7 +340,7 @@ before lookup, after download/conversion and at final HAP delivery. Periodic and
 unknown HAP reasons use Ring's cached-image GET path; event and explicit requests
 may request a fresh image. The SDK can fall back to a cached image, so capture time
 stays unknown. Retrieval TTL is never described as camera capture freshness. No
-new capture lease or automatic battery warming is needed for tiles. Optional
+new streaming lease is needed for tiles. Optional
 recent-video frame extraction is deferred.
 
 A strict finite JPEG marker/table/scan inspector checks bytes, dimensions, scans,
@@ -392,10 +400,10 @@ can be claimed. No private-socket monkeypatch or library fork has been adopted.
 S07 validates HAP private paths, corruption and key consistency before library
 reads. Verified power-loss durability still requires S14 work: released HAP writes
 use rename without fsync. Native muxing must prove real timestamps, keyframe fragments and
-cancellation before choosing an alternative backend. Full HKSV requires actual
-decodable pre-roll and supported output formats; cold event capture cannot promise
-that. Battery capture will not become continuously warm without an explicit policy
-decision. Conditional HEVC/modern HomeKit slices S16–S19 remain separately gated.
+cancellation before choosing an alternative backend. A cold source cannot
+provide footage from before it opened. Test whether Apple Home accepts the
+available post-trigger media without inventing earlier timestamps. Conditional
+HEVC/modern HomeKit slices S16–S19 remain separately gated.
 
 ## Verification boundary
 
@@ -415,28 +423,23 @@ are audited separately, with no exceptions.
 ## S11 recording capture and native fragmented MP4
 
 Recording has its own scoped handle and recording/audio permissions, separate
-from live viewing. One active recording and one explicitly authorized warm
-collector per camera share the existing upstream; each purpose allows two
-globally. Lease renewal has finite absolute limits. Failed cleanup stays charged.
+from live viewing. Recording jobs have a finite lifetime and failed cleanup
+stays charged against capacity.
 Public plugin v2/v3 TTL objects retain their original five fields. Ring notifications never acquire a compatibility
 lease, including in dual mode. A compatibility client must request its own
 stream. HomeKit recording has separate permission and event checks.
 
-An authorized collector retains bounded real video/original-Opus history and
+During an authorized recording, the job retains bounded video/Opus history and
 frozen SPS/PPS independently of rolling packet eviction. Actual capture/config
 epochs, receipt and source timestamps, pressure and gaps fence old history.
 Recording permission changes establish receipt floors so earlier live footage
 cannot be replayed under newly enabled recording authority. Audio-off recordings
-have no audio track. Warm history requires explicit trusted owner opt-in,
-positive mains evidence and current recording permission; a false battery flag
-is insufficient evidence. Production warm capture is not enabled in S11.
+have no audio track.
 
-Strict recording admission requires at least four seconds of actual pre-event
-history at the frozen event boundary. Waiting after the event cannot invent
-pre-roll. Cold capture can be used only through an explicit internal experimental
-reduced-history choice, with truthful coverage/status. The original two-second
-live Opus lane remains unchanged. A recording's independent source lease survives
-closing its warm collector.
+The original S11 strict mode checked for four seconds of real history at the
+event boundary. A cold start cannot supply those seconds by waiting longer.
+The event-only path uses available decodable media and records any coverage
+shortfall. The live Opus lane remains independent.
 
 The fixed PyAV worker copies compatible, proven no-reorder H.264 or performs
 bounded native adaptation, and converts original Opus to AAC-LC when recording
@@ -494,18 +497,24 @@ physical owners release only on actual close, including failed-close retries.
 Node server admission bounds connections before HDS object creation. Generic
 legacy HAP messages retain their format under the same writer/serializer bounds.
 
-Warm recording defaults off and requires trusted owner opt-in, selected current
-scope, video capability, saved HomeKit settings and actual four-second decodable
-history. Battery-capable and unrecognized power/model classifications are supported.
-The former two-camera policy was removed: each selected camera can have one warm
-source and one active recording job. Failed cleanup remains owned and finite warm
-rollover honestly re-enters buffering. Shared bulk transport stays bounded and waits
-briefly for capacity instead of immediately dropping another camera's clip.
+Recording permission defaults off. Each selected camera needs video capability,
+owner permission, active Apple Home recording, a selected format and current
+privacy authorization. A fresh Ring incident creates one short-lived permission.
+Only a matching Apple Home request can consume it. Halo checks scope, incident,
+format and permissions again and spends the grant before source acquisition.
+A failed or canceled acquisition cannot reuse the same grant. A change in power
+source or an unrecognized camera model alone does not exclude a camera.
 
-Ring incident time, never a child-provided timestamp or delayed OPEN time, defines
-pre-event history. Missing pre-event history is rejected. Trusted incident quiet
-completion includes two seconds of tail; a150second natural finish precedes the
-180second hard lifetime. Native finish freezes admitted input and drains the
+The administration fields `owner_warm` and `warm_state` retain their names for
+compatibility. They expose event permission and readiness. The old warm budget
+reports zero capacity and zero reservations. See the [status labels](web-interface.md#event-recording).
+One recording job can run per camera. Pending cleanup stays owned. Shared bulk
+transport stays bounded and waits briefly for capacity.
+
+Ring incident time defines the event boundary. Halo cannot supply footage it
+never captured. Trusted incident quiet completion includes two seconds of
+tail. A 150-second natural finish precedes the 180-second hard lifetime.
+Native finish freezes admitted input and drains the
 final MP4 fragment. Selected keyframe intervals are honored by both eligible copy
 and native adaptation. AAC-LC is mono VBR16/24/48kHz; audio-off init omits audio.
 

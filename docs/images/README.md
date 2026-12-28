@@ -1,10 +1,10 @@
 # Halo Server screenshots
 
 These images show the unmodified production web interface bundled in this repository.
-They were captured with Chromium on 2026-11-15 using synthetic names, device observations,
-and configuration. They are examples of the interface, not evidence of a live installation
-or physical device behavior. No real account, camera imagery, pairing code, credential,
-or private network address is present.
+Chromium captured the camera settings view during the event recording update and
+the other views on 2026-11-15. All names, device observations and configuration
+are synthetic. No real account, camera imagery, pairing code, credential or private
+network address is present.
 
 The capture fixture serves the static bundle on loopback and supplies read-only sample
 API responses. It rejects every non-GET request and blocks browser requests to other

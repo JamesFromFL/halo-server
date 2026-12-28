@@ -9,7 +9,7 @@
     tri,
   } from '../lib/model.ts';
   import { cameraDetailTarget, noncameraDevice } from '../lib/noncamera.ts';
-  import { recordingEligibility, recordingReadiness, recordingSources } from '../lib/recording.ts';
+  import { recordingEligibility, recordingReadiness } from '../lib/recording.ts';
   import { cameraControl } from '../lib/camera-light.ts';
   import {
     cameraPrivacy,
@@ -64,7 +64,7 @@
   let error = $state('');
   let loading = $state(false);
   let busy = $state(false);
-  let confirmation = $state<'reset' | 'siren' | 'warm' | 'privacy' | null>(null);
+  let confirmation = $state<'reset' | 'siren' | 'recording' | 'privacy' | null>(null);
   let operation = $state<Operation | null>(null);
   let controlOperation = $state('');
   let serial = 0;
@@ -90,9 +90,14 @@
       pair.pairing_revision != null &&
       !pair.pending_reset,
   );
-  const warm = $derived(recording?.cameras.find((d) => d.camera_id === device?.camera_id));
+  const permission = $derived(recording?.cameras.find((d) => d.camera_id === device?.camera_id));
   const eligibility = $derived(
-    recordingEligibility(fresh, device?.homekit.selected === true, recording?.available, warm),
+    recordingEligibility(
+      fresh,
+      device?.homekit.selected === true,
+      recording?.available,
+      permission,
+    ),
   );
   const batteryCapable = $derived(device?.capabilities.includes('battery') === true);
   const control = $derived(cameraControl(controls, device));
@@ -292,15 +297,15 @@
       id,
     );
   }
-  async function setWarm(enabled: boolean) {
+  async function setRecordingPermission(enabled: boolean) {
     if (!device || !recording || disabled || (enabled && !eligibility.eligible)) return;
-    if (enabled && confirmation !== 'warm') {
-      confirmation = 'warm';
+    if (enabled && confirmation !== 'recording') {
+      confirmation = 'recording';
       return;
     }
     const id = operationId();
     await mutate(
-      'recording/warm',
+      enabled ? 'recording/permission' : 'recording/warm',
       {
         profile_id: recording.profile_id,
         account_generation: recording.account_generation,
@@ -583,46 +588,45 @@
   </div>
   {#if privacyCamera?.reason}<p class="inline-note">{privacyReason(privacyCamera.reason)}</p>{/if}
   <p class="inline-note">
-    Following Ring privacy blocks background capture and snapshots when motion recording is off;
-    manual Live View is checked separately. Source access does not mean a stream or recording is
-    active. Halo cannot override restrictions enforced by Ring or change Ring cloud recording. Ring
-    mode changes take effect after the next source refresh. Following Ring privacy blocks source
-    access while that information is stale or unknown. These permissions were reported at the last
-    camera details refresh; refresh the details to check for changes.
+    Following Ring privacy blocks event recording and snapshots when motion recording is off. Manual
+    Live View is checked separately. Source access does not mean a stream or recording is active.
+    Halo cannot override restrictions enforced by Ring or change Ring cloud recording. Ring mode
+    changes take effect after the next source refresh. Following Ring privacy blocks source access
+    while that information is stale or unknown. These permissions were reported at the last camera
+    details refresh; refresh the details to check for changes.
   </p>
   <h3>Recording</h3>
   <div class="group">
-    <Row
-      title="Recording sources"
-      subtitle="Reported at the last device refresh. Includes starting sources and cleanup still in progress. Server and network capacity still apply."
-      ><span>{recordingSources(fresh, recording?.warm_budget)}</span></Row
-    >
     <Row title="Recording eligibility" subtitle={eligibility.detail}
       ><span>{eligibility.label}</span></Row
     >
     <Row
-      title="Enable HomeKit Secure Video support"
-      subtitle="Makes recording available to Apple Home. May keep a continuous Ring source for pre-event footage when recording is requested."
+      title="Allow HomeKit event recording"
+      subtitle="Halo opens a recording stream only after a new Ring event and a matching Apple Home request. No idle capture."
       ><input
         type="checkbox"
         role="switch"
-        aria-label="Enable HomeKit Secure Video support"
-        checked={warm?.owner_warm === true}
-        disabled={disabled || !warm || (warm.owner_warm !== true && !eligibility.eligible)}
+        aria-label="Allow HomeKit event recording"
+        checked={permission?.owner_warm === true}
+        disabled={disabled ||
+          !permission ||
+          (permission.owner_warm !== true && !eligibility.eligible)}
         onchange={(event) => {
-          event.currentTarget.checked = warm?.owner_warm === true;
-          void setWarm(warm?.owner_warm !== true);
+          event.currentTarget.checked = permission?.owner_warm === true;
+          void setRecordingPermission(permission?.owner_warm !== true);
         }}
       /></Row
     >
     <Row
-      title="Pre-event source"
-      subtitle="Reported at the last device refresh. Buffer readiness does not confirm that Apple Home saved an event."
-      ><span>{recordingReadiness(fresh, warm?.warm_state)}</span></Row
+      title="Recording status"
+      subtitle="As of the last refresh. Check the Apple Home timeline to confirm a clip was saved and plays."
+      ><span
+        >{recordingReadiness(fresh && recording?.available === true, permission?.warm_state)}</span
+      ></Row
     >
     <Row
       title="Apple Home recording"
-      subtitle="Choose recording options in Apple Home after enabling HomeKit Secure Video support here."
+      subtitle="Choose when to record and whether to include audio in Apple Home."
       ><span>{fresh ? tri(device.homekit.recording_active, 'Enabled', 'Disabled') : 'Unknown'}</span
       ></Row
     >
@@ -704,23 +708,24 @@
       >
     </div></Confirm
   >
-{:else if confirmation === 'warm'}<Confirm
-    title="Enable HomeKit Secure Video support?"
+{:else if confirmation === 'recording'}<Confirm
+    title="Allow HomeKit event recording?"
     onclose={() => (confirmation = null)}
     ><p>
-      This makes recording available to Apple Home for this camera. It may keep the camera connected
-      to Ring continuously for pre-event footage when recording is requested. Choose whether to
-      record and include audio separately in Apple Home.
+      HomeKit Secure Video is experimental. This permission applies only to this camera. Halo waits
+      for a new Ring event and a matching Apple Home request before opening a recording stream.
     </p>
     <p>
-      {batteryCapable
-        ? 'This camera supports battery power. Continuous use can drain its battery more quickly, including with wired or solar assistance.'
-        : 'For battery-powered cameras, continuous use can drain the battery more quickly, including with wired or solar assistance.'}
+      Halo keeps no idle stream. Clips may miss the start of an event. Choose recording and audio
+      separately in Apple Home.
     </p>
+    {#if batteryCapable}
+      <p>This camera supports battery power. Frequent events can use more battery.</p>
+    {/if}
     <div class="actions end">
       <button onclick={() => (confirmation = null)}>Cancel</button><button
         class="primary"
-        onclick={() => setWarm(true)}>Enable HKSV support</button
+        onclick={() => setRecordingPermission(true)}>Allow recording</button
       >
     </div></Confirm
   >{/if}

@@ -161,7 +161,9 @@ class OwnerClient(FakeAdminClient):
     async def homekit_recording_warm(self, *args):
         self.calls.append(("warm", *args))
         self.recording["revision"] += 1
-        self.recording["cameras"][0]["owner_warm"] = args[-1]
+        self.recording["cameras"][0].update(
+            owner_warm=args[-1], warm_state="waiting_for_event" if args[-1] else "disabled"
+        )
         return {"saved": True, "revision": self.recording["revision"]}
 
     async def homekit_pairing_reveal(self, page, row):
@@ -223,9 +225,20 @@ async def test_recording_allows_battery_and_unknown_models_without_count_cap():
         panel = app.query_one(HomeKitPanel)
         assert not panel.query_one("#homekit-warm-on", Button).disabled
         summary = str(panel.query_one("#homekit-recording-summary", Static).render())
-        assert "7 sources reserved; no configured camera cap" in summary
+        assert "Event recording: Disabled" in summary
+        assert "reserved" not in summary
         await panel._action("homekit-warm-on")
         assert ("warm", PROFILE, 2, "42", 5, True) in client.calls
+        table = panel.query_one("#homekit-cameras", DataTable)
+        assert str(table.get_row_at(0)[6]) == "Waiting for event"
+        for state, expected in (
+            ("waiting_for_format", "Waiting for Apple Home format"),
+            ("unavailable", "Unavailable"),
+            ("ready", "Unknown"),
+        ):
+            client.recording["cameras"][0]["warm_state"] = state
+            await panel.refresh_owner()
+            assert str(table.get_row_at(0)[6]) == expected
         await panel._action("homekit-warm-off")
         assert ("warm", PROFILE, 2, "42", 6, False) in client.calls
 

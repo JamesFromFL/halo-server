@@ -269,23 +269,30 @@ inclusion even with auto-import, avoiding unexpected duplicate lighting controls
 
 ## Recording and privacy
 
-In **Devices → camera → Recording**, enable **HomeKit Secure Video support**, then
-choose recording/audio/Home-Away behavior in Apple Home. Halo's switch prepares
-the source; it does not grant Apple's recording permission or create a clip.
+**HomeKit Secure Video (HKSV) is experimental.** In **Devices → camera → Recording**,
+turn on **Allow HomeKit event recording** for each camera you choose. Set recording,
+audio and Home/Away preferences separately in Apple Home. You can also set Halo's
+permission from the terminal.
 
 ```sh
-halo-server homekit warm CAMERA_ID on
-halo-server homekit warm CAMERA_ID off
+halo-server homekit recording CAMERA_ID on
+halo-server homekit recording CAMERA_ID off
 ```
 
-Every selected video-capable camera is eligible, including battery cameras and
-unknown power classifications. Halo has no separate two-camera recording cap;
-CPU, network, Ring delivery, bounded workers and Apple account limits still
-constrain practical capacity. Pre-event capture can keep a stream open, illuminate
-the camera's access indicator and consume battery. A cold/reconnecting source
-cannot supply footage it never retained. Verify clips/audio in Apple Home.
+Any selected video-capable camera is eligible, including battery-powered and
+unrecognized models. Permission alone opens no stream. Halo needs a fresh,
+authorized Ring event and a matching request from Apple Home for that camera.
+It keeps no idle recording stream or continuous pre-event buffer. A clip can
+miss the beginning of an event while Halo waits for the request and camera
+startup. Whether Apple Home will accept clips without pre-event footage still
+needs hardware verification. Check the timeline and play the clip to verify
+picture and sound.
 
-Halo follows Ring privacy by default, checking Live View, background capture and
+**Waiting for Apple Home format** means the Home hub has yet to select a
+recording format. **Waiting for event** means the camera is eligible for a new
+event. Neither status confirms a saved clip. See [recording status details](web-interface.md#event-recording).
+
+Halo follows Ring privacy by default, checking Live View, event recording and
 microphone permissions separately. Missing/stale permissions block affected access.
 **HomeKit-managed privacy** is an explicit, password-confirmed per-camera choice:
 allow Live View/motion detection in the Ring modes you need, then configure privacy
@@ -301,10 +308,31 @@ HomeKit negotiates quality: the classic live catalogue advertises H.264 up to
 media is preserved; format/bitrate/timing mismatches can require conversion.
 Live audio is mono Opus; HKSV uses H.264/AAC fragmented MP4.
 
-Halo is not a continuous local DVR. Live/event leases have a ten-minute absolute
-lifetime, intercom five minutes and snapshot leases thirty seconds. Recording
-has separate job/history ownership. Expired live consumers reconnect; opted-in
-pre-event capture is a distinct choice. RTSP lease URLs are not permanent mounts.
+Update the daemon and console together. If the daemon is older, a new client
+will refuse to enable recording. It can still turn the previous setting off.
+Managed releases that migrate recording settings require a reader 17 recovery
+build. Keep a compatible recovery build available before upgrading.
+
+### Camera session limits
+
+A recording request must arrive within 12 seconds of a fresh event and before
+its source expiry. Each incident allows one request. A failed start consumes
+that permission. The recording lease ends within three minutes. Live View
+ends within ten minutes, intercom within five minutes and snapshot leases
+within thirty seconds. RTSP lease URLs are temporary.
+
+Halo allows up to three attempts for a single demand, including the initial
+attempt. Within a running service, the limits below include failed starts.
+A camera awaiting confirmation that its previous stream closed cannot reopen.
+
+| Rolling limit | Per camera | Across all cameras |
+| --- | --- | --- |
+| Starts per minute | 6 | 24 |
+| Source time per hour | 20 minutes | 120 camera-minutes |
+
+Simultaneous cameras each count toward total time. Halo reserves time while
+a source is active and returns unused time after cleanup. Limits never trigger
+an automatic restart when time becomes available.
 
 ## Devices and controls
 
@@ -435,7 +463,7 @@ URLs, account email and private home paths. Review other attachments separately.
 | Selected camera absent | Mode, codec/adapter readiness, publication; selection is not pairing |
 | Code reveal unavailable | Already-paired cameras need no new code; unknown status needs refresh/healthy adapter |
 | Preview/live failure | Source, privacy, push health and HomeKit network path |
-| No HKSV clips | Halo opt-in, Apple settings/account/hub, retained history and events |
+| No HKSV clips | Halo permission, privacy, Apple settings/account/hub, format selection, fresh event and matching recording request |
 | Out-of-date sensor | Monitoring, hub/location connectivity and freshness |
 | Control unavailable | Opt-in, owner role, fresh state and keypad lock |
 | Uncertain command | Inspect current state/existing operation instead of repeating it |

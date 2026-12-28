@@ -45,9 +45,10 @@ live video, camera audio, two-way talk, snapshots, motion, and doorbell events
 into Apple Home. Each camera pairs as its own accessory, ready to place in the
 right room and use with your Home automations.
 
-Enable **HomeKit Secure Video** support for the cameras you choose, then set
-streaming, recording, and recording-audio preferences in Apple Home. Halo's web
-console keeps each camera's connection, privacy, and recording choices together.
+Choose which cameras may record events, then set your streaming, recording and
+audio preferences in Apple Home. Halo waits for a fresh Ring event and a matching
+Apple Home request before opening a recording stream. [HomeKit Secure Video is
+experimental](docs/server-guide.md#recording-and-privacy) and clips can miss the start of an event.
 
 ![Halo camera settings with HomeKit recording and privacy controls](docs/images/halo-server-camera.webp)
 
@@ -85,7 +86,7 @@ remain explicit, and opening the web console never starts a camera stream.
 | --- | --- |
 | **Direct Apple Home integration** | Standalone cameras and a shared device bridge, managed from one place. |
 | **Live video and two-way audio** | Watch, listen, and talk through compatible Ring cameras in Apple Home. |
-| **HomeKit Secure Video** | Per-camera recording support with recording choices controlled in Apple Home. |
+| **HomeKit Secure Video** | Experimental event recording with per-camera permission and no idle streaming. |
 | **Motion and doorbell events** | Ring events carried into Home for notifications and automations. |
 | **A familiar web console** | Manage devices, pairing, privacy, activity, and settings from a desktop or phone. |
 | **Protected administration** | HTTPS, an owner sign-in, and password confirmation for sensitive actions. |

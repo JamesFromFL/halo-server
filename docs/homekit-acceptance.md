@@ -82,7 +82,8 @@ Perform at least ten local opens, including the first cold open and later warm o
 Observe a clock or moving object in view. Record tap-to-first-moving-frame time, visible
 delay, freezes, reconnects, image detail and orientation. Keep cold and warm results
 separate. Leave a stream open for ten minutes, then close it and verify live owners and
-workers retire; an explicitly opted-in warm recording owner may remain.
+workers retire. With no other active request, verify zero source sessions and
+no automatic reopening. Recording permission alone must never keep a source open.
 
 Open and refresh Home camera tiles. A cached periodic image can legitimately be older
 than a new event image; a stale tile must not be reported as fresh capture. Check a
@@ -103,7 +104,7 @@ Halo can copy compressed video or must adapt it. Do not infer full Ring source r
 codec-copy behavior or delivered frame rate from a sharp-looking Home preview. Record
 negotiation diagnostics if available; otherwise mark those measurements unobserved.
 
-Where practical, repeat a live view and warm collector across a real day/night IR
+Where practical, repeat a live view across a real day/night IR
 transition and a source reconnect. Record changed source format, buffering, stalls
 and recovery; do not infer actual Ring epoch behavior from synthetic media tests.
 
@@ -146,21 +147,30 @@ and restore Halo's network using an owner-approved method. Confirm current state
 resynchronizes and old queued presses are not replayed as new doorbell rings. A cloud
 push outage must not silently become a verified no-motion fact.
 
-## HKSV recording and retained history
+## HKSV event recording
 
-1. Use a selected camera with video capability. Include battery-capable and unrecognized
-   models in the acceptance matrix; power classification must not block owner opt-in.
-   Record the power source and observed battery impact of continuous pre-event capture.
-2. Explicitly opt in with `halo-server homekit warm CAMERA_ID on`. Choose the desired
-   Home recording and recording-audio settings separately. Owner warm opt-in does not
-   grant either recording permission.
-3. Wait until actual retained history is ready, including at least four seconds of
-   usable pre-event media. Record warm/buffering status and any reduced-history reason.
-   A cold or rebuffering source cannot supply history it never captured.
-4. Put a visible clock in the scene and trigger five separated events with speech or a
-   clap at the beginning and end. In Apple's Home timeline, wait for each clip and
-   replay it locally and remotely. Record trigger-to-clip-availability time, retained
-   lead-in, end of event, duration, picture continuity, A/V alignment and tail audio.
+Use one explicitly authorized camera. Before each trial, agree on the test
+window and source limits, confirm the stop control works and close Live View.
+Stop on unexpected activity, failed cleanup or exhausted limits. Never repeat
+a failed attempt automatically.
+
+1. Record the camera's current settings. Any selected video-capable model
+   is eligible. Verify zero source sessions before changing permissions.
+2. Grant permission using `halo-server homekit recording CAMERA_ID on`. Choose
+   recording and audio separately in Apple Home. Verify format selection and
+   **Waiting for event** with no idle stream. If **Waiting for Apple Home format**
+   persists, record that as the negotiation blocker and stop.
+3. Put a visible clock in the scene. Trigger one motion event and mark its start
+   and end with a clap. Record Ring event arrival, Home notification, matching Home
+   recording request, source open, first usable frame, fragment delivery,
+   acknowledgment and shutdown. Identify the first missing stage. An event alone
+   must never start a stream. Without a matching request, expect zero source opens.
+4. Find the clip in the Apple Home timeline and play it. Measure the delay to
+   availability, footage missing from the beginning, end coverage, picture
+   continuity, audio sync and tail audio. A cold camera has no pre-event footage.
+   Confirm the source returns to idle without reopening. Only after a successful
+   first trial, and within approved limits, collect five separated trials and
+   check remote playback.
 5. Repeat with recording audio disabled. Confirm the new clip is silent; if a clip is
    intentionally exported through Apple Home for private analysis, independently check
    the audio-track presence and timing. Do not export household media automatically.
@@ -172,11 +182,10 @@ push outage must not silently become a verified no-motion fact.
    job after re-enabling. Separately turn recording audio off during an active clip;
    its old audio delivery must be fenced. New clips remain silent after restart and
    cannot revive old buffered audio after permissions change.
-7. Turn warm off with `halo-server homekit warm CAMERA_ID off`; verify the warm capture
-   owner retires without interrupting other cameras. Repeat with all selected cameras,
-   including overlapping events on at least seven cameras when available. Check that
-   transport contention waits without lost init/fragments and retained cleanup prevents
-   a duplicate source or job for the same camera.
+7. Revoke permission with `halo-server homekit recording CAMERA_ID off` and verify
+   that no recording owner remains. Restore the original settings. Defer simultaneous
+   Live View and recording or additional camera trials until standalone playback
+   and cleanup are verified and further testing is authorized.
 
 Pass requires clips that are actually playable in Apple's timeline with the expected
 privacy and continuity. Receiving fragmented MP4 over synthetic HDS is not this pass.

@@ -94,24 +94,24 @@ the confirmed reset to resume its recorded operation. A script can use the exact
 operation UUID with `--operation-id UUID`; do not invent a replacement operation to bypass
 a pending reset. Clients preserve uncertainty and do not automatically repeat a reset.
 
-## Warm HKSV recording
+## HomeKit event recording
 
 ```sh
-halo-server homekit warm 42 on
-halo-server homekit warm 42 off
+halo-server homekit recording 42 on
+halo-server homekit recording 42 off
 ```
 
-Warm recording is an explicit owner opt-in for any selected camera with video capability,
-including battery-capable cameras and models without a recognized power classification.
-Turning warm mode off remains available when the camera is missing. Pre-event capture
-can keep a Ring stream open and use battery power on battery-operated cameras.
+In the TUI, select a camera and choose **Allow recording** or **Block recording**.
+The older `homekit warm` command remains an alias for this permission. Any selected
+video-capable camera is eligible, regardless of model or power source. You can
+revoke permission even when the camera is missing.
 
-Apple Home's recording-active and recording-audio selections remain separate preferences.
-The owner opt-in alone does not enable those permissions. The TUI shows video capability,
-owner opt-in and current warm-history state. Every selected camera can have one warm source
-and one active recording job; there is no separate two-camera recording limit. Transport
-buffers, timeouts and per-camera cleanup remain bounded. A cold/rebuffering source cannot
-claim four seconds of pre-event media it did not actually retain.
+Choose recording and audio separately in Apple Home. Halo opens a recording
+stream only after a fresh, authorized Ring event and a matching Apple Home
+request for that camera. It keeps no idle recording stream. The TUI shows
+[recording status](web-interface.md#event-recording) as of the last refresh.
+HomeKit Secure Video is experimental. A clip can miss the start of an event.
+Confirm saved clips by playing them in the Apple Home timeline.
 
 ## Camera light and siren
 

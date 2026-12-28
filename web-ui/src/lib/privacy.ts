@@ -78,7 +78,7 @@ export function privacyReason(reason: unknown): string {
     case 'ring_live_disabled':
       return 'Ring reports that Live View is disabled for this camera.';
     case 'ring_motion_disabled':
-      return 'Ring reports motion recording disabled. Follow Ring privacy blocks background capture and snapshots; manual Live View is checked separately.';
+      return 'Ring reports motion recording disabled. Following Ring privacy blocks event recording and snapshots. Permission for manual Live View is checked separately.';
     case 'ring_audio_disabled':
       return 'Ring reports audio recording disabled. Follow Ring privacy blocks camera audio for Live View and recording. For video-only recording, turn off Record Audio in Apple Home.';
     case 'source_unknown':

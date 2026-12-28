@@ -312,7 +312,7 @@ function cameraPage(kind) {
     revision: 1,
     registry_revision: 1,
     total: cameras.length,
-    warm_budget: { capacity: null, reserved: 3 },
+    warm_budget: { capacity: 0, reserved: 0 },
     cameras: cameras.map((item) => ({
       ...item.scope,
       camera_id: item.camera_id,
@@ -330,7 +330,7 @@ function cameraPage(kind) {
       siren: null,
       owner_warm: true,
       recording_supported: true,
-      warm_state: "ready",
+      warm_state: "waiting_for_format",
       active: true,
       audio_active: true,
       configuration: null,
@@ -500,7 +500,7 @@ try {
   await page.setViewportSize({ width: 1280, height: 1210 });
   await open("/devices/front-door-camera");
   await page
-    .getByRole("switch", { name: "Enable HomeKit Secure Video support" })
+    .getByRole("switch", { name: "Allow HomeKit event recording" })
     .waitFor();
   await page
     .getByRole("heading", { name: "Privacy", exact: true })

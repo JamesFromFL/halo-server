@@ -177,22 +177,38 @@ by its original operation ID rather than starting another reset.
 
 Camera light and siren responses distinguish accepted, rejected, and unknown outcomes.
 An accepted command is not proof of the physical device state. The existing
-30-second siren bound remains in force. In a camera’s **Recording** section,
-**Enable HomeKit Secure Video support** opts into Halo’s recording capability and
-pre-event source capture. Enable it for any selected camera with video capability,
-then choose that camera’s recording and audio options in Apple Home. The Halo
-switch does not grant Apple Home’s recording permission. Battery-capable and unknown
-power/model classifications do not block recording. Pre-event capture can keep a Ring
-stream open and use battery power. The interface reports reserved sources and actual
-warm-history state without a fixed camera-count cap. Starting sources and pending cleanup
-are included in the count. Installing the interface never enables capture. These states
-describe the last device refresh, not verified Apple Home clip delivery.
+30-second siren bound remains in force.
+
+### Event recording
+
+Under **Devices → camera → Recording**, turn on **Allow HomeKit event recording**
+and confirm the permission for that camera. Any selected video-capable camera is
+eligible, including battery-powered and unrecognized models. Choose recording
+and audio separately in Apple Home.
+
+Halo opens a recording stream only after a fresh Ring event passes privacy checks
+and Apple Home requests the matching recording. Permission, notification delivery
+and format selection alone open no recording stream. There is no idle capture
+or guaranteed pre-event footage. A clip can miss the start of the event.
+
+**Recording status** reflects the last device refresh.
+
+| Status | Meaning |
+| --- | --- |
+| Disabled | Halo's event recording permission is off. |
+| Unavailable | Check video availability, privacy, and the current recording and audio selections in Apple Home. |
+| Waiting for Apple Home format | The Home hub has yet to select a recording format. |
+| Waiting for event | Halo can accept a new eligible event. A matching request is still required. |
+| Unknown | Refresh camera details to get a current, recognized status. |
+
+HomeKit Secure Video is experimental. Check the Apple Home timeline and play
+the clip to confirm delivery.
 
 ### Camera privacy
 
 In **Devices → camera → Privacy**, Halo follows Ring's camera privacy settings by
 default. Live View and motion recording are separate permissions: disabling Ring
-motion detection blocks background recording and snapshots, while manual viewing
+motion detection blocks event recording and snapshots, while manual viewing
 can remain available if Ring still permits Live View. Recording capture also needs
 Live View permission because it uses the same upstream connection. Missing or stale
 Ring permissions block the affected access rather than assuming consent. Settings

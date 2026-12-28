@@ -71,13 +71,13 @@ class HomeKitPanel(Vertical):
             yield Button("Deselect", id="homekit-deselect")
         yield Static("Recording: select a camera", id="homekit-recording-summary")
         yield Static(
-            "Enabling HKSV support may keep a continuous Ring connection for pre-event footage. "
-            "For battery-powered cameras this can drain the battery more quickly, including with "
-            "wired or solar assistance. Choose recording and audio separately in Apple Home."
+            "HomeKit Secure Video is experimental. Halo waits for a new Ring event and a "
+            "matching Apple Home request before recording. No idle capture or guaranteed "
+            "pre-event footage. Choose recording and audio separately in Apple Home."
         )
         with Horizontal():
-            yield Button("Enable HKSV", id="homekit-warm-on")
-            yield Button("Disable HKSV", id="homekit-warm-off")
+            yield Button("Allow recording", id="homekit-warm-on")
+            yield Button("Block recording", id="homekit-warm-off")
         with Horizontal():
             yield Button("Reveal setup", id="homekit-reveal")
             yield Button("Hide setup", id="homekit-hide")
@@ -108,7 +108,14 @@ class HomeKitPanel(Vertical):
 
     def on_mount(self):
         self.query_one("#homekit-cameras", DataTable).add_columns(
-            "Camera", "ID", "Selected", "Present", "HKSV allowed", "Video", "Buffer", "Paired"
+            "Camera",
+            "ID",
+            "Selected",
+            "Present",
+            "HKSV allowed",
+            "Video",
+            "Event recording",
+            "Paired",
         )
         self._buttons()
 
@@ -132,7 +139,6 @@ class HomeKitPanel(Vertical):
         self.query_one("#homekit-summary", Static).update(
             Text(
                 f"Native: {native.get('state', 'unavailable')} | {native.get('reason') or ''} | "
-                f"warm ready: {native.get('recording_warm_ready', 0)} | "
                 f"cleanup: {native.get('recording_cleanup_failures', 0)}. "
                 "Recording permission is configured separately for each camera."
             )
@@ -362,7 +368,9 @@ class HomeKitPanel(Vertical):
                 or self.recording.get("available") is not True
                 or warm.get("recording_supported") is not True
             ):
-                raise ValueError("Select an available video-capable camera before enabling HKSV")
+                raise ValueError(
+                    "Select an available video-capable camera before allowing recording"
+                )
             await self.client.homekit_recording_warm(
                 self.recording["profile_id"],
                 self.recording["account_generation"],
@@ -474,21 +482,11 @@ class HomeKitPanel(Vertical):
             or warm.get("owner_warm") is True
         )
         self.query_one("#homekit-warm-off", Button).disabled |= warm.get("owner_warm") is not True
-        budget = (self.recording or {}).get("warm_budget") or {}
-        reserved = budget.get("reserved")
-        usage = (
-            f"{reserved} sources reserved; no configured camera cap"
-            if type(reserved) is int
-            and reserved >= 0
-            and "capacity" in budget
-            and budget["capacity"] is None
-            else "source usage unavailable"
-        )
         self.query_one("#homekit-recording-summary", Static).update(
             Text(
                 f"HKSV allowed: {_flag(warm.get('owner_warm'))} | "
-                f"Pre-event buffer: {_recording_state(warm.get('warm_state'))} | {usage}. "
-                "Last owner refresh; buffer readiness does not confirm a saved Apple Home event."
+                f"Event recording: {_recording_state(warm.get('warm_state'))}. "
+                "Check the Apple Home timeline for saved clips."
             )
         )
         self.query_one("#homekit-reveal", Button).disabled |= (
@@ -529,9 +527,8 @@ def _flag(value):
 
 def _recording_state(value):
     return {
-        "disabled": "Not buffering",
-        "warming": "Preparing",
-        "ready": "Ready",
-        "capacity": "Waiting for capacity",
-        "cleanup_pending": "Waiting for cleanup",
+        "disabled": "Disabled",
+        "unavailable": "Unavailable",
+        "waiting_for_format": "Waiting for Apple Home format",
+        "waiting_for_event": "Waiting for event",
     }.get(value, "Unknown")

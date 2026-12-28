@@ -531,7 +531,7 @@ try {
       }
       for (const device of cameras) {
         await navigate(`/devices/${encodeURIComponent(device.id)}`, device.name);
-        await page.getByLabel('Enable HomeKit Secure Video support', { exact: true }).waitFor();
+        await page.getByLabel('Allow HomeKit event recording', { exact: true }).waitFor();
         await page.waitForFunction(
           () => !document.body.textContent.includes('Loading device administration…'),
         );

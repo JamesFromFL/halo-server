@@ -211,3 +211,30 @@ def test_support_export_refuses_links_and_oversized_or_nonfinite_report(tmp_path
         with pytest.raises(ValueError):
             write_support_report(tmp_path / "new", report)
     assert target.read_text() == "unchanged" and not (tmp_path / "new").exists()
+
+
+@pytest.mark.asyncio
+async def test_new_owner_never_falls_back_to_enabling_continuous_capture_with_an_old_daemon(
+    tmp_path,
+):
+    from halo_server.api.admin import AdminProtocolError
+
+    received = []
+
+    async def legacy(method, params):
+        received.append((method, params["enabled"]))
+        if method != "homekit_recording_warm":
+            raise AdminProtocolError("unknown_method", "Upgrade required")
+        return {"saved": True}
+
+    server = AdminServer(tmp_path / "legacy.sock", legacy)
+    await server.start()
+    try:
+        client = AdminClient(server.socket_path)
+        with pytest.raises(AdminClientError):
+            await client.homekit_recording_warm(str(uuid4()), 1, "42", 1, True)
+        assert received == [("homekit_recording_permission", True)]
+        await client.homekit_recording_warm(str(uuid4()), 1, "42", 1, False)
+        assert received[1:] == [("homekit_recording_warm", False)]
+    finally:
+        await server.stop()

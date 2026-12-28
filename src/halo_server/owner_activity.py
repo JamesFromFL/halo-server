@@ -29,6 +29,7 @@ OWNER_ACTIONS = frozenset(
         "camera_control",
         "camera_privacy_set",
         "homekit_select",
+        "homekit_recording_permission",
         "homekit_recording_warm",
         "homekit_pairing_reveal",
         "homekit_pairing_reset",

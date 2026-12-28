@@ -318,7 +318,7 @@ try {
   await expect(row('Recording source access').locator('.row-control')).toHaveText('Allowed');
   await expect(row('Audio capture source access').locator('.row-control')).toHaveText('Allowed');
   await expect(
-    page.getByRole('switch', { name: 'Enable HomeKit Secure Video support', exact: true }),
+    page.getByRole('switch', { name: 'Allow HomeKit event recording', exact: true }),
   ).not.toBeChecked();
   checks.push(
     'Confirmed override reauthenticates, rotates CSRF, uses camera revision, and does not enable HKSV',

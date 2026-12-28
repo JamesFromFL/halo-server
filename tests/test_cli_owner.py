@@ -16,10 +16,11 @@ def client(monkeypatch):
     return value
 
 
-def test_CLI_explicit_selection_and_warm(client, capsys):
+@pytest.mark.parametrize("command", ["recording", "warm"])
+def test_CLI_explicit_selection_and_recording_permission(client, capsys, command):
     assert cli.main(["homekit", "select", "42"]) == 0
     assert ("select", client.view["profile_id"], 2, ["42"], 3) in client.calls
-    assert cli.main(["homekit", "warm", "42", "on"]) == 0
+    assert cli.main(["homekit", command, "42", "on"]) == 0
     assert next(call for call in client.calls if call[0] == "warm")[-1] is True
     assert "123-45-678" not in capsys.readouterr().out
 

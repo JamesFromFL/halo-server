@@ -318,8 +318,10 @@ class AdminClient:
         expected_revision: int,
         enabled: bool,
     ) -> dict[str, Any]:
+        # Never let a mixed-version upgrade silently enable continuous capture
+        # on an older daemon. Revocation must still work across versions.
         return await self._object(
-            "homekit_recording_warm",
+            "homekit_recording_permission" if enabled else "homekit_recording_warm",
             profile_id=profile_id,
             account_generation=account_generation,
             camera_id=camera_id,

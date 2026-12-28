@@ -1188,6 +1188,7 @@ def create_application(console, *, static_root=None):
         web.post(PREFIX + "/pairing/reset", console.reset),
         web.post(PREFIX + "/selection", console.select),
         web.post(PREFIX + "/controls", console.control),
+        web.post(PREFIX + "/recording/permission", console.warm),
         web.post(PREFIX + "/recording/warm", console.warm),
         web.post(PREFIX + "/privacy", console.privacy),
         web.post(PREFIX + "/configuration", console.configuration),

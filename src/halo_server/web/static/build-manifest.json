@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_hash": "bed05c13295fa33b824e4f9f74db28fe67384839ed485c117b59871fe271054f",
+  "source_hash": "3e76b1427e15f7b43093842091e460fcc71044215d5efeae98337a2de5a903f2",
   "source_files": [
     {
       "path": ".prettierignore",
@@ -48,7 +48,7 @@
     },
     {
       "path": "scripts/browser-smoke.mjs",
-      "sha256": "743d05149383ae3e86ac17fac5b23d543b38a1659f07c7c68e9552bf54dbfe56"
+      "sha256": "8e1e9284b98aa3b06fe905120f8d456accc251dba6c0f7691e732dbd111ff471"
     },
     {
       "path": "scripts/build-manifest.mjs",
@@ -84,7 +84,7 @@
     },
     {
       "path": "scripts/pages-smoke.mjs",
-      "sha256": "46d4265db5c2c7665f47e76c1b308535f37d46054ec2e0150e0886e224be1cb5"
+      "sha256": "48f6b69bcc47a2681f5675a4f6ae9f8bdca6f4beea7cc7ed2f173bfdeaa7dfd5"
     },
     {
       "path": "scripts/pairing-smoke.mjs",
@@ -92,7 +92,7 @@
     },
     {
       "path": "scripts/privacy-smoke.mjs",
-      "sha256": "3a0ab72f759c2e7c93879b65da302544e0a410e16097293699e5920bbfa49f8b"
+      "sha256": "cc994393186682627fc22f8eaa82007dd888a24f811c58faa34796eafa653182"
     },
     {
       "path": "scripts/shell-smoke.mjs",
@@ -216,11 +216,11 @@
     },
     {
       "path": "src/lib/privacy.ts",
-      "sha256": "f80a32cbacaeca73298a2c854fb93598157eb8b95d66d1bfdf35fc324db7ade0"
+      "sha256": "51a694be66f58e28834c35e413b1a17f59ced7a5ea3b6485aa625c7675e4af4e"
     },
     {
       "path": "src/lib/recording.ts",
-      "sha256": "359a51113584c0a65ad5de0cd83841a096bece0c3441e01e99e2b58604e634ab"
+      "sha256": "6f132e28f700cf9a933cd8b4f799e4bca404a396f57262d1342fd64e7a35a232"
     },
     {
       "path": "src/lib/types.ts",
@@ -236,7 +236,7 @@
     },
     {
       "path": "src/pages/Devices.svelte",
-      "sha256": "7bebb9c93fd8a0c8e32c7cd19c6c836d45222517e2726babab10537bfe1911dc"
+      "sha256": "796ec14040c41af0e4faf6a86abae5ec4a2e78afa6c095bb1e9814754fc77456"
     },
     {
       "path": "src/pages/Diagnostics.svelte",
@@ -316,7 +316,7 @@
     },
     {
       "path": "tests/recording.test.ts",
-      "sha256": "24d4de35917cadf5110ae56610d512fecf9ab760fadad460d40f9a6d03de853b"
+      "sha256": "dd566c392de1f275062bbe4e68b6c9bf3b73a8625077bad14555528bb6c66b0b"
     },
     {
       "path": "tsconfig.json",
@@ -337,8 +337,8 @@
       "sha256": "7535816b4e8693ab146ba556a9766b5bf9a2c86dfdc12e5cfd1e3057979345f0"
     },
     {
-      "path": "assets/index-CBhw56mj.js",
-      "sha256": "f45a5bc5f601bc73ba728ac6d617f4b8857f6c94138496c4ed19d0685507fcf8"
+      "path": "assets/index-DPKvPnyR.js",
+      "sha256": "7b64ff6057042ce52be1cec36884d1e2b3c44f4392ed631d92c1b4d99dad70cc"
     },
     {
       "path": "halo.png",
@@ -346,7 +346,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "940f3c4eba8d7816722f18cb1dcca92adbaeb6dd5fb97d0478c6f41412a36db9"
+      "sha256": "a539c3f137bc56452fa12dbf54bffd8bc3ee6e79835aff8b5cde8b834ff336b1"
     }
   ]
 }
