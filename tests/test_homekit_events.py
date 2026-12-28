@@ -140,6 +140,7 @@ async def test_source_motion_reaches_sink_while_capture_is_still_warming():
         event = journal.publish("motion_on", camera_id="front-door", payload={})
         pump.notify(event)
         await wait_for(lambda: sink.messages[-1][1]["motion"] is True)
+        assert pump.diagnostics()["motion_assertions"] == 1
         assert coordinator.snapshot().phase is IncidentPhase.WARMING
         assert coordinator.snapshot().media_ready is False
     finally:
@@ -160,6 +161,7 @@ async def test_only_live_unique_fresh_doorbells_are_sent():
         await wait_for(lambda: any(kind == "camera_event" for kind, _ in sink.messages))
         presses = [payload for kind, payload in sink.messages if kind == "camera_event"]
         assert len(presses) == 1
+        assert pump.diagnostics()["press_writes"] == 1
         assert UUID(presses[0]["event_id"])
         assert "secret-id" not in str(presses)
         assert presses[0]["sequence"] == event.sequence and presses[0]["ttl_ms"] == 2000

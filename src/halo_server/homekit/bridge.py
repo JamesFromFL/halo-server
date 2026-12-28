@@ -396,7 +396,7 @@ class HomeKitBridge:
                     and event.event_at == started_at
                     and not self._broker.recording_owned(scope)
                 ):
-                    self._recording_policy.offer(boot, scope, event, expires=expires)
+                    return self._recording_policy.offer(boot, scope, event, expires=expires)
                 return
 
     def _fence_recording_settings(self, saved=None):
@@ -1220,6 +1220,7 @@ class HomeKitBridge:
             "restart_count": runtime.restart_count if runtime is not None else 0,
             "selected_cameras": len(self._registry.selected(profile)) if profile else 0,
             "registry_revision": self._registry.revision,
+            "event_dispatch": self._events.diagnostics() if self._events is not None else {},
             "event_state": self._events.state if self._events is not None else "disabled",
         }
 

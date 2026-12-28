@@ -122,3 +122,30 @@ def test_each_distinct_fresh_trigger_offers_permission_once(tmp_path, kind, age,
             camera_id == "42" and grant["started_at"] < grant["expires"] <= event.received_at + 12
         )
     assert not service._media_sessions and client.submissions == 0
+
+
+def test_push_diagnostics_distinguish_transport_deduplication_and_policy_without_any_media(
+    tmp_path,
+):
+    from types import SimpleNamespace
+
+    service, client, _ = service_fixture(tmp_path)
+    service._listener = SimpleNamespace(diagnostics=lambda: {"transport": "connected", "parsed": 3})
+    event = ring_event(received_at=time.monotonic())
+    service._process_event(event)
+    service._process_event(event)
+    service._process_event(
+        replace(event, event_id="late", occurred_at=time.time() - 15, source_expires_in=30)
+    )
+    health = service.status()["events"]
+    assert health["listener"]["parsed"] == 3
+    assert health["processing"] == {
+        "distinct": 2,
+        "duplicate": 1,
+        "recording_not_armed": 1,
+        "recording_too_late": 1,
+    }
+    assert "subscribed_motions" in health["enrollment"]
+    service._retire_account_observations()
+    assert service.status()["events"]["processing"] == {}
+    assert client.submissions == 0 and not service._media_sessions

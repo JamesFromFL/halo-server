@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import math
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -70,6 +70,11 @@ class EventPump:
         self._sent: dict[MediaScope, tuple] = {}
         self.state, self.reason = "stopped", None
         self.dropped_presses = 0
+        self._delivery = Counter()
+
+    def diagnostics(self):
+        """Successful adapter writes do not prove receipt on a phone."""
+        return dict(self._delivery, dropped_presses=self.dropped_presses)
 
     @property
     def boot_id(self) -> str | None:
@@ -82,6 +87,8 @@ class EventPump:
     def start(self, boot_id: str) -> None:
         if self._boot is not None or self._task is not None:
             raise HomeKitOperationError("cleanup_pending")
+        self._delivery.clear()
+        self.dropped_presses = 0
         self._boot = boot_id
         self._cancelling = False
         self._synchronized = False
@@ -170,6 +177,9 @@ class EventPump:
 
     def _invalidate(self, inventory) -> None:
         self._synchronized = False
+        if self._account != _account(inventory):
+            self._delivery.clear()
+            self.dropped_presses = 0
         self._account = _account(inventory)
         self._epoch, self._cursor = self._journal.epoch, self._journal.latest_sequence
         self._baseline = self._last_press = self._cursor
@@ -296,6 +306,9 @@ class EventPump:
                             raise
                         self._wake.set()
                         break
+                    self._delivery["state_writes"] += 1
+                    if motion is True:
+                        self._delivery["motion_assertions"] += 1
                     self._sent[scope] = signature
                 while self._presses and self._synchronized:
                     press = self._presses.popleft()
@@ -321,6 +334,7 @@ class EventPump:
                         continue
                     try:
                         await self._send("camera_event", payload, admission=admitted)
+                        self._delivery["press_writes"] += 1
                     except Exception:
                         if admitted():
                             raise
@@ -329,6 +343,7 @@ class EventPump:
             raise
         except Exception:
             self._synchronized = False
+            self._delivery["failures"] += 1
             self.state, self.reason = "failed", "event_delivery_failed"
 
     async def stop(self, boot_id: str | None = None) -> None:

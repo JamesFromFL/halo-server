@@ -10,7 +10,7 @@ import math
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -68,6 +68,7 @@ from halo_server.ring.credentials import CredentialStore, CredentialStoreError
 from halo_server.ring.devices import (
     has_ring_camera_capability,
     summarize_cameras,
+    summarize_push_enrollment,
     supports_ring_camera_snapshot,
 )
 from halo_server.ring.events import (
@@ -312,6 +313,7 @@ class HaloService:
         self._event_state = EventConnectionState.OFFLINE
         self._incidents: dict[str, IncidentCoordinator] = {}
         self._expired_events = 0
+        self._event_counts = Counter()
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=RECENT_EVENT_LIMIT)
         self._recent_actions: deque[dict[str, Any]] = deque(maxlen=RECENT_EVENT_LIMIT)
         self._main_loop: asyncio.AbstractEventLoop | None = None
@@ -372,6 +374,7 @@ class HaloService:
         self._device_monitor.invalidate()
         self._incidents.clear()
         self._expired_events = 0
+        self._event_counts.clear()
         self._recent_events.clear()
         self._recent_actions.clear()
         self._plugin_events.reset()
@@ -1045,7 +1048,9 @@ class HaloService:
     def status(self) -> dict[str, Any]:
         client = self._sessions.active_client
         authority_current = self._account_authority_current()
-        devices = summarize_cameras(client.all_devices if client is not None else [])
+        inventory = client.all_devices if client is not None else []
+        devices = summarize_cameras(inventory)
+        listener_health = getattr(self._listener, "diagnostics", None)
         incidents = {
             camera_id: {
                 "phase": snapshot.phase,
@@ -1117,6 +1122,9 @@ class HaloService:
                 if authority_current
                 else EventConnectionState.OFFLINE,
                 "expired": self._expired_events if authority_current else 0,
+                "listener": listener_health() if authority_current and listener_health else None,
+                "enrollment": summarize_push_enrollment(inventory) if authority_current else None,
+                "processing": dict(self._event_counts) if authority_current else {},
                 "recent": list(self._recent_events)[-25:] if authority_current else [],
             },
             "cameras": devices,
@@ -1505,9 +1513,10 @@ class HaloService:
             generation != self._listener_generation
             or not self._accept_events
             or not self._account_authority_current()
-            or source_device is None
-            or self._find_media_device(event.camera_id) is not source_device
         ):
+            return
+        if source_device is None or self._find_media_device(event.camera_id) is not source_device:
+            self._event_counts["device_rejected"] += 1
             return
         self._process_event(event)
 
@@ -1540,6 +1549,7 @@ class HaloService:
             }
         )
         if not eligible:
+            self._event_counts["unsupported"] += 1
             return
         coordinator = self._incidents.setdefault(
             event.camera_id, IncidentCoordinator(capture=False)
@@ -1564,18 +1574,24 @@ class HaloService:
             event.camera_id, actions, source_received_at=event.received_at
         )
         snapshot = coordinator.snapshot()
-        if (
-            self._homekit_bridge is not None
-            and snapshot.trigger_number != previous
-            and self._account_authority_current()
-        ):
+        if snapshot.trigger_number == previous:
+            self._event_counts["update" if event.is_update else "duplicate"] += 1
+            return
+        self._event_counts["distinct"] += 1
+        if self._homekit_bridge is not None and self._account_authority_current():
+            if not actions:
+                # A retrigger extends the source expiry even without a new edge.
+                self._homekit_bridge.notify_event()
             from halo_server.media.recording_policy import EVENT_OPEN_SECONDS
 
             expires = min(now + remaining, trigger_at + EVENT_OPEN_SECONDS)
             if expires > now:
-                self._homekit_bridge.offer_recording(
+                offered = self._homekit_bridge.offer_recording(
                     event.camera_id, started_at=trigger_at, expires=expires
                 )
+                self._event_counts["recording_offered" if offered else "recording_not_armed"] += 1
+            else:
+                self._event_counts["recording_too_late"] += 1
 
     def _timer_stopped(self, task: asyncio.Task) -> None:
         if task is self._tick_task and not self._stop_requested.is_set():

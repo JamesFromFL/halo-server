@@ -183,6 +183,8 @@ class RecordingPolicyOwner:
                 deadline,
                 configuration,
             )
+            return True
+        return False
 
     def authorize_open(self, boot, scope, configuration, event):
         self._prune()
