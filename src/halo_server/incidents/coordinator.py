@@ -56,6 +56,8 @@ class IncidentSnapshot:
     failure: str | None
     motion_deadline: float | None
     motion_known: bool
+    trigger_number: int = 0
+    trigger_at: float | None = None
 
 
 class IncidentCoordinator:
@@ -86,6 +88,8 @@ class IncidentCoordinator:
         self._lock = threading.RLock()
         self._phase = IncidentPhase.IDLE
         self._generation = 0
+        self._trigger_number = 0
+        self._trigger_at: float | None = None
         self._started_at: float | None = None
         self._last_signal_at: float | None = None
         self._quiet_deadline: float | None = None
@@ -111,6 +115,8 @@ class IncidentCoordinator:
                 failure=self._failure,
                 motion_deadline=self._motion_deadline,
                 motion_known=self._motion_known,
+                trigger_number=self._trigger_number,
+                trigger_at=self._trigger_at,
             )
 
     def on_motion(
@@ -118,6 +124,7 @@ class IncidentCoordinator:
         event_id: str | int,
         *,
         is_update: bool = False,
+        trigger_at: float | None = None,
         expires_in: float | None = None,
         received_at: float | None = None,
         now: float | None = None,
@@ -137,7 +144,12 @@ class IncidentCoordinator:
                 - max(0.0, current_time - received_at),
             )
         return self._on_signal(
-            "motion", str(event_id), is_update=is_update, now=current_time, expires_in=expires_in
+            "motion",
+            str(event_id),
+            is_update=is_update,
+            trigger_at=trigger_at,
+            now=current_time,
+            expires_in=expires_in,
         )
 
     def on_doorbell(
@@ -145,10 +157,13 @@ class IncidentCoordinator:
         event_id: str | int,
         *,
         is_update: bool = False,
+        trigger_at: float | None = None,
         now: float | None = None,
     ) -> list[IncidentAction]:
         """Accept a doorbell signal and publish it without waiting for media."""
-        return self._on_signal("doorbell", str(event_id), is_update=is_update, now=now)
+        return self._on_signal(
+            "doorbell", str(event_id), is_update=is_update, trigger_at=trigger_at, now=now
+        )
 
     def on_media_ready(
         self,
@@ -247,6 +262,7 @@ class IncidentCoordinator:
         event_id: str,
         *,
         is_update: bool,
+        trigger_at: float | None,
         now: float | None,
         expires_in: float | None = None,
     ) -> list[IncidentAction]:
@@ -278,6 +294,11 @@ class IncidentCoordinator:
                         )
                     )
 
+            if not is_update:
+                # A new edge can arrive while motion is already asserted. A
+                # recovered state may extend quiet, never refresh admission.
+                self._trigger_number += 1
+                self._trigger_at = current_time if trigger_at is None else trigger_at
             self._last_signal_at = current_time
             self._quiet_deadline = current_time + self._quiet_period
             if kind == "motion":
@@ -374,6 +395,7 @@ class IncidentCoordinator:
     def _reset_locked(self) -> None:
         self._phase = IncidentPhase.IDLE
         self._started_at = None
+        self._trigger_at = None
         self._last_signal_at = None
         self._quiet_deadline = None
         self._readiness_deadline = None

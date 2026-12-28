@@ -111,6 +111,7 @@ async def test_fresh_permission_cannot_be_reused_or_transferred(cause):
             event = replace(event, generation=2)
         elif cause == "spent":
             owner.authorize_open(boot, scope, configuration(), event)
+            owner.offer(boot, scope, event, expires=now[0] + 12)
         elif cause == "disconnected":
             state[0] = None
         else:
@@ -146,6 +147,44 @@ async def test_turning_permission_on_cannot_adopt_an_existing_incident():
         await owner.refresh(boot)
         with pytest.raises(HomeKitOperationError):
             owner.authorize_open(boot, scope, configuration(), event)
+        assert not source.admissions
+    finally:
+        await owner.close()
+        await captures.close()
+        await controller.close()
+
+
+@pytest.mark.asyncio
+async def test_distinct_edges_at_13_and_31_seconds_keep_one_incident_and_separate_windows():
+    from halo_server.incidents.coordinator import IncidentCoordinator
+
+    controller, _, boot, (scope,), now, source, captures = await setup()
+    owner = RecordingPolicyOwner(
+        controller,
+        lambda _: RecordingAuthority(True, True, configuration(), True, True),
+        clock=lambda: now[0],
+    )
+    coordinator = IncidentCoordinator(capture=False)
+    start = now[0]
+    try:
+        await owner.ready(boot)
+        for index, offset in enumerate((0, 13, 31), start=1):
+            now[0] = start + offset
+            coordinator.on_motion(index, now=now[0])
+            snapshot = coordinator.snapshot()
+            assert snapshot.generation == 1 and snapshot.trigger_number == index
+            assert snapshot.started_at == start and snapshot.trigger_at == now[0]
+            event = RecordingEvent(1, snapshot.trigger_at, snapshot.quiet_deadline, index)
+            owner.offer(boot, scope, event, expires=now[0] + 12)
+            now[0] += 5
+            coordinator.on_motion(index, now=now[0])
+            coordinator.on_motion(f"update-{index}", is_update=True, now=now[0])
+            assert coordinator.snapshot().trigger_number == index
+            assert coordinator.snapshot().trigger_at == event.event_at
+            owner.authorize_open(boot, scope, configuration(), event)
+            owner.offer(boot, scope, event, expires=now[0] + 12)
+            with pytest.raises(HomeKitOperationError):
+                owner.authorize_open(boot, scope, configuration(), event)
         assert not source.admissions
     finally:
         await owner.close()

@@ -101,7 +101,7 @@ def test_event_age_subtracts_queue_delay_once_and_never_extends_source_lifetime(
 @pytest.mark.parametrize(
     "age,update,allowed", [(0, False, True), (15, False, False), (0, True, False)]
 )
-def test_only_a_new_fresh_incident_offers_permission_once(tmp_path, kind, age, update, allowed):
+def test_each_distinct_fresh_trigger_offers_permission_once(tmp_path, kind, age, update, allowed):
     service, client, _ = service_fixture(tmp_path)
     offers = []
     service._homekit_bridge.offer_recording = lambda camera_id, **kw: offers.append((camera_id, kw))
@@ -113,8 +113,9 @@ def test_only_a_new_fresh_incident_offers_permission_once(tmp_path, kind, age, u
     )
     service._process_event(event)
     service._process_event(event)
-    service._process_event(replace(event, event_id="second"))
     assert len(offers) == int(allowed)
+    service._process_event(replace(event, event_id="second"))
+    assert len(offers) == 2 * int(allowed)
     if allowed:
         camera_id, grant = offers[0]
         assert (

@@ -1544,41 +1544,37 @@ class HaloService:
         coordinator = self._incidents.setdefault(
             event.camera_id, IncidentCoordinator(capture=False)
         )
+        previous = coordinator.snapshot().trigger_number
+        trigger_at = min(now, event.received_at, now - (wall_now - event.occurred_at))
         if event.type is RingEventType.MOTION:
             actions = coordinator.on_motion(
                 event.event_id,
                 is_update=event.is_update,
+                trigger_at=trigger_at,
                 expires_in=remaining,
                 now=now,
             )
         else:
-            actions = coordinator.on_doorbell(event.event_id, is_update=event.is_update, now=now)
+            actions = coordinator.on_doorbell(
+                event.event_id, is_update=event.is_update, trigger_at=trigger_at, now=now
+            )
         # A notification is not a media consumer. Compatibility clients request
         # their own lease, and HomeKit handles recording admission separately.
         self._handle_incident_actions(
             event.camera_id, actions, source_received_at=event.received_at
         )
+        snapshot = coordinator.snapshot()
         if (
             self._homekit_bridge is not None
-            and not event.is_update
-            and coordinator.snapshot().started_at == now
-            and any(
-                action.type in {IncidentActionType.MOTION_ON, IncidentActionType.DOORBELL}
-                for action in actions
-            )
+            and snapshot.trigger_number != previous
             and self._account_authority_current()
         ):
-            # Record only a one-use permission. Refreshes, recovered motion and
-            # later signals within this incident cannot arm a second recording.
             from halo_server.media.recording_policy import EVENT_OPEN_SECONDS
 
-            expires = min(
-                now + remaining,
-                min(event.received_at, now - (wall_now - event.occurred_at)) + EVENT_OPEN_SECONDS,
-            )
+            expires = min(now + remaining, trigger_at + EVENT_OPEN_SECONDS)
             if expires > now:
                 self._homekit_bridge.offer_recording(
-                    event.camera_id, started_at=now, expires=expires
+                    event.camera_id, started_at=trigger_at, expires=expires
                 )
 
     def _timer_stopped(self, task: asyncio.Task) -> None:

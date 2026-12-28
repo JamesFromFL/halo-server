@@ -37,11 +37,14 @@ class RecordingEvent:
     generation: int
     event_at: float
     end_at: float
+    trigger_number: int = 0
 
     def __post_init__(self):
         if (
             type(self.generation) is not int
             or self.generation < 1
+            or type(self.trigger_number) is not int
+            or self.trigger_number < 0
             or any(
                 type(value) not in {int, float} or not math.isfinite(value)
                 for value in (self.event_at, self.end_at)
@@ -83,6 +86,7 @@ class _RecordingJob:
     privacy_signature: tuple
     event: RecordingEvent
     opened_at: float
+    quiet_deadline: float = field(init=False)
     finish_requested: bool = False
     stream: Any = field(default=None, repr=False)
     request_task: asyncio.Task | None = None
@@ -92,6 +96,9 @@ class _RecordingJob:
     cancelled: bool = False
     cleanup_failed: bool = False
     closing: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def __post_init__(self):
+        self.quiet_deadline = self.event.end_at
 
 
 class HomeKitBroker:
@@ -141,6 +148,11 @@ class HomeKitBroker:
         self._reaper: asyncio.Task | None = None
         self._refresh_lock = asyncio.Lock()
         self.cleanup_failed = False
+
+    def recording_owned(self, scope):
+        return any(
+            job.scope.source_key == scope.source_key for job in self._recording_jobs.values()
+        )
 
     @property
     def recording_resources(self):
@@ -288,11 +300,11 @@ class HomeKitBroker:
                             isinstance(event, RecordingEvent)
                             and event.generation == job.event.generation
                         ):
-                            job.event = event
+                            job.quiet_deadline = event.end_at
                         if (
                             isinstance(event, RecordingEvent)
                             and event.generation != job.event.generation
-                            or now >= job.event.end_at + RECORDING_POSTROLL_SECONDS
+                            or now >= job.quiet_deadline + RECORDING_POSTROLL_SECONDS
                             or now - job.opened_at >= RECORDING_EVENT_SECONDS
                         ):
                             try:
@@ -616,6 +628,7 @@ class HomeKitBroker:
     async def _recording_request(self, boot, kind, data):
         from halo_server.homekit.bulk import BulkTransferError
         from halo_server.media.recording import RecordingError
+        from halo_server.media.recording_policy import EVENT_OPEN_SECONDS
 
         scope, identity = _scope(data), data["job_id"]
         result = {"scope": data["scope"], "job_id": identity}
@@ -685,7 +698,7 @@ class HomeKitBroker:
                 if (
                     not isinstance(event, RecordingEvent)
                     or not 0 <= event.event_at <= now < event.end_at
-                    or now - event.event_at > 12
+                    or now - event.event_at >= EVENT_OPEN_SECONDS
                 ):
                     raise HomeKitOperationError("not_ready")
                 self.recording_policy.authorize_open(boot, scope, configuration, event)

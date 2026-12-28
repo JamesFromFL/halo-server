@@ -72,13 +72,14 @@ class RecordingStatus:
 class _Permission:
     scope: MediaScope
     generation: int
+    trigger_number: int
     event_at: float
     expires: float
     configuration: RecordingConfiguration
 
 
 class RecordingPolicyOwner:
-    """Match a new Ring incident to a single request from the current Home hub.
+    """Match a distinct Ring trigger to a single request from the current Home hub.
 
     There is no reference to an acquisition API here. A notification, saved
     preference, inventory refresh or restart cannot open or renew a camera.
@@ -89,6 +90,7 @@ class RecordingPolicyOwner:
         self._clock = clock
         self._boot = None
         self._pending = {}
+        self._last_trigger = {}
 
     @property
     def warm_budget(self):
@@ -126,6 +128,7 @@ class RecordingPolicyOwner:
 
     async def ready(self, boot):
         self._pending.clear()
+        self._last_trigger.clear()
         self._boot = boot
 
     async def retired(self, boot):
@@ -135,10 +138,16 @@ class RecordingPolicyOwner:
     async def close(self):
         self._boot = None
         self._pending.clear()
+        self._last_trigger.clear()
 
     def _prune(self):
         now = self._clock()
         self._pending = {key: value for key, value in self._pending.items() if value.expires > now}
+        self._last_trigger = {
+            key: stamp
+            for key, stamp in self._last_trigger.items()
+            if stamp[2] + EVENT_OPEN_SECONDS > now
+        }
 
     async def refresh(self, boot):
         if self._boot == boot:
@@ -148,8 +157,16 @@ class RecordingPolicyOwner:
                     del self._pending[key]
 
     def offer(self, boot, scope, event, *, expires):
-        """Called synchronously only at the start of a fresh local incident."""
+        """At most one grant per trigger, including failed/cancelled opens."""
+        if self._boot is None or boot != self._boot:
+            return
+        key = scope.source_key
         self._prune()
+        stamp = (event.generation, event.trigger_number, event.event_at)
+        if self._last_trigger.get(key, ()) >= stamp:
+            return
+        self._last_trigger[key] = stamp
+        self._pending.pop(key, None)
         now = self._clock()
         if not math.isfinite(expires) or not event.event_at <= now < expires:
             return
@@ -159,7 +176,12 @@ class RecordingPolicyOwner:
         configuration = self._allowed(boot, scope)
         if configuration is not None:
             self._pending[scope.source_key] = _Permission(
-                scope, event.generation, event.event_at, deadline, configuration
+                scope,
+                event.generation,
+                event.trigger_number,
+                event.event_at,
+                deadline,
+                configuration,
             )
 
     def authorize_open(self, boot, scope, configuration, event):
@@ -167,8 +189,8 @@ class RecordingPolicyOwner:
         grant = self._pending.get(scope.source_key)
         if (
             grant is None
-            or (grant.scope, grant.generation, grant.event_at)
-            != (scope, event.generation, event.event_at)
+            or (grant.scope, grant.generation, grant.trigger_number, grant.event_at)
+            != (scope, event.generation, event.trigger_number, event.event_at)
             or not event.event_at <= self._clock() < min(grant.expires, event.end_at)
         ):
             raise HomeKitOperationError("not_ready")

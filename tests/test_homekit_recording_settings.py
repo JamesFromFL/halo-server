@@ -535,7 +535,11 @@ async def test_restored_seven_camera_bridge_requires_one_real_event_and_matching
         data["scope"] = asdict(target)
         _, opened = await rpc(broker, boot, "recording_open", data)
         assert opened["payload"]["status"] == "accepted" and len(manager.opens) == 1
+        extension = replace(motion, event_id="extension")
+        service._process_event(extension)
+        assert not owner._pending  # active work extends, no deferred second open
         await rpc(broker, boot, "recording_stop", {k: data[k] for k in ("scope", "job_id")})
+        service._process_event(extension)
         service._process_event(motion)
         await owner.refresh(boot)
         assert not manager.streams and not owner._pending and not broker.recording_resources

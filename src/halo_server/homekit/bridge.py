@@ -374,9 +374,14 @@ class HomeKitBridge:
         ):
             return None
         incident = self._recording_incidents().get(scope.camera_id)
-        if incident is None or incident.started_at is None or incident.quiet_deadline is None:
+        if incident is None or incident.trigger_at is None or incident.quiet_deadline is None:
             return None
-        return RecordingEvent(incident.generation, incident.started_at, incident.quiet_deadline)
+        return RecordingEvent(
+            incident.generation,
+            incident.trigger_at,
+            incident.quiet_deadline,
+            incident.trigger_number,
+        )
 
     def offer_recording(self, camera_id, *, started_at, expires):
         boot = self._broker.boot_id
@@ -386,7 +391,11 @@ class HomeKitBridge:
             scope = camera.scope
             if scope.camera_id == camera_id:
                 event = self._recording_event_for_scope(scope)
-                if event is not None and event.event_at == started_at:
+                if (
+                    event is not None
+                    and event.event_at == started_at
+                    and not self._broker.recording_owned(scope)
+                ):
                     self._recording_policy.offer(boot, scope, event, expires=expires)
                 return
 
