@@ -89,6 +89,12 @@ class RecordingStream:
             self._job.history.timing_mode if self._job.history is not None else "receipt_estimate"
         )
 
+    @property
+    def fragment_final(self):
+        # The muxer's validated drain owns the tail. During capture the
+        # keyframe which flushed a fragment already starts the next one.
+        return self._job.finished and not self._job.output
+
     def __aiter__(self):
         return self
 

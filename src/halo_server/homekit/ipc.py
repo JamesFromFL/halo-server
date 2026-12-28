@@ -569,6 +569,10 @@ _recording_next_fields = _object(
 
 
 def _recording_next_result(value):
+    if isinstance(value, dict) and "is_last" in value:
+        if value.get("kind") != "fragment" or type(value["is_last"]) is not bool:
+            return False
+        value = {key: item for key, item in value.items() if key != "is_last"}
     if not _recording_next_fields(value):
         return False
     if value["status"] != "ready":

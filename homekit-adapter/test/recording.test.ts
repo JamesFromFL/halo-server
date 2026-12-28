@@ -219,3 +219,30 @@ test("retiring during an unresolved policy synchronization promptly fences the g
   assert.equal(value.opened.length, 0); assert.equal(value.delegate.count, 0);
   await value.delegate.close();
 });
+
+test("explicit muxer tail delivers the first fragment without a second pull", async () => {
+  const value = harness(); await value.activate();
+  value.source.packets[1]!.isLast = false;
+  value.source.packets[2]!.isLast = true;
+  const stream = value.delegate.handleRecordingStreamRequest(4, new AbortController().signal);
+  await stream.next();
+  const first = await stream.next();
+  assert.equal(first.value!.isLast, false);
+  assert.equal(value.source.pulls, 2);
+  const tail = await stream.next();
+  assert.equal(tail.value!.isLast, true);
+  assert.equal(value.source.pulls, 3);
+  await stream.return(undefined);
+  assert.equal(value.source.stops, 1);
+});
+
+test("a missing muxer tail never upgrades the previous fragment to final", async () => {
+  const value = harness(); await value.activate();
+  value.source.packets[1]!.isLast = false;
+  value.source.packets.splice(2);
+  const stream = value.delegate.handleRecordingStreamRequest(5, new AbortController().signal);
+  await stream.next();
+  assert.equal((await stream.next()).value!.isLast, false);
+  await assert.rejects(stream.next(), /terminal-required/);
+  assert.equal(value.source.stops, 1);
+});

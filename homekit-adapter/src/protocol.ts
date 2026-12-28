@@ -318,6 +318,11 @@ const recordingNextFields=object({...recordingJob,status:choice("ready","eos","r
   transfer_id:nullable(uuid),kind:nullable(choice("init","fragment")),sequence:integer(0,0xffffffff),
   total_bytes:integer(0,BULK_LIMITS.recording_fragment),duration_ms:integer(0,4000)});
 const recordingNextResult: Check = value => {
+  if(record(value) && "is_last" in value) {
+    const {is_last, ...fields} = value;
+    if (fields.kind !== "fragment" || typeof is_last !== "boolean") return false;
+    value = fields;
+  }
   if(!recordingNextFields(value)||!record(value))return false;
   if(value.status!=="ready")return (value.status==="eos")===(value.code==="ok") &&
     value.transfer_id===null&&value.kind===null&&value.total_bytes===0&&value.duration_ms===0;

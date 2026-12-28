@@ -798,6 +798,11 @@ class HomeKitBroker:
                     "kind": packet.kind,
                     "total_bytes": len(packet.payload),
                     "duration_ms": packet.duration_ms,
+                    **(
+                        {"is_last": job.stream.fragment_final}
+                        if packet.kind == "fragment" and hasattr(job.stream, "fragment_final")
+                        else {}
+                    ),
                 }
             except StopAsyncIteration:
                 await self._stop_recording(job)

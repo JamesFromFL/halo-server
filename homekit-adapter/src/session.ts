@@ -54,12 +54,14 @@ interface SnapshotJob {
   result: Promise<Buffer>; timer: NodeJS.Timeout; receiver: ReceiveHandle | null; cleanupTimer: NodeJS.Timeout | null;
 }
 export interface NativeRecordingPacket {
+  isLast?: boolean;
   kind: "init" | "fragment";
   data: Buffer;
   sequence: number;
   durationMs: number;
 }
 interface RecordingPull {
+  isLast?: boolean;
   sequence: number;
   transferId: string | null;
   kind: "init" | "fragment" | null;
@@ -503,6 +505,7 @@ export class AdapterSession {
       throw new ProtocolError("unsolicited-recording-ready");
     pull.transferId = payload.transfer_id as string;
     pull.kind = payload.kind as "init" | "fragment";
+    if (typeof payload.is_last === "boolean") pull.isLast = payload.is_last;
     pull.totalBytes = payload.total_bytes as number;
     pull.durationMs = payload.duration_ms as number;
     const valid = (): boolean => !job.retired && job.pull === pull && this.recordingCurrent(id);
@@ -533,7 +536,7 @@ export class AdapterSession {
       const data = Buffer.concat(pull.chunks, pull.length);
       pull.chunks.length = 0;
       pull.length = 0;
-      pull.resolve({ kind: pull.kind!, sequence: pull.sequence, durationMs: pull.durationMs, data });
+      pull.resolve({ ...(pull.isLast === undefined ? {} : {isLast: pull.isLast}), kind: pull.kind!, sequence: pull.sequence, durationMs: pull.durationMs, data });
     }).catch(() => pull.reject(new ProtocolError("recording-transfer-failed"))).finally(() => { pull.chunks.length = 0; pull.length = 0; });
   }
   private retireRecording(id: string, job: RecordingJob, error: Error): void {

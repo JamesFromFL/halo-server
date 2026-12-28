@@ -247,8 +247,19 @@ export class HapRecordingDelegate implements CameraRecordingDelegate {
       yield {data: packet.data, isLast: false};
       packet = await job.native.next(abort.signal); this.assertCurrent(job);
       if (!packet || packet.kind !== "fragment") throw new ProtocolError("recording-fragment-required");
-      // One-fragment lookahead supplies a truthful isLast without discarding a
-      // tail or retaining an unbounded movie. HDS awaits every yielded write.
+      // Current senders identify the real muxer tail. Forward every complete
+      // fragment immediately and reject a missing or inconsistent terminal flag.
+      if (packet.isLast !== undefined) {
+        while (true) {
+          const isLast: boolean = packet.isLast;
+          yield {data: packet.data, isLast};
+          if (isLast) return;
+          packet = await job.native.next(abort.signal); this.assertCurrent(job);
+          if (!packet || packet.kind !== "fragment" || packet.isLast === undefined)
+            throw new ProtocolError("recording-terminal-required");
+        }
+      }
+      // Older producers supply no tail metadata and require lookahead.
       while (true) {
         const following = await job.native.next(abort.signal); this.assertCurrent(job);
         if (following !== null && following.kind !== "fragment") throw new ProtocolError("recording-fragment-required");
