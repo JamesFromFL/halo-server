@@ -77,6 +77,17 @@ class NormalizedRingEvent:
     source_expires_in: float | None
     is_update: bool
 
+    def remaining_seconds(self, *, wall_now: float, now: float) -> float:
+        """Map Ring's creation time and TTL to a bounded local incident window."""
+        # Receipt is monotonic, creation is UTC. Both ages include local queueing,
+        # so subtract only the larger one. Small positive clock skew cannot add TTL.
+        age = wall_now - self.occurred_at
+        queued = now - self.received_at
+        if age < -5 or queued < 0 or self.occurred_at <= 0:
+            return 0.0
+        lifetime = 30.0 if self.source_expires_in is None else min(self.source_expires_in, 30.0)
+        return max(0.0, lifetime - max(age, queued))
+
 
 def normalize_ring_event(
     event: Any,

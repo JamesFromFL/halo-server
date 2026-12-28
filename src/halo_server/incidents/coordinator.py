@@ -69,6 +69,7 @@ class IncidentCoordinator:
     def __init__(
         self,
         *,
+        capture: bool = True,
         quiet_period: float = 30.0,
         readiness_timeout: float = 2.0,
         dedupe_window: float = 300.0,
@@ -77,6 +78,7 @@ class IncidentCoordinator:
         for duration in (quiet_period, readiness_timeout, dedupe_window):
             if type(duration) not in {int, float} or not math.isfinite(duration) or duration <= 0:
                 raise ValueError("incident durations must be finite and positive")
+        self._capture = capture
         self._quiet_period = quiet_period
         self._readiness_timeout = readiness_timeout
         self._dedupe_window = dedupe_window
@@ -158,7 +160,11 @@ class IncidentCoordinator:
         current_time = self._now(now)
         with self._lock:
             actions = self._advance_locked(current_time)
-            if generation != self._generation or self._phase is IncidentPhase.IDLE:
+            if (
+                not self._capture
+                or generation != self._generation
+                or self._phase is IncidentPhase.IDLE
+            ):
                 return actions
             if self._media_ready:
                 return actions
@@ -187,7 +193,11 @@ class IncidentCoordinator:
         current_time = self._now(now)
         with self._lock:
             actions = self._advance_locked(current_time)
-            if generation != self._generation or self._phase is IncidentPhase.IDLE:
+            if (
+                not self._capture
+                or generation != self._generation
+                or self._phase is IncidentPhase.IDLE
+            ):
                 return actions
             self._failure = failure
             self._phase = IncidentPhase.DEGRADED
@@ -258,14 +268,15 @@ class IncidentCoordinator:
 
             if self._phase is IncidentPhase.IDLE:
                 self._start_locked(current_time)
-                actions.append(
-                    IncidentAction(
-                        IncidentActionType.START_CAPTURE,
-                        self._generation,
-                        "ring_update_recovery" if is_update else kind,
-                        event_id,
+                if self._capture:
+                    actions.append(
+                        IncidentAction(
+                            IncidentActionType.START_CAPTURE,
+                            self._generation,
+                            "ring_update_recovery" if is_update else kind,
+                            event_id,
+                        )
                     )
-                )
 
             self._last_signal_at = current_time
             self._quiet_deadline = current_time + self._quiet_period
@@ -329,11 +340,11 @@ class IncidentCoordinator:
 
     def _start_locked(self, now: float) -> None:
         self._generation += 1
-        self._phase = IncidentPhase.WARMING
+        self._phase = IncidentPhase.WARMING if self._capture else IncidentPhase.ACTIVE
         self._started_at = now
         self._last_signal_at = None
         self._quiet_deadline = None
-        self._readiness_deadline = now + self._readiness_timeout
+        self._readiness_deadline = now + self._readiness_timeout if self._capture else None
         self._media_ready = False
         self._motion_published = False
         self._motion_deadline = None
@@ -349,6 +360,8 @@ class IncidentCoordinator:
                     reason,
                 )
             )
+        if not self._capture:
+            return actions
         actions.append(
             IncidentAction(
                 IncidentActionType.STOP_CAPTURE,

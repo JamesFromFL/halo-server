@@ -418,10 +418,9 @@ Recording has its own scoped handle and recording/audio permissions, separate
 from live viewing. One active recording and one explicitly authorized warm
 collector per camera share the existing upstream; each purpose allows two
 globally. Lease renewal has finite absolute limits. Failed cleanup stays charged.
-Public plugin v2/v3 TTL objects retain their original five fields. In direct
-HomeKit mode, an unsolicited Ring event no longer acquires the compatibility
-prewarm lease; event publication remains independent of capture. Dual mode keeps
-its separate legacy event consumer.
+Public plugin v2/v3 TTL objects retain their original five fields. Ring notifications never acquire a compatibility
+lease, including in dual mode. A compatibility client must request its own
+stream. HomeKit recording has separate permission and event checks.
 
 An authorized collector retains bounded real video/original-Opus history and
 frozen SPS/PPS independently of rolling packet eviction. Actual capture/config

@@ -182,7 +182,7 @@ def ring_event(kind=RingEventType.MOTION, *, received_at=100.0):
         type=kind,
         source_kind=kind.value,
         source_state="active",
-        occurred_at=0,
+        occurred_at=time.time(),
         received_at=received_at,
         source_expires_in=180,
         is_update=False,
@@ -244,9 +244,9 @@ async def test_listener_passes_original_receipt_before_any_capture_work(tmp_path
     observed = []
     bridge = service._homekit_bridge
     bridge.notify_event = lambda event, *, received_at: observed.append((event.type, received_at))
-    service._spawn_media_actions = lambda *_args: observed.append(("capture", None))
     event = ring_event(received_at=time.monotonic() - 1)
     service._process_listener_event(
         service._listener_generation, event, service._find_media_device("42")
     )
-    assert observed == [("motion_on", event.received_at), ("capture", None)]
+    assert observed == [("motion_on", event.received_at)]
+    assert not service._media_tasks

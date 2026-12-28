@@ -366,8 +366,8 @@ def test_ring_event_enters_per_camera_incident_and_is_visible_in_status(tmp_path
         type=RingEventType.MOTION,
         source_kind="motion",
         source_state="active",
-        occurred_at=100,
-        received_at=10,
+        occurred_at=time.time(),
+        received_at=time.monotonic(),
         source_expires_in=180,
         is_update=False,
     )
@@ -376,8 +376,8 @@ def test_ring_event_enters_per_camera_incident_and_is_visible_in_status(tmp_path
     status = service.status()
 
     assert status["events"]["recent"][0]["event_id"] == "101"
-    assert status["incidents"]["42"]["phase"] == "warming"
-    assert status["recent_actions"][0]["type"] == "start_capture"
+    assert status["incidents"]["42"]["phase"] == "active"
+    assert status["recent_actions"][0]["type"] == "motion_on"
     assert status["media"]["control"] == "lease_controlled"
 
 
@@ -399,8 +399,8 @@ async def test_logout_stops_listener_and_clears_incident_state(tmp_path):
             type=RingEventType.DOORBELL,
             source_kind="ding",
             source_state="active",
-            occurred_at=100,
-            received_at=10,
+            occurred_at=time.time(),
+            received_at=time.monotonic(),
             source_expires_in=180,
             is_update=False,
         )
@@ -507,7 +507,7 @@ def test_event_state_callback_is_marshaled_to_daemon_loop(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_motion_event_acquires_generation_named_media_lease(tmp_path):
+async def test_notification_only_incident_never_owns_camera(tmp_path):
     sessions = FakeSessions()
     camera = SimpleNamespace(id=42, name="Front Door")
     sessions.client.all_devices = [camera]
@@ -524,8 +524,8 @@ async def test_motion_event_acquires_generation_named_media_lease(tmp_path):
         type=RingEventType.MOTION,
         source_kind="motion",
         source_state="active",
-        occurred_at=100,
-        received_at=10,
+        occurred_at=time.time(),
+        received_at=time.monotonic(),
         source_expires_in=180,
         is_update=False,
     )
@@ -533,11 +533,11 @@ async def test_motion_event_acquires_generation_named_media_lease(tmp_path):
     service._process_event(event)
     await service._drain_media_tasks()
 
-    media = service._media_sessions["42"]
-    assert [(str(purpose), lease_id) for purpose, lease_id in media.acquired] == [
-        ("event", "incident-1")
-    ]
-    assert service.status()["media"]["active_upstreams"] == 1
+    assert not service._media_sessions
+    assert service.status()["media"]["active_upstreams"] == 0
+    incident = service._incidents["42"]
+    assert incident.tick(now=incident.snapshot().started_at + 3) == []
+    assert not incident.snapshot().failure
 
 
 @pytest.mark.asyncio
@@ -585,7 +585,7 @@ async def test_media_actions_for_different_cameras_do_not_share_a_lock(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_account_invalidation_releases_in_flight_event_acquire(tmp_path):
+async def test_account_invalidation_releases_in_flight_viewer_acquire(tmp_path):
     acquire_entered = threading.Event()
     allow_acquire = threading.Event()
     created_sessions = []
@@ -606,7 +606,7 @@ async def test_account_invalidation_releases_in_flight_event_acquire(tmp_path):
     service = _service(tmp_path, sessions, BlockingMediaSession)
     service._media_client = sessions.client
 
-    acquire = asyncio.create_task(service._execute_media_actions("1", [], 1))
+    acquire = asyncio.create_task(service._acquire_rtsp_consumer("1"))
     for _ in range(100):
         if acquire_entered.is_set():
             break
@@ -619,11 +619,12 @@ async def test_account_invalidation_releases_in_flight_event_acquire(tmp_path):
     assert service._media_client is None
 
     allow_acquire.set()
-    await acquire
+    with pytest.raises(RuntimeError, match="ownership changed"):
+        await acquire
     await stop
 
     media = created_sessions[0]
-    assert media.released == ["incident-1"]
+    assert len(media.released) == 1 and media.released[0].startswith("rtsp-")
     assert media.stop_reasons == ["account_replaced"]
 
 
@@ -642,7 +643,7 @@ def test_failed_media_session_is_not_reported_as_an_active_upstream(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_source_motion_precedes_media_readiness_and_quiet_stop_releases_lease(
+async def test_motion_and_quiet_stop_do_not_touch_an_independent_viewer(
     tmp_path,
 ):
     sessions = FakeSessions()
@@ -661,31 +662,26 @@ async def test_source_motion_precedes_media_readiness_and_quiet_stop_releases_le
             type=RingEventType.MOTION,
             source_kind="motion",
             source_state="active",
-            occurred_at=100,
-            received_at=10,
+            occurred_at=time.time(),
+            received_at=time.monotonic(),
             source_expires_in=180,
             is_update=False,
         )
     )
     await service._drain_media_tasks()
-    media = service._media_sessions["42"]
+    assert not service._media_sessions
+    media, lease = await service._acquire_rtsp_consumer("42")
     media.state = MediaSessionState.READY
-
-    service._reconcile_media_state()
-
     incident = service._incidents["42"].snapshot()
-    assert incident.media_ready is True
-    assert incident.motion_published is True
-    published_types = [str(action["type"]) for action in service._recent_actions]
-    assert published_types.count("motion_on") == 1
-    assert published_types.index("motion_on") < published_types.index("media_ready")
-
+    assert not incident.media_ready and incident.motion_published
+    assert [str(a["type"]) for a in service._recent_actions] == ["motion_on"]
     stop_actions = service._incidents["42"].tick(now=incident.quiet_deadline)
     service._handle_incident_actions("42", stop_actions)
     await service._drain_media_tasks()
-
-    assert media.released == ["incident-1"]
+    assert media.released == []
     assert service._incidents["42"].snapshot().phase == "idle"
+    await service._close_rtsp_consumer_async("42", lease)
+    assert media.released == [lease]
 
 
 @pytest.mark.asyncio
@@ -712,8 +708,8 @@ async def test_callbacks_from_replaced_listener_are_ignored(tmp_path):
         type=RingEventType.MOTION,
         source_kind="motion",
         source_state="active",
-        occurred_at=100,
-        received_at=10,
+        occurred_at=time.time(),
+        received_at=time.monotonic(),
         source_expires_in=180,
         is_update=False,
     )
@@ -782,8 +778,8 @@ def test_only_downstream_incident_actions_enter_plugin_event_journal(tmp_path):
             type=RingEventType.MOTION,
             source_kind="motion",
             source_state="active",
-            occurred_at=100,
-            received_at=10,
+            occurred_at=time.time(),
+            received_at=time.monotonic(),
             source_expires_in=180,
             is_update=False,
         )
@@ -800,7 +796,7 @@ def test_only_downstream_incident_actions_enter_plugin_event_journal(tmp_path):
         after_sequence=0,
     )
 
-    assert [event.type for event in events] == ["motion_on", "media_ready"]
+    assert [event.type for event in events] == ["motion_on"]
     assert all(event.camera_id == "42" for event in events)
 
 
@@ -816,8 +812,8 @@ def test_doorbell_enters_plugin_journal_immediately(tmp_path):
             type=RingEventType.DOORBELL,
             source_kind="ding",
             source_state="active",
-            occurred_at=100,
-            received_at=10,
+            occurred_at=time.time(),
+            received_at=time.monotonic(),
             source_expires_in=180,
             is_update=False,
         )
@@ -1996,8 +1992,8 @@ def test_account_manager_publication_hides_old_observations_before_service_hando
         type=RingEventType.DOORBELL,
         source_kind="ding",
         source_state="active",
-        occurred_at=100,
-        received_at=10,
+        occurred_at=time.time(),
+        received_at=time.monotonic(),
         source_expires_in=180,
         is_update=False,
     )

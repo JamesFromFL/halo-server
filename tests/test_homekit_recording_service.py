@@ -1,34 +1,37 @@
 """Real daemon leases stay independent of unsolicited direct-mode events."""
 
 import asyncio
+import time
+from dataclasses import replace
 
 import pytest
+from test_homekit_admin import ring_event
 from test_native_service import service_fixture
 
 from halo_server.configuration import ServerMode
-from halo_server.incidents.coordinator import IncidentAction, IncidentActionType
 from halo_server.media.leases import LeasePurpose
+from halo_server.ring.events import RingEventType
 
 
 @pytest.mark.asyncio
-async def test_direct_mode_event_cannot_start_compatibility_capture(tmp_path):
-    service, _, _ = service_fixture(tmp_path)
+@pytest.mark.parametrize("mode", list(ServerMode))
+@pytest.mark.parametrize("kind", [RingEventType.MOTION, RingEventType.DOORBELL])
+async def test_notification_alone_never_opens_media_in_any_mode(tmp_path, mode, kind):
+    service, _, _ = service_fixture(tmp_path, mode=mode)
     service._main_loop = asyncio.get_running_loop()
-    await service._execute_media_actions("42", [], 17)
+    event = ring_event(kind, received_at=time.monotonic())
+    service._process_event(event)
+    service._process_event(event)
+    await service._drain_media_tasks()
     assert not service._media_sessions
-
-
-@pytest.mark.asyncio
-async def test_dual_mode_preserves_separate_legacy_event_lease(tmp_path):
-    service, _, _ = service_fixture(tmp_path, mode=ServerMode.DUAL)
-    service._main_loop = asyncio.get_running_loop()
-    await service._execute_media_actions("42", [], 17)
-    capture = service._media_sessions["42"]
-    assert capture.acquired == [LeasePurpose.EVENT]
-    await service._execute_media_actions(
-        "42", [IncidentAction(IncidentActionType.STOP_CAPTURE, 17, "fixture")], None
-    )
-    assert not capture.leases
+    assert service._plugin_events.latest_sequence == 1
+    coordinator = service._incidents["42"]
+    current = coordinator.snapshot()
+    assert current.readiness_deadline is None
+    assert not coordinator.tick(now=current.started_at + 3)
+    assert coordinator.snapshot().failure is None
+    assert not coordinator.on_media_ready(current.generation)
+    assert not coordinator.on_media_failed(current.generation, "unrelated")
 
 
 @pytest.mark.asyncio
@@ -60,3 +63,34 @@ async def test_recording_lease_cannot_start_after_admission_was_revoked(tmp_path
             "42", LeasePurpose.HOMEKIT_RECORDING, admission=lambda: False
         )
     assert not service._media_sessions
+
+
+@pytest.mark.parametrize("mode", list(ServerMode))
+@pytest.mark.parametrize("kind", [RingEventType.MOTION, RingEventType.DOORBELL])
+@pytest.mark.parametrize(
+    "source_age,queued,ttl", [(600, 0, 180), (0, 31, None), (-60, 0, 5), (2, 0, 1)]
+)
+def test_expired_push_is_discarded_before_notification_or_media(
+    tmp_path, mode, kind, source_age, queued, ttl
+):
+    service, _, _ = service_fixture(tmp_path, mode=mode)
+    event = replace(
+        ring_event(kind, received_at=time.monotonic() - queued),
+        occurred_at=time.time() - source_age,
+        source_expires_in=ttl,
+    )
+    service._process_event(event)
+    assert service._expired_events == 1
+    assert not service._incidents and not service._recent_events
+    assert not service._media_tasks and not service._media_sessions
+    assert service._plugin_events.latest_sequence == 0
+
+
+def test_event_age_subtracts_queue_delay_once_and_never_extends_source_lifetime():
+    event = replace(ring_event(received_at=10), occurred_at=100, source_expires_in=9)
+    assert event.remaining_seconds(wall_now=107, now=15) == 2
+    assert event.remaining_seconds(wall_now=100, now=15) == 4
+    assert event.remaining_seconds(wall_now=95, now=10) == 9
+    assert event.remaining_seconds(wall_now=109, now=10) == 0
+    assert replace(event, source_expires_in=None).remaining_seconds(wall_now=100, now=10) == 30
+    assert replace(event, occurred_at=0).remaining_seconds(wall_now=0, now=10) == 0

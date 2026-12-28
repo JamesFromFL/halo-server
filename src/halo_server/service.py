@@ -297,6 +297,7 @@ class HaloService:
         self._device_monitor = DeviceMonitor(self)
         self._event_state = EventConnectionState.OFFLINE
         self._incidents: dict[str, IncidentCoordinator] = {}
+        self._expired_events = 0
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=RECENT_EVENT_LIMIT)
         self._recent_actions: deque[dict[str, Any]] = deque(maxlen=RECENT_EVENT_LIMIT)
         self._main_loop: asyncio.AbstractEventLoop | None = None
@@ -351,6 +352,7 @@ class HaloService:
     def _retire_account_observations(self) -> None:
         self._device_monitor.invalidate()
         self._incidents.clear()
+        self._expired_events = 0
         self._recent_events.clear()
         self._recent_actions.clear()
         self._plugin_events.reset()
@@ -1009,6 +1011,7 @@ class HaloService:
                 "connection": self._event_state
                 if authority_current
                 else EventConnectionState.OFFLINE,
+                "expired": self._expired_events if authority_current else 0,
                 "recent": list(self._recent_events)[-25:] if authority_current else [],
             },
             "cameras": devices,
@@ -1387,12 +1390,16 @@ class HaloService:
             or self._find_media_device(event.camera_id) is not source_device
         ):
             return
-        self._process_event(event, source_received_at=event.received_at)
+        self._process_event(event)
 
-    def _process_event(
-        self, event: NormalizedRingEvent, *, source_received_at: float | None = None
-    ) -> None:
-        if event.type in {RingEventType.MOTION, RingEventType.DOORBELL} and not event.is_update:
+    def _process_event(self, event: NormalizedRingEvent) -> None:
+        now = time.monotonic()
+        remaining = event.remaining_seconds(wall_now=time.time(), now=now)
+        eligible = event.type in {RingEventType.MOTION, RingEventType.DOORBELL}
+        if eligible and not remaining:
+            self._expired_events += 1
+            return
+        if eligible and not event.is_update:
             self._owner_activity.record(
                 "event",
                 str(event.type),
@@ -1412,29 +1419,24 @@ class HaloService:
                 "is_update": event.is_update,
             }
         )
-        coordinator = self._incidents.setdefault(event.camera_id, IncidentCoordinator())
+        if not eligible:
+            return
+        coordinator = self._incidents.setdefault(
+            event.camera_id, IncidentCoordinator(capture=False)
+        )
         if event.type is RingEventType.MOTION:
             actions = coordinator.on_motion(
                 event.event_id,
                 is_update=event.is_update,
-                expires_in=event.source_expires_in,
-                received_at=source_received_at,
+                expires_in=remaining,
+                now=now,
             )
-        elif event.type is RingEventType.DOORBELL:
-            actions = coordinator.on_doorbell(event.event_id, is_update=event.is_update)
         else:
-            actions = []
-        generation = coordinator.snapshot().generation
+            actions = coordinator.on_doorbell(event.event_id, is_update=event.is_update, now=now)
+        # A notification is not a media consumer. Compatibility clients request
+        # their own lease, and HomeKit handles recording admission separately.
         self._handle_incident_actions(
-            event.camera_id,
-            actions,
-            source_received_at=source_received_at,
-            ensure_event_generation=(
-                generation
-                if event.type in {RingEventType.MOTION, RingEventType.DOORBELL}
-                and coordinator.snapshot().phase != "idle"
-                else None
-            ),
+            event.camera_id, actions, source_received_at=event.received_at
         )
 
     async def _tick_incidents(self) -> None:
@@ -1449,7 +1451,6 @@ class HaloService:
                 self._handle_incident_actions(camera_id, coordinator.tick())
             for session in list(self._media_sessions.values()):
                 await asyncio.to_thread(session.expire)
-            self._reconcile_media_state()
 
     async def _refresh_inventory_loop(self) -> None:
         while not self._stop_requested.is_set():
@@ -1569,7 +1570,6 @@ class HaloService:
         camera_id: str,
         actions: list[IncidentAction],
         *,
-        ensure_event_generation: int | None = None,
         source_received_at: float | None = None,
     ) -> None:
         for action in actions:
@@ -1615,101 +1615,6 @@ class HaloService:
                     # A manager thread can publish a replacement while this
                     # event-loop callback serializes an old source fact.
                     continue
-        if ensure_event_generation is not None or any(
-            action.type is IncidentActionType.STOP_CAPTURE for action in actions
-        ):
-            self._spawn_media_actions(
-                camera_id,
-                actions,
-                ensure_event_generation,
-            )
-
-    def _spawn_media_actions(
-        self,
-        camera_id: str,
-        actions: list[IncidentAction],
-        ensure_event_generation: int | None,
-    ) -> None:
-        loop = self._main_loop
-        if loop is None or loop.is_closed():
-            return
-        task = loop.create_task(
-            self._execute_media_actions(
-                camera_id,
-                actions,
-                ensure_event_generation,
-            ),
-            name=f"media-actions-{camera_id}",
-        )
-        self._media_tasks.add(task)
-        task.add_done_callback(self._media_task_done)
-
-    async def _execute_media_actions(
-        self,
-        camera_id: str,
-        actions: list[IncidentAction],
-        ensure_event_generation: int | None,
-    ) -> None:
-        async with self._camera_media_lock(camera_id):
-            epoch = self._media_epoch
-            session = self._media_sessions.get(camera_id)
-            for action in actions:
-                if action.type is IncidentActionType.STOP_CAPTURE and session is not None:
-                    await asyncio.to_thread(
-                        session.release,
-                        _event_lease_id(action.generation),
-                    )
-            if ensure_event_generation is None:
-                return
-            if not self._camera_privacy_allowed(camera_id, LeasePurpose.EVENT):
-                return
-            if self.configuration.homekit_enabled and not self.configuration.compatibility_enabled:
-                # Direct-mode recording demand has its own scoped policy and
-                # lease owner. An unsolicited event must not bypass HomeKit-off
-                # by acquiring the compatibility prewarm lease.
-                return
-            client = self._media_client
-            if client is None or not self._account_authority_current():
-                return
-            if session is None:
-                session = self._create_media_session(camera_id)
-                if session is None:
-                    self._media_failed(
-                        camera_id,
-                        ensure_event_generation,
-                        "camera_unavailable",
-                    )
-                    return
-            if not self._camera_source_current(camera_id, session):
-                self._media_failed(camera_id, ensure_event_generation, "camera_unavailable")
-                return
-            try:
-                await acquire_owned(
-                    session,
-                    LeasePurpose.EVENT,
-                    _event_lease_id(ensure_event_generation),
-                )
-            except Exception:
-                if epoch != self._media_epoch or self._media_sessions.get(camera_id) is not session:
-                    return
-                _log.exception("Could not start event media for Ring camera %s", camera_id)
-                self._media_failed(
-                    camera_id,
-                    ensure_event_generation,
-                    "receiver_start_failed",
-                )
-                return
-            if (
-                epoch != self._media_epoch
-                or self._media_sessions.get(camera_id) is not session
-                or not self._account_authority_current()
-                or not self._camera_source_current(camera_id, session)
-                or not self._camera_privacy_allowed(camera_id, LeasePurpose.EVENT)
-            ):
-                await owned_thread(
-                    session.release,
-                    _event_lease_id(ensure_event_generation),
-                )
 
     def _create_media_session(self, camera_id: str) -> CameraMediaSession | None:
         if not self._captures.can_admit(camera_id):
@@ -1936,36 +1841,6 @@ class HaloService:
                 if str(getattr(candidate, "id", "")) == camera_id
             ),
             None,
-        )
-
-    def _reconcile_media_state(self) -> None:
-        for camera_id, session in self._media_sessions.items():
-            coordinator = self._incidents.get(camera_id)
-            if coordinator is None:
-                continue
-            incident = coordinator.snapshot()
-            if incident.phase == "idle":
-                continue
-            media = session.snapshot()
-            if media.state is MediaSessionState.READY and not incident.media_ready:
-                self._handle_incident_actions(
-                    camera_id,
-                    coordinator.on_media_ready(incident.generation),
-                )
-            elif (
-                media.state is MediaSessionState.FAILED
-                and media.failure
-                and media.failure != incident.failure
-            ):
-                self._media_failed(camera_id, incident.generation, media.failure)
-
-    def _media_failed(self, camera_id: str, generation: int, failure: str) -> None:
-        coordinator = self._incidents.get(camera_id)
-        if coordinator is None:
-            return
-        self._handle_incident_actions(
-            camera_id,
-            coordinator.on_media_failed(generation, failure),
         )
 
     async def _drain_media_tasks(self) -> None:
@@ -2848,10 +2723,6 @@ class HaloService:
         except BaseException:
             future.cancel()
             raise
-
-
-def _event_lease_id(incident_generation: int) -> str:
-    return f"incident-{incident_generation}"
 
 
 def _require_source_admission(admission: Callable[[], bool] | None) -> None:
