@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+from array import array
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -34,19 +35,28 @@ SCENARIO = Path(__file__).with_name("fixtures").joinpath("homekit-recording-s12.
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["video", "audio", "shutdown", "privacy"])
+@pytest.mark.parametrize("mode", ["video", "audio", "shutdown", "privacy", "delayed"])
 async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(tmp_path, mode):
-    audio = mode == "audio"
+    delayed = mode == "delayed"
+    audio = mode == "audio" or delayed
     broker, old_boot, _, service, client, _ = await setup_broker(tmp_path)
     await broker.retired(old_boot)
     loop = asyncio.get_running_loop()
     source, original = RecordingSourceBuffer(), OriginalOpusBuffer()
-    video, sps, pps = encoded_video()
-    opus = encoded_audio() if audio else []
+    if delayed:
+        video, sps, pps = encoded_video(width=1920, height=1080, frames=145, gop=60)
+        assert [i for i, packet in enumerate(video) if packet.is_keyframe] == [0, 60, 120]
+        opus = encoded_audio(frames=490, audible=True)
+    else:
+        video, sps, pps = encoded_video()
+        opus = encoded_audio() if audio else []
     resources, opened_configurations = [], []
 
     async def acquire(scope, *, admission, warm=False):
         assert admission() and not warm and not resources
+        if delayed:
+            await asyncio.sleep(6.1)
+            assert admission()
         resource = Resource(source, original, sps, pps, loop.time())
         resources.append(resource)
         return resource
@@ -196,11 +206,13 @@ async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(t
         current = service.homekit.inventory().cameras[0].scope
         assert owner.status(current).state == "waiting_for_event" and not resources
         now = loop.time()
-        event[0] = RecordingEvent(1, now, now + 4)
+        # The delayed synthetic event spans acquisition and a full GOP. Its
+        # opening credit remains short, and the broker ends on quiet + postroll.
+        event[0] = RecordingEvent(1, now, now + (13 if delayed else 4))
         owner.offer(broker.boot_id, current, event[0], expires=now + 4)
         assert not resources
         await runtime.send("status", {"state": "ready", "reason": "event-ready"})
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(10 if delayed else 3):
             while not resources:
                 await asyncio.sleep(0.001)
         base, audio_cursor = loop.time() + 0.01, 0
@@ -239,7 +251,7 @@ async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(t
         assert process.returncode == 0
         assert json.loads((tmp_path / "network.json").read_text())["attempts"] == []
         assert opened_configurations and opened_configurations[0].video.max_bit_rate == 2000
-        assert opened_configurations[0].i_frame_interval_ms == 1000
+        assert opened_configurations[0].i_frame_interval_ms == (4000 if delayed else 1000)
         assert (opened_configurations[0].audio is not None) == audio
         assert (
             not manager.pending_resources
@@ -251,7 +263,7 @@ async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(t
             resource.closed for resource in resources
         )
         assert not _OWNED
-        if mode in {"video", "audio"}:
+        if mode in {"video", "audio", "delayed"}:
             summary = broker.recording_trace.snapshot(current)
             assert summary["end_reason"] == "quiet" and not summary["active"]
             assert summary["stages"]["final"]["count"] == 1
@@ -261,14 +273,49 @@ async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(t
             packets = [path.read_bytes() for path in sorted(tmp_path.glob("packet-*.mp4"))]
             assert len(packets) >= 3
             movie = inspect_init(packets[0], audio=audio)
+            if delayed:
+                selected = opened_configurations[0].video
+                assert (selected.width, selected.height, selected.fps) == (1920, 1080, 15)
+                assert len(packets) >= 4
+                assert summary["video_delay_ms"] >= 6100 and summary["audio_delay_ms"] >= 6100
+                assert summary["stages"]["source"]["outcome"] == "ready"
+                assert summary["stages"]["stop"]["outcome"] == "released"
+                assert summary["stages"]["hds"]["count"] == 1
+                assert summary["stages"]["fragment"]["count"] == len(packets) - 1
+                assert summary["elapsed_ms"] < 30_000
+                hds = json.loads((tmp_path / "hds.json").read_text())
+                assert hds["eos"] and hds["packets"] == len(packets)
+                assert hds["encryptedFrames"] > hds["packets"]
             for fragment in packets[1:]:
                 assert 0 < inspect_fragment(fragment, movie).duration_seconds <= 4
                 with av.open(io.BytesIO(packets[0] + fragment)) as container:
                     assert bool(container.streams.audio) == audio
-                    assert list(container.decode(video=0))
+                    count = 0
+                    for frame in container.decode(video=0):
+                        assert count or frame.key_frame
+                        assert not frame.is_corrupt
+                        if delayed:
+                            assert (frame.width, frame.height) == (1920, 1080)
+                        count += 1
+                    assert count
             with av.open(io.BytesIO(b"".join(packets))) as container:
                 if audio:
-                    assert list(container.decode(audio=0))
+                    sound = list(container.decode(audio=0))
+                    assert sound
+                    if delayed:
+                        assert all(
+                            f.sample_rate == 24000 and f.format.name == "fltp" for f in sound
+                        )
+                        # Exclude codec priming and padding. Verify the generated
+                        # 550 Hz tone survives, rather than accepting any noise.
+                        tone = array("f")
+                        assert len(sound) > 182
+                        for frame in sound[1:-1]:
+                            samples = array("f", bytes(frame.planes[0])[: 4 * frame.samples])
+                            assert 0.05 < max(map(abs, samples)) < 1
+                            tone.extend(samples)
+                        cycles = sum(a < 0 <= b for a, b in zip(tone, tone[1:], strict=False))
+                        assert 545 < 24000 * cycles / len(tone) < 555
         if mode == "privacy":
             assert store.load().camera(scope.profile_id, "42").preferences.active is False
     finally:

@@ -10,7 +10,7 @@ const root = __ROOT__, hap = await import(__HAP__);
 const { ControlChannel } = await import(`${root}/ipc.js`), { BulkChannel } = await import(`${root}/bulk.js`);
 const { AdapterSession } = await import(`${root}/session.js`), { HapRecordingDelegate } = await import(`${root}/recording.js`);
 const { FEATURES } = await import(`${root}/protocol.js`);
-const mode = __MODE__, audio = mode === 'audio', key = Buffer.alloc(32, 7), parts = new Map();
+const mode = __MODE__, delayed = mode === 'delayed', audio = mode === 'audio' || delayed, key = Buffer.alloc(32, 7), parts = new Map();
 const control = new ControlChannel(new Socket({
   fd: Number(process.env.HALO_CONTROL_FD), readable: true, writable: true
 }));
@@ -115,8 +115,8 @@ async function exercise() {
       prebufferLength: 4000, eventTriggerTypes: [1], mediaContainerConfiguration: { type: 0, fragmentLength: 4000 },
       videoCodec: {
         type: 0, parameters: {
-          profile: 1, level: 2, bitRate: 2000, iFrameInterval: 1000
-        }, resolution: [1280, 720, 15]
+          profile: 1, level: 2, bitRate: 2000, iFrameInterval: delayed ? 4000 : 1000
+        }, resolution: delayed ? [1920, 1080, 15] : [1280, 720, 15]
       },
       audioCodec: {
         type: 0, audioChannels: 1, bitrateMode: 0, samplerate: 2, bitrate: 32

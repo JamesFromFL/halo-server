@@ -2,6 +2,8 @@
 
 import asyncio
 import io
+import math
+import struct
 from dataclasses import replace
 from fractions import Fraction
 from uuid import uuid4
@@ -19,9 +21,9 @@ from halo_server.media.recording import RecordingAudioConfiguration, RecordingCo
 from halo_server.media.recording_capture import RecordingCaptureManager, RecordingSourceBuffer
 
 
-def encoded_video():
+def encoded_video(*, width=1280, height=720, frames=91, gop=30):
     encoder = av.CodecContext.create("libx264", "w")
-    encoder.width, encoder.height, encoder.pix_fmt = 1280, 720, "yuv420p"
+    encoder.width, encoder.height, encoder.pix_fmt = width, height, "yuv420p"
     encoder.time_base, encoder.framerate = Fraction(1, 15), Fraction(15)
     encoder.thread_count = 1
     encoder.options = {
@@ -29,11 +31,11 @@ def encoded_video():
         "tune": "zerolatency",
         "profile": "main",
         "level": "4.0",
-        "x264-params": "keyint=30:min-keyint=30:scenecut=0:bframes=0:threads=1",
+        "x264-params": f"keyint={gop}:min-keyint={gop}:scenecut=0:bframes=0:threads=1",
     }
     packets = []
-    for number in range(91):
-        frame = av.VideoFrame(1280, 720, "yuv420p")
+    for number in range(frames):
+        frame = av.VideoFrame(width, height, "yuv420p")
         for index, plane in enumerate(frame.planes):
             plane.update(bytes([48 + number % 64 if index == 0 else 128]) * plane.buffer_size)
         frame.pts = number
@@ -45,15 +47,21 @@ def encoded_video():
     return packets, sps, pps
 
 
-def encoded_audio():
+def encoded_audio(*, frames=306, audible=False):
     encoder = av.CodecContext.create("libopus", "w")
     encoder.sample_rate, encoder.layout, encoder.format = 48000, "mono", "s16"
     encoder.time_base, encoder.bit_rate, encoder.thread_count = Fraction(1, 48000), 32000, 1
     packets = []
-    for number in range(306):
+    # 11 complete sine cycles per Opus frame, continuous across the boundary.
+    samples = (
+        struct.pack("<960h", *(round(8192 * math.sin(math.tau * 11 * i / 960)) for i in range(960)))
+        if audible
+        else bytes(1920)
+    )
+    for number in range(frames):
         frame = av.AudioFrame(format="s16", layout="mono", samples=960)
         frame.sample_rate, frame.time_base, frame.pts = 48000, Fraction(1, 48000), number * 960
-        frame.planes[0].update(bytes(frame.planes[0].buffer_size))
+        frame.planes[0].update(samples.ljust(frame.planes[0].buffer_size, b"\0"))
         packets.extend(encoder.encode(frame))
     packets.extend(encoder.encode(None))
     return [bytes(packet) for packet in packets]
