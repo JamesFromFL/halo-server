@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import json
 import re
+import time
+from collections import deque
 from importlib.metadata import PackageNotFoundError, version
 
 from cryptography.exceptions import InvalidTag
@@ -13,7 +17,15 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from firebase_messaging import FcmPushClient, FcmRegisterConfig
 from http_ece import ECEException
 from ring_doorbell import RingEventListener
-from ring_doorbell.const import FCM_API_KEY, FCM_APP_ID, FCM_PROJECT_ID, FCM_RING_SENDER_ID
+from ring_doorbell.const import (
+    FCM_API_KEY,
+    FCM_APP_ID,
+    FCM_PROJECT_ID,
+    FCM_RING_SENDER_ID,
+    PUSH_ACTION_INTERCOM_UNLOCK,
+)
+
+from halo_server.ring.push_health import PushHealth
 
 
 class RingPushCompatibilityError(RuntimeError):
@@ -78,6 +90,33 @@ def _canonical_header(value: str, expected_bytes: int) -> str:
 
 
 class _HaloFcmPushClient(FcmPushClient):
+    def __init__(self, *args, health=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.health = health or PushHealth()
+        self._reset_times = deque()
+
+    async def _reset(self):
+        # SDK heartbeat resets bypass its sequential error cutoff entirely.
+        if not self.do_listen or (self.reset_lock and self.reset_lock.locked()):
+            return
+        now = time.monotonic()
+        while self._reset_times and now - self._reset_times[0] >= 300:
+            self._reset_times.popleft()
+        if len(self._reset_times) >= 3:
+            self._terminate()
+            return
+        self._reset_times.append(now)
+        self.health.count("transport_resets")
+        await super()._reset()
+
+    async def stop(self):
+        # SDK 0.4.5 does not initialize its stop lock until start(), and
+        # stop() cancels tasks without waiting for their transport teardown.
+        if self.stopping_lock is not None:
+            await super().stop()
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+
     def _app_data_by_key(self, p, key, do_not_raise=False):
         if key not in {"crypto-key", "encryption", "subtype"}:
             return super()._app_data_by_key(p, key, do_not_raise)
@@ -103,17 +142,58 @@ class _HaloFcmPushClient(FcmPushClient):
         return FcmPushClient._decrypt_raw_data(credentials, crypto_key, salt, raw_data)
 
     def _handle_data_message(self, msg):
+        self.health.count("messages")
         try:
             return super()._handle_data_message(msg)
         except _InvalidPushHeader:
             # Returning lets the SDK acknowledge this malformed message rather
             # than redeliver it indefinitely. No payload or identifier is logged.
+            self.health.count("header_rejected")
             self._log_warn_with_limit("Ignoring malformed Ring push encryption header")
         except (ECEException, InvalidTag):
+            self.health.count("payload_rejected")
             self._log_warn_with_limit("Ignoring unreadable Ring push payload")
 
+    def _log_warn_with_limit(self, msg, *args):
+        # The SDK includes a persistent ID in its non-JSON payload warning.
+        if msg == "Failed to decrypt data for message %s":
+            return super()._log_warn_with_limit("Ring push payload was not JSON")
+        return super()._log_warn_with_limit(msg, *args)
 
-def create_ring_event_listener(ring, credentials, updated, *, config):
+
+class _HaloRingEventListener(RingEventListener):
+    """Keep the pinned SDK parsers but never log raw event data or IDs."""
+
+    def __init__(self, *args, health, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.health = health
+
+    def _on_notification(self, notification, persistent_id, obj=None):
+        self.health.count("callbacks")
+        try:
+            data = notification["data"]
+            event = None
+            if "gcmData" in data:
+                legacy = json.loads(data["gcmData"])
+                if "ding" in legacy or legacy.get("action") == PUSH_ACTION_INTERCOM_UNLOCK:
+                    event = self._get_legacy_ring_event(legacy)
+            elif data.get("android_config") is not None and data.get("data") is not None:
+                event = self._get_ring_event(data)
+            if event is None:
+                self.health.count("parse_rejected")
+                return
+            self._check_is_update(event)
+        except Exception:
+            self.health.count("parse_rejected")
+            return
+        for callback in self._callbacks.values():
+            try:
+                callback(event)
+            except Exception:
+                self.health.count("callback_failures")
+
+
+def create_ring_event_listener(ring, credentials, updated, *, config, health=None):
     """Install an isolated receiver while preserving the SDK's listener lifecycle."""
     try:
         compatible = (
@@ -124,7 +204,9 @@ def create_ring_event_listener(ring, credentials, updated, *, config):
     if not compatible:
         raise RingPushCompatibilityError("unsupported-ring-push-contract")
 
-    listener = RingEventListener(ring, credentials, updated, config=config)
+    listener = _HaloRingEventListener(
+        ring, credentials, updated, config=config, health=health or PushHealth()
+    )
     # Mirror ring-doorbell 0.9.14 start(): a preinstalled receiver is reused.
     # This changes one listener instance, never either SDK's global classes.
     listener._receiver = _HaloFcmPushClient(
@@ -133,6 +215,7 @@ def create_ring_event_listener(ring, credentials, updated, *, config):
         listener._credentials,
         listener._credentials_updated_cb,
         config=listener._config,
+        health=listener.health,
         http_client_session=listener._ring.auth._session,
     )
     return listener

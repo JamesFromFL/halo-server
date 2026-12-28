@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import contextlib
 import json
 import logging
 import math
@@ -24,10 +23,16 @@ from ring_doorbell.const import (
     PUSH_NOTIFICATION_MOTION,
 )
 
+from halo_server.ring.push_health import PushHealth
+
 _log = logging.getLogger(__name__)
 
 RECONNECT_MIN = 1.0
 RECONNECT_MAX = 30.0
+MAX_RECONNECTS = 3
+STABLE_CONNECTION = 300.0
+TRANSPORT_TIMEOUT = 45.0
+REGISTRATION_TIMEOUT = 30.0
 MONITOR_INTERVAL = 2.0
 STOP_TIMEOUT = 5.0
 START_TIMEOUT = 5.0
@@ -148,6 +153,7 @@ class EventListener:
         self._lock = threading.Lock()
         self._future: concurrent.futures.Future | None = None
         self._state = EventConnectionState.OFFLINE
+        self._health = PushHealth()
         self._startup_ready = threading.Event()
         self._startup_error: BaseException | None = None
         self._credentials = (
@@ -165,12 +171,17 @@ class EventListener:
         with self._lock:
             return self._future is not None and not self._future.done()
 
+    def diagnostics(self) -> dict:
+        """Report transport separately from registration and event delivery."""
+        return {"transport": self.state.value, **self._health.snapshot()}
+
     def start(self) -> concurrent.futures.Future:
         """Start listening without blocking; repeated calls are idempotent."""
         with self._lock:
             if self._future is not None and not self._future.done():
                 return self._future
             self._stop.clear()
+            self._health = PushHealth()
             self._startup_ready.clear()
             self._startup_error = None
             coroutine = self._run()
@@ -218,8 +229,8 @@ class EventListener:
             future.result(timeout=STOP_TIMEOUT)
         except concurrent.futures.TimeoutError:
             future.cancel()
-        except (concurrent.futures.CancelledError, Exception) as exc:
-            _log.debug("Ring event listener stopped with an error: %s", exc)
+        except Exception:
+            _log.debug("Ring event listener stopped with an error")
         finally:
             with self._lock:
                 if self._future is future:
@@ -227,15 +238,18 @@ class EventListener:
             self._set_state(EventConnectionState.OFFLINE)
 
     def _emit(self, event: Any) -> None:
-        try:
-            normalized = normalize_ring_event(event)
-        except EventNormalizationError as exc:
-            _log.warning("Ignoring malformed Ring event: %s", exc)
+        if self._stop.is_set():
             return
         try:
+            normalized = normalize_ring_event(event)
+        except (EventNormalizationError, OverflowError):
+            self._health.count("parse_rejected")
+            return
+        self._health.count("parsed")
+        try:
             self._on_event(normalized)
-        except Exception as exc:
-            _log.exception("Ring event callback failed: %s", exc)
+        except Exception:
+            self._health.count("callback_failures")
 
     def _set_state(self, state: EventConnectionState) -> None:
         callback = None
@@ -247,10 +261,12 @@ class EventListener:
         if callback is not None:
             try:
                 callback(state)
-            except Exception as exc:
-                _log.debug("Ring connection-state callback failed: %s", exc)
+            except Exception:
+                _log.debug("Ring connection-state callback failed")
 
     def _credentials_updated(self, credentials: dict[str, Any]) -> None:
+        if self._stop.is_set():
+            return
         try:
             normalized = _copy_event_credentials(credentials)
         except ValueError:
@@ -279,10 +295,11 @@ class EventListener:
                 raise RuntimeError("Cannot start Ring events without an authenticated session")
 
             config = RingEventListenerConfig.default_config()
-            config.connection_retry_count = 1_000_000
-            config.abort_on_sequential_error_count = None
-            backoff = RECONNECT_MIN
-            while not self._stop.is_set():
+            config.connection_retry_count = 3
+            config.abort_on_sequential_error_count = 3
+            config.start_seconds_before_retry_connect = 1
+            retries = 0
+            while not self._stop.is_set() and self._client.ring is ring:
                 self._set_state(EventConnectionState.CONNECTING)
                 with self._lock:
                     credentials = (
@@ -295,46 +312,77 @@ class EventListener:
                     credentials,
                     self._credentials_updated,
                     config=config,
+                    health=self._health,
                 )
                 listener.add_notification_callback(self._emit)
                 self._signal_startup()
+                cleanup_failed = False
                 try:
+                    self._health.registering()
                     try:
-                        started = await listener.start()
-                    except Exception as exc:
-                        _log.info("Ring event listener start failed; retrying: %s", exc)
+                        async with asyncio.timeout(REGISTRATION_TIMEOUT):
+                            started = await listener.start()
+                    except Exception:
                         started = False
-
-                    if not started:
-                        await self._sleep_until_stopped(backoff)
-                        backoff = min(backoff * 2, RECONNECT_MAX)
-                        continue
-
-                    backoff = RECONNECT_MIN
-                    self._set_state(EventConnectionState.CONNECTED)
-                    while not self._stop.is_set():
-                        await self._sleep_until_stopped(MONITOR_INTERVAL)
-                        if self._stop.is_set():
-                            break
-                        run_state = _listener_run_state(listener)
-                        # The SDK leaves failed receivers in STOPPING after
-                        # terminating their tasks; they cannot reconnect themselves.
-                        if run_state in {"STOPPING", "STOPPED"}:
-                            _log.warning("Ring event listener dropped; reconnecting")
-                            break
-                        if run_state == "STARTED":
-                            self._set_state(EventConnectionState.CONNECTED)
-                        elif run_state is not None:
-                            self._set_state(EventConnectionState.CONNECTING)
+                    self._health.registered(started)
+                    if started and await self._monitor(listener, ring):
+                        retries = 0
                 finally:
-                    with contextlib.suppress(Exception):
-                        await listener.stop()
+                    try:
+                        async with asyncio.timeout(STOP_TIMEOUT):
+                            await listener.stop()
+                    except Exception:
+                        cleanup_failed = True
+                if self._stop.is_set() or self._client.ring is not ring:
+                    break
+                if cleanup_failed or retries >= MAX_RECONNECTS:
+                    # Keep this owner dormant. Exiting would cause the service
+                    # account repair loop to start an unbounded fresh budget.
+                    self._health.exhaust()
+                    self._set_state(EventConnectionState.OFFLINE)
+                    _log.warning("Ring event recovery halted; listener restart required")
+                    while not self._stop.is_set() and self._client.ring is ring:
+                        await self._sleep_until_stopped(MONITOR_INTERVAL)
+                    break
+                self._set_state(EventConnectionState.CONNECTING)
+                delay = min(RECONNECT_MIN * (2**retries), RECONNECT_MAX)
+                _log.warning("Ring event receiver stopped; retrying in %gs", delay)
+                await self._sleep_until_stopped(delay)
+                retries += 1
+                if not self._stop.is_set() and self._client.ring is ring:
+                    self._health.count("reconnects")
         except BaseException as exc:
             self._signal_startup(exc)
             raise
         finally:
             self._signal_startup()
             self._set_state(EventConnectionState.OFFLINE)
+
+    async def _monitor(self, listener, ring) -> bool:
+        """Return whether a real, sustained FCM login earned a fresh retry budget."""
+        waiting_since = time.monotonic()
+        connected_since = None
+        stable = False
+        while not self._stop.is_set() and self._client.ring is ring:
+            state = _listener_run_state(listener)
+            receiver_tasks = getattr(getattr(listener, "_receiver", None), "tasks", ())
+            # SDK 0.4.5 can return from _listen without changing STARTING_CONNECTION.
+            if state in {"STOPPING", "STOPPED"} or any(task.done() for task in receiver_tasks):
+                break
+            now = time.monotonic()
+            if state == "STARTED":
+                self._set_state(EventConnectionState.CONNECTED)
+                if connected_since is None:
+                    connected_since = now
+                stable |= now - connected_since >= STABLE_CONNECTION
+                waiting_since = now
+            else:
+                self._set_state(EventConnectionState.CONNECTING)
+                connected_since = None
+                if now - waiting_since >= TRANSPORT_TIMEOUT:
+                    break
+            await self._sleep_until_stopped(MONITOR_INTERVAL)
+        return stable
 
     def _signal_startup(self, error: BaseException | None = None) -> None:
         with self._lock:

@@ -122,12 +122,13 @@ async def test_listener_normalizes_events_and_reports_state(monkeypatch):
             credentials_updated_callback=None,
             *,
             config,
+            health,
         ):
             assert ring == "ring"
             assert credentials is None
             assert callable(credentials_updated_callback)
-            assert config.connection_retry_count == 1_000_000
-            assert config.abort_on_sequential_error_count is None
+            assert config.connection_retry_count == 3
+            assert config.abort_on_sequential_error_count == 3
             self.callback = None
             self.stopped = False
             self._receiver = SimpleNamespace(run_state=SimpleNamespace(name="STARTED"))
@@ -138,7 +139,7 @@ async def test_listener_normalizes_events_and_reports_state(monkeypatch):
 
         async def start(self):
             self.callback(_event(kind="ding"))
-            listener._stop.set()
+            asyncio.get_running_loop().call_soon(listener._stop.set)
             return True
 
         async def stop(self):
@@ -146,6 +147,7 @@ async def test_listener_normalizes_events_and_reports_state(monkeypatch):
 
     monkeypatch.setattr(ring_doorbell, "RingEventListenerConfig", FakeConfig)
     monkeypatch.setattr("halo_server.ring.push.create_ring_event_listener", FakeSdkListener)
+    monkeypatch.setattr("halo_server.ring.events.MONITOR_INTERVAL", 0.001)
     client = SimpleNamespace(ring="ring")
     listener = EventListener(client, received.append, states.append)
 
@@ -178,6 +180,7 @@ async def test_listener_retries_failed_start_and_stops_each_sdk_listener(monkeyp
             _credentials_updated_callback=None,
             *,
             config,
+            health,
         ):
             self.config = config
             self.callback = None
@@ -228,6 +231,7 @@ async def test_listener_retains_updated_credentials_when_persistence_fails(monke
             credentials_updated_callback=None,
             *,
             config,
+            health,
         ):
             self.credentials = credentials
             self.credentials_updated_callback = credentials_updated_callback
@@ -366,7 +370,7 @@ async def test_listener_restarts_terminal_receiver_unless_owner_stops(
     replacement_credentials = {"gcm": {"android_id": "replacement"}}
 
     class FakeSdkListener:
-        def __init__(self, _ring, credentials, credentials_updated, *, config):
+        def __init__(self, _ring, credentials, credentials_updated, *, config, health):
             self.index = len(instances)
             self.credentials = credentials
             self.credentials_updated = credentials_updated
@@ -393,6 +397,7 @@ async def test_listener_restarts_terminal_receiver_unless_owner_stops(
 
     monkeypatch.setattr("halo_server.ring.push.create_ring_event_listener", FakeSdkListener)
     monkeypatch.setattr("halo_server.ring.events.MONITOR_INTERVAL", 0.001)
+    monkeypatch.setattr("halo_server.ring.events.RECONNECT_MIN", 0.001)
     listener = EventListener(
         SimpleNamespace(ring="ring"), received.append, credentials=original_credentials
     )
@@ -421,7 +426,7 @@ async def test_listener_keeps_receiver_during_transient_reconnect(monkeypatch, t
     polls = 0
 
     class FakeSdkListener:
-        def __init__(self, _ring, _credentials, _credentials_updated, *, config):
+        def __init__(self, _ring, _credentials, _credentials_updated, *, config, health):
             self._receiver = SimpleNamespace(run_state=SimpleNamespace(name=transient_state))
             self.stopped = False
             instances.append(self)
@@ -456,7 +461,93 @@ async def test_listener_keeps_receiver_during_transient_reconnect(monkeypatch, t
     assert states == [
         EventConnectionState.CONNECTING,
         EventConnectionState.CONNECTED,
-        EventConnectionState.CONNECTING,
-        EventConnectionState.CONNECTED,
         EventConnectionState.OFFLINE,
     ]
+
+
+@pytest.mark.parametrize("failure", ["registration", "exited", "stuck", "flapping", "cleanup"])
+async def test_failed_receivers_back_off_and_stay_offline_without_repair_churn(
+    monkeypatch, failure, caplog
+):
+    from halo_server.ring import events
+
+    time = 0
+    delays, receivers = [], []
+    listener = EventListener(SimpleNamespace(ring=object()), lambda _: None)
+    monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: time))
+    monkeypatch.setattr(events, "MONITOR_INTERVAL", 10)
+
+    class Receiver:
+        def __init__(self, *args, **kwargs):
+            assert all(previous.stopped for previous in receivers)
+            self.stopped = False
+            self._receiver = SimpleNamespace(
+                tasks=[SimpleNamespace(done=lambda: failure == "exited")],
+                run_state=SimpleNamespace(
+                    name="STARTED" if failure == "flapping" else "STARTING_CONNECTION"
+                ),
+            )
+            receivers.append(self)
+
+        def add_notification_callback(self, callback):
+            pass
+
+        async def start(self):
+            if failure in ("registration", "cleanup"):
+                raise RuntimeError("private-start-failure")
+            return True
+
+        async def stop(self):
+            self.stopped = True
+            if failure == "cleanup":
+                raise RuntimeError("private-cleanup-failure")
+
+    async def advance(delay):
+        nonlocal time
+        time += delay
+        if listener.diagnostics()["retry_exhausted"]:
+            assert all(receiver.stopped for receiver in receivers)
+            assert listener.state is EventConnectionState.OFFLINE
+            listener._stop.set()
+        elif delay == events.MONITOR_INTERVAL:
+            if failure == "flapping":
+                receivers[-1]._receiver.run_state.name = "STOPPED"
+            else:
+                assert failure == "stuck"
+                assert listener.state is EventConnectionState.CONNECTING
+        else:
+            delays.append(delay)
+
+    monkeypatch.setattr("halo_server.ring.push.create_ring_event_listener", Receiver)
+    monkeypatch.setattr(listener, "_sleep_until_stopped", advance)
+    await listener._run()
+    snapshot = listener.diagnostics()
+    assert delays == ([] if failure == "cleanup" else [1, 2, 4])
+    assert snapshot["reconnects"] == len(delays)
+    assert snapshot["retry_exhausted"]
+    assert snapshot["registration_attempts"] == len(receivers) == len(delays) + 1
+    if failure in ("registration", "cleanup"):
+        assert snapshot["registration"] == "failed"
+        assert snapshot["registration_age_seconds"] is None
+        assert snapshot["registration_failures"] == len(receivers)
+    else:
+        assert snapshot["registration"] == "registered"
+        assert snapshot["registration_age_seconds"] is not None
+        assert snapshot["registration_failures"] == 0
+    assert snapshot["callbacks"] == 0
+    assert snapshot["last_callback_age_seconds"] is None
+    assert "private" not in caplog.text
+
+
+def test_normalization_and_application_errors_are_counted_without_logging_payloads(caplog):
+    def fail(_event):
+        raise RuntimeError("private")
+
+    listener = EventListener(SimpleNamespace(), fail)
+    listener._emit(_event(now=10**500))
+    listener._emit(_event())
+    listener._stop.set()
+    listener._emit(_event())
+    snapshot = listener.diagnostics()
+    assert snapshot["parse_rejected"] == snapshot["parsed"] == snapshot["callback_failures"] == 1
+    assert "private" not in caplog.text

@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import binascii
+import json
 import logging
 from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from ring_doorbell import RingEventListener, RingEventListenerConfig
 from ring_doorbell.const import FCM_API_KEY, FCM_APP_ID, FCM_PROJECT_ID, FCM_RING_SENDER_ID
 
 from halo_server.ring import push
+from halo_server.ring.events import EventListener
 
 
 def _base64(value):
@@ -31,6 +33,10 @@ def _public(key):
 
 @pytest.fixture
 def encrypted():
+    return _encrypted(b'{"fixture":"offline-only"}')
+
+
+def _encrypted(plaintext):
     receiver = ec.generate_private_key(ec.SECP256R1())
     sender = ec.generate_private_key(ec.SECP256R1())
     salt, auth = bytes(range(16)), bytes(range(16, 32))
@@ -47,7 +53,6 @@ def encrypted():
         },
         "gcm": {"app_id": "offline-fixture"},
     }
-    plaintext = b'{"fixture":"offline-only"}'
     ciphertext = encrypt(
         plaintext,
         salt=salt,
@@ -285,6 +290,95 @@ def _ring():
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("kind", ["motion", "ding"])
+async def test_encrypted_push_through_sdk_parser_to_content_free_diagnostics(legacy, kind, caplog):
+    from ring_doorbell import const
+
+    ding = {"created_at": "2026-01-02T00:00:00Z", "id": 100, "subtype": "active"}
+    if legacy:
+        legacy_data = {
+            "ding": dict(ding, doorbot_id=12, device_kind="fixture", device_name="private"),
+            "action": const.PUSH_ACTION_MOTION if kind == "motion" else const.PUSH_ACTION_DING,
+            "subtype": "active",
+        }
+        data = {"gcmData": json.dumps(legacy_data)}
+    else:
+        category = (
+            const.PUSH_NOTIFICATION_MOTION if kind == "motion" else const.PUSH_NOTIFICATION_DING
+        )
+        data = {
+            "android_config": json.dumps({"category": category}),
+            "data": json.dumps({"device": {"id": 12, "name": "private"}, "event": {"ding": ding}}),
+        }
+    delivered, acknowledged = [], []
+    listener = EventListener(SimpleNamespace(), delivered.append)
+    envelope = _encrypted(json.dumps({"data": data}).encode())
+    sdk = push.create_ring_event_listener(
+        _ring(),
+        envelope.credentials,
+        None,
+        config=RingEventListenerConfig.default_config(),
+        health=listener._health,
+    )
+    sdk.add_notification_callback(listener._emit)
+    receiver = sdk._receiver
+
+    async def acknowledge(identifier):
+        acknowledged.append(identifier)
+
+    receiver._send_selective_ack = acknowledge
+    with caplog.at_level(logging.DEBUG):
+        await receiver._handle_message(_stanza(envelope, identifier="private-id", key="invalid"))
+        corrupt = _stanza(envelope, identifier="private-other")
+        corrupt.raw_data = envelope.ciphertext[:-1]
+        await receiver._handle_message(corrupt)
+        sdk._on_notification({"data": {"gcmData": "private-json"}}, "private-id")
+        sdk._on_notification({"data": {}}, "private-id")
+        valid = _stanza(envelope)
+        valid.app_data[0].value += ";keyid=one"
+        valid.app_data[1].value += ";rs=4096"
+        await receiver._handle_message(valid)
+    assert acknowledged == ["private-id", "private-other", "fixture"]
+    assert [event.type.value for event in delivered] == [
+        "motion" if kind == "motion" else "doorbell"
+    ]
+    snapshot = listener.diagnostics()
+    assert snapshot["messages"] == 3
+    assert snapshot["header_rejected"] == snapshot["payload_rejected"] == 1
+    assert snapshot["callbacks"] == 3
+    assert snapshot["parse_rejected"] == 2
+    assert snapshot["parsed"] == 1
+    assert snapshot["last_callback_age_seconds"] == 0
+    assert "private" not in caplog.text
+    assert "private" not in json.dumps(snapshot)
+    snapshot.clear()
+    assert listener.diagnostics()["messages"] == 3
+
+
+@pytest.mark.asyncio
+async def test_sdk_resets_cannot_loop_or_leave_tasks_running(monkeypatch):
+    resets = []
+
+    async def reset(_self):
+        resets.append(True)
+
+    monkeypatch.setattr(FcmPushClient, "_reset", reset)
+    receiver = push.create_ring_event_listener(
+        _ring(), None, None, config=RingEventListenerConfig.default_config()
+    )._receiver
+    await receiver.stop()  # Even a failed check-in must be safe to retire.
+    receiver.do_listen = True
+    receiver.tasks = [asyncio.create_task(asyncio.Event().wait())]
+    for _ in range(10):
+        await receiver._reset()
+    await receiver.stop()
+    assert len(resets) == receiver.health.snapshot()["transport_resets"] == 3
+    assert not receiver.do_listen
+    assert all(task.cancelled() for task in receiver.tasks)
+
+
 def test_factory_installs_only_its_receiver_with_exact_sdk_inputs():
     ring = _ring()
     credentials = {"fixture": "credentials"}
@@ -294,7 +388,7 @@ def test_factory_installs_only_its_receiver_with_exact_sdk_inputs():
     second = push.create_ring_event_listener(ring, None, None, config=config)
     original = RingEventListener(ring, credentials, config=config)
     receiver = listener._receiver
-    assert type(listener) is RingEventListener
+    assert isinstance(listener, RingEventListener)
     assert isinstance(receiver, push._HaloFcmPushClient)
     assert receiver is not second._receiver
     assert original._receiver is None
