@@ -8,8 +8,10 @@ import binascii
 import re
 from importlib.metadata import PackageNotFoundError, version
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric import ec
 from firebase_messaging import FcmPushClient, FcmRegisterConfig
+from http_ece import ECEException
 from ring_doorbell import RingEventListener
 from ring_doorbell.const import FCM_API_KEY, FCM_APP_ID, FCM_PROJECT_ID, FCM_RING_SENDER_ID
 
@@ -20,6 +22,32 @@ class RingPushCompatibilityError(RuntimeError):
 
 class _InvalidPushHeader(ValueError):
     """An incoming encryption header is invalid; never retain its value."""
+
+
+def _header_parameter(header: str, name: str) -> str:
+    """Select exactly one named parameter from the legacy Web Push header."""
+    if len(header) > 4096 or not header.isascii() or not header.expandtabs(1).isprintable():
+        raise _InvalidPushHeader("invalid-push-header")
+    selected = None
+    for group in header.split(","):
+        seen = set()
+        for part in group.split(";"):
+            key, sep, value = part.partition("=")
+            key, value = key.strip().lower(), value.strip()
+            if not key or not sep or key in seen:
+                raise _InvalidPushHeader("invalid-push-header")
+            seen.add(key)
+            if value.startswith('"') and value.endswith('"'):
+                value = value[1:-1]
+            if not value or '"' in value or '"' in key:
+                raise _InvalidPushHeader("invalid-push-header")
+            if key == name:
+                if selected is not None:
+                    raise _InvalidPushHeader("invalid-push-header")
+                selected = value
+    if selected is None:
+        raise _InvalidPushHeader("invalid-push-header")
+    return selected
 
 
 def _canonical_header(value: str, expected_bytes: int) -> str:
@@ -50,6 +78,21 @@ def _canonical_header(value: str, expected_bytes: int) -> str:
 
 
 class _HaloFcmPushClient(FcmPushClient):
+    def _app_data_by_key(self, p, key, do_not_raise=False):
+        if key not in {"crypto-key", "encryption", "subtype"}:
+            return super()._app_data_by_key(p, key, do_not_raise)
+        values = [field.value for field in p.app_data if field.key == key]
+        if len(values) != 1:
+            raise _InvalidPushHeader("invalid-push-header")
+        if key == "subtype":
+            if values[0] != self.credentials["gcm"]["app_id"]:
+                raise _InvalidPushHeader("invalid-push-header")
+            return values[0]
+        # 0.4.5 removes a fixed prefix before decoding. Give it just the
+        # requested parameter without rewriting the original protobuf.
+        name = "dh" if key == "crypto-key" else "salt"
+        return f"{name}={_header_parameter(values[0], name)}"
+
     @staticmethod
     def _decrypt_raw_data(credentials, crypto_key_str, salt_str, raw_data):
         # Legacy aesgcm headers use RFC 7515 base64url without padding. Keep
@@ -66,6 +109,8 @@ class _HaloFcmPushClient(FcmPushClient):
             # Returning lets the SDK acknowledge this malformed message rather
             # than redeliver it indefinitely. No payload or identifier is logged.
             self._log_warn_with_limit("Ignoring malformed Ring push encryption header")
+        except (ECEException, InvalidTag):
+            self._log_warn_with_limit("Ignoring unreadable Ring push payload")
 
 
 def create_ring_event_listener(ring, credentials, updated, *, config):

@@ -173,6 +173,77 @@ def _stanza(encrypted, *, identifier="fixture", key=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "salt"),
+    [
+        ("dh={key};keyid=one", "salt={salt};rs=4096"),
+        ('keyid="one"; DH = "{key}"', 'rs=4096; Salt="{salt}"'),
+        ("p256ecdsa=extra, keyid=one; dh={key}", "keyid=one; salt={salt}; rs=4096"),
+    ],
+)
+async def test_named_push_headers_reach_sdk_callback_without_mutating_stanza(encrypted, key, salt):
+    receiver = push.create_ring_event_listener(
+        _ring(), encrypted.credentials, None, config=RingEventListenerConfig.default_config()
+    )._receiver
+    delivered, acknowledged = [], []
+    receiver.callback = lambda data, *args: delivered.append(data)
+
+    async def acknowledge(identifier):
+        acknowledged.append(identifier)
+
+    receiver._send_selective_ack = acknowledge
+    message = _stanza(encrypted)
+    message.app_data[0].value = key.format(key=encrypted.key.rstrip("="))
+    message.app_data[1].value = salt.format(salt=encrypted.salt)
+    before = message.SerializePartialToString()
+    await receiver._handle_message(message)
+    assert message.SerializePartialToString() == before
+    assert delivered == [{"fixture": "offline-only"}]
+    assert acknowledged == ["fixture"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "problem",
+    ["missing", "duplicate", "duplicate-salt", "duplicate-dh", "quote", "corrupt", "subtype"],
+)
+async def test_bad_push_is_acknowledged_and_next_delivers(encrypted, problem, caplog):
+    receiver = push.create_ring_event_listener(
+        _ring(), encrypted.credentials, None, config=RingEventListenerConfig.default_config()
+    )._receiver
+    delivered, acknowledged = [], []
+    receiver.callback = lambda data, *args: delivered.append(data)
+
+    async def acknowledge(identifier):
+        acknowledged.append(identifier)
+
+    receiver._send_selective_ack = acknowledge
+    bad = _stanza(encrypted, identifier="private-id")
+    if problem == "missing":
+        del bad.app_data[1]
+    elif problem == "duplicate":
+        bad.app_data.add(key="crypto-key", value="dh=" + encrypted.key)
+    elif problem == "duplicate-salt":
+        bad.app_data[1].value += ";SALT=" + encrypted.salt
+    elif problem == "duplicate-dh":
+        bad.app_data[0].value += ", DH=" + encrypted.key
+    elif problem == "quote":
+        bad.app_data[0].value += ';keyid="private-id'
+    elif problem == "corrupt":
+        bad.raw_data = encrypted.ciphertext[:-1]
+    elif problem == "subtype":
+        bad.app_data[2].value = "private-id"
+    await receiver._handle_message(bad)
+    assert delivered == []
+    await receiver._handle_message(_stanza(encrypted))
+    assert delivered == [{"fixture": "offline-only"}]
+    assert acknowledged == ["private-id", "fixture"]
+    assert "private-id" not in caplog.text
+    assert encrypted.salt not in caplog.text
+    assert encrypted.key not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_malformed_headers_drop_with_bounded_warning_and_next_message_delivers(
     encrypted, caplog
 ):
