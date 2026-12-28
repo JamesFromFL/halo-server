@@ -164,6 +164,61 @@ async def test_listener_normalizes_events_and_reports_state(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_first_push_after_login_precedes_monitor_and_follows_verified_connection(
+    monkeypatch,
+):
+    observed = []
+    client = SimpleNamespace(ring=object())
+    listener = EventListener(client, lambda event: observed.append(event.event_id), observed.append)
+    transport = SimpleNamespace(name="STARTING_LOGIN")
+
+    class Receiver:
+        _receiver = SimpleNamespace(run_state=transport)
+
+        def add_notification_callback(self, callback):
+            self.callback = callback
+
+        async def start(self):
+            return True
+
+        async def stop(self):
+            self.callback(_event(id="retired"))
+
+    receiver = Receiver()
+    polls = 0
+
+    async def sleep(_delay):
+        nonlocal polls
+        polls += 1
+        if polls == 1:
+            assert listener.state is EventConnectionState.CONNECTING
+            transport.name = "STARTED"
+            receiver.callback(_event(id="first"))
+            transport.name = "RESETTING"
+        else:
+            assert listener.state is EventConnectionState.CONNECTING
+            transport.name = "STARTED"
+            receiver.callback(_event(id="after-reset"))
+            client.ring = object()
+            receiver.callback(_event(id="stale"))
+
+    monkeypatch.setattr(
+        "halo_server.ring.push.create_ring_event_listener", lambda *a, **k: receiver
+    )
+    monkeypatch.setattr(listener, "_sleep_until_stopped", sleep)
+    await listener._run()
+    assert observed == [
+        EventConnectionState.CONNECTING,
+        EventConnectionState.CONNECTED,
+        "first",
+        EventConnectionState.CONNECTING,
+        EventConnectionState.CONNECTED,
+        "after-reset",
+        EventConnectionState.OFFLINE,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_listener_retries_failed_start_and_stops_each_sdk_listener(monkeypatch):
     instances = []
     states = []

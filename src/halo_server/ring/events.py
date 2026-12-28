@@ -325,7 +325,18 @@ class EventListener:
                     health=self._health,
                     current=current,
                 )
-                listener.add_notification_callback(self._emit)
+
+                def received(event, source=listener, owned=current):
+                    if not owned():
+                        return
+                    # Login and queued pushes can arrive together, before
+                    # the next monitor poll. Publish verified transport state
+                    # first so the service sees it when admitting this event.
+                    if _listener_run_state(source) == "STARTED":
+                        self._set_state(EventConnectionState.CONNECTED)
+                    self._emit(event)
+
+                listener.add_notification_callback(received)
                 self._signal_startup()
                 cleanup_failed = False
                 try:
