@@ -82,6 +82,8 @@ _log = logging.getLogger(__name__)
 
 TICK_INTERVAL = 0.25
 MEDIA_EXPIRY_TIMEOUT = STOP_TIMEOUT + 1.0
+SHUTDOWN_STAGE_TIMEOUT = STOP_TIMEOUT + 1.0
+SHUTDOWN_TIMEOUT = 15.0
 RECENT_EVENT_LIMIT = 100
 GATEWAY_CALL_TIMEOUT = 10.0
 RESTORE_RETRY_INITIAL_SECONDS = 5.0
@@ -287,6 +289,7 @@ class HaloService:
         self._control_observations = None
         self._control_lighting_revision = None
         self._listener: EventListener | None = None
+        self._starting_listener: EventListener | None = None
         self._listener_generation = 0
         self._accept_events = False
         self._media_client = None
@@ -323,6 +326,9 @@ class HaloService:
         self._last_account_error: str | None = None
         self._account_integrations_ready = False
         self._shutdown_complete = True
+        self._opening_endpoints: dict[str, asyncio.Event] = {}
+        self._shutdown_task: asyncio.Task | None = None
+        self._shutdown_stages: dict[str, asyncio.Task] = {}
         self._source_guard_lease = None
         self._restore_retry_initial = max(0.01, restore_retry_initial)
         self._restore_retry_max = max(self._restore_retry_initial, restore_retry_max)
@@ -350,6 +356,8 @@ class HaloService:
         return id(client) if client is not None else None
 
     def _account_authority_current(self) -> bool:
+        if self._stop_requested.is_set():
+            return False
         return self._media_client is self._sessions.active_client and (
             not hasattr(self._sessions, "active_scope")
             or self._media_scope == self._current_account_scope()
@@ -371,7 +379,9 @@ class HaloService:
         self._event_state = EventConnectionState.OFFLINE
 
     async def start(self) -> None:
-        """Start the admin plane, then restore Ring state in the background loop."""
+        """Publish local readiness after the gateways, before Ring restore."""
+        if self._shutdown_task is not None and not self._shutdown_complete:
+            raise RuntimeError("Previous source release retirement is incomplete")
         if self._started_at is not None:
             return
         from halo_server.release_execution import validate_runtime_state
@@ -398,41 +408,38 @@ class HaloService:
             raise
         self._main_loop = asyncio.get_running_loop()
         self._stop_requested.clear()
+        self._shutdown_task = None
         self._repair_requested = False
         self._account_integrations_ready = False
         self._started_at = time.monotonic()
         self._shutdown_complete = False
         self._restoring = True
-        try:
-            await self._admin.start()
-            if self._rtsp_gateway is not None:
-                await asyncio.to_thread(self._rtsp_gateway.start)
-            if self._plugin_api is not None:
-                await self._plugin_api.start()
-        except BaseException:
-            cleanup_failed = False
-            if self._plugin_api is not None:
-                try:
-                    await self._plugin_api.stop()
-                except BaseException:
-                    cleanup_failed = True
-            if self._rtsp_gateway is not None:
-                try:
-                    await asyncio.to_thread(self._rtsp_gateway.stop)
-                except BaseException:
-                    cleanup_failed = True
+
+        async def open_endpoint(label: str, operation: Callable[[], Coroutine]) -> None:
+            if self._stop_requested.is_set():
+                return
+            self._opening_endpoints[label] = asyncio.Event()
             try:
-                await self._admin.stop()
-            except BaseException:
-                cleanup_failed = True
+                await operation()
+            finally:
+                self._opening_endpoints.pop(label).set()
+
+        try:
+            if self._rtsp_gateway is not None:
+                await open_endpoint("RTSP gateway", lambda: owned_thread(self._rtsp_gateway.start))
+            if self._plugin_api is not None:
+                await open_endpoint("plugin API", self._plugin_api.start)
+            # The socket is the local readiness signal. In particular, the
+            # first GStreamer plugin scan can take seconds on a cold system.
+            await open_endpoint("admin API", self._admin.start)
+        except BaseException:
             self._restoring = False
-            self._started_at = None
-            self._main_loop = None
-            self._shutdown_complete = not cleanup_failed
-            if not cleanup_failed:
-                lease.close()
-                self._source_guard_lease = None
+            with contextlib.suppress(Exception):
+                await self.stop()  # Preserve the startup fault and any unretired guard.
             raise
+        if self._stop_requested.is_set():
+            self._restoring = False
+            return
         self._tick_task = asyncio.create_task(self._tick_incidents(), name="incident-timer")
         self._tick_task.add_done_callback(self._timer_stopped)
         self._inventory_task = asyncio.create_task(
@@ -450,80 +457,141 @@ class HaloService:
             self._request_account_repair()
 
     async def stop(self) -> None:
-        """Stop accepting work and release every daemon-owned resource."""
-        failures: list[Exception] = []
+        """Close admission immediately and join one owned shutdown pass."""
         self._stop_requested.set()
         self._repair_requested = False
+        self._accept_events = False
+        self._account_integrations_ready = False
+        task = self._shutdown_task
+        if task is None or (task.done() and not self._shutdown_complete):
+            self._shutdown_complete = False
+            self._listener_generation += 1
+            self._media_epoch += 1
+            task = self._shutdown_task = asyncio.create_task(
+                self._shutdown_pass(), name="halo-shutdown"
+            )
+            task.add_done_callback(self._observe_shutdown)
+        # A disconnected caller cannot cancel the worker or release its guard.
+        await asyncio.shield(task)
 
-        async def attempt(label: str, operation: Coroutine[Any, Any, Any]) -> None:
+    @staticmethod
+    def _observe_shutdown(task: asyncio.Task) -> None:
+        if not task.cancelled():
+            task.exception()  # Retrieve even when every caller disconnected.
+
+    async def _shutdown_pass(self) -> None:
+        failures: list[Exception] = []
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SHUTDOWN_TIMEOUT
+
+        def remaining(limit: float) -> float:
+            return max(0.0, min(limit, deadline - loop.time()))
+
+        async def attempt(label: str, operation: Callable[[], Coroutine]) -> bool:
+            # wait_for cancels and then waits indefinitely for a reluctant
+            # coroutine. Nor does cancelling a thread proxy stop its worker.
+            # Keep the actual operation so a later pass joins it exactly once.
+            async def retire():
+                # A threaded gateway could otherwise publish after its stop.
+                if opening := self._opening_endpoints.get(label):
+                    await opening.wait()
+                await operation()
+
             try:
-                await operation
+                task = self._shutdown_stages.get(label)
+                if task is None:
+                    task = asyncio.create_task(retire(), name=f"shutdown-{label}")
+                    self._shutdown_stages[label] = task
+                    task.add_done_callback(self._observe_shutdown)
+                if not task.done():
+                    await asyncio.wait((task,), timeout=remaining(SHUTDOWN_STAGE_TIMEOUT))
+                if not task.done():
+                    failures.append(RuntimeError(f"{label} retirement is still pending"))
+                    _log.error("Shutdown still waiting for %s", label)
+                    return False
+                del self._shutdown_stages[label]
+                if task.cancelled():
+                    raise RuntimeError(f"{label} retirement was cancelled")
+                task.result()
+                return True
             except Exception as exc:
                 failures.append(exc)
                 _log.exception("Failed to stop %s", label)
+                return False
 
-        async def cancel_background(task: asyncio.Task | None) -> None:
+        async def cancel_background(attribute: str) -> None:
+            task = getattr(self, attribute)
             if task is not None:
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                try:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                finally:
+                    if task.done() and getattr(self, attribute) is task:
+                        setattr(self, attribute, None)
+
+        async def drain(tasks: set[asyncio.Task]) -> None:
+            if tasks:
+                await asyncio.wait(tuple(tasks))
+
+        # Fence active captures before waiting on any listener or adapter.
+        for camera_id in tuple(self._media_sessions):
+            try:
+                self._fence_camera_privacy_changes((camera_id,), "service_stop")
+            except Exception as exc:
+                failures.append(exc)
+                _log.exception("Failed to fence camera at shutdown")
 
         cancel_pending = getattr(self._sessions, "cancel_pending_operations", None)
         if callable(cancel_pending):
-            await attempt("pending Ring authentication", owned_thread(cancel_pending))
+            await attempt("pending Ring authentication", lambda: owned_thread(cancel_pending))
         if self._homekit_bridge is not None:
-            await attempt("HomeKit adapter", self._homekit_bridge.stop())
-        await attempt("HomeKit resources", self.homekit.detach())
+            await attempt("HomeKit adapter", self._homekit_bridge.stop)
+        await attempt("HomeKit resources", self.homekit.detach)
 
         if self._plugin_api is not None:
-            await attempt("plugin API", self._plugin_api.stop())
-        await attempt("admin API", self._admin.stop())
-        if self._owner_tasks:
-            _, pending = await asyncio.wait(tuple(self._owner_tasks), timeout=5)
-            if pending:
-                failures.append(RuntimeError("Owner operation retirement is pending"))
-        await attempt("owner administration", self._owner_admin.close())
-        await attempt("initial Ring restore", cancel_background(self._initial_restore_task))
-        self._initial_restore_task = None
-        if self._account_tasks:
-            await asyncio.gather(*tuple(self._account_tasks), return_exceptions=True)
-        await attempt("Ring device monitoring", self._device_monitor.close())
+            await attempt("plugin API", self._plugin_api.stop)
+        await attempt("admin API", self._admin.stop)
+        # A restore or login may still be waiting on listener startup. Stop
+        # the unpublished listener before waiting for that owner to retire.
+        listener = self._listener if self._listener is not None else self._starting_listener
+        if listener is not None and await attempt(
+            "Ring event listener", lambda: owned_thread(listener.stop)
+        ):
+            self._listener = None
+            self._starting_listener = None
+        await attempt("owner operations", lambda: drain(self._owner_tasks))
+        await attempt("owner administration", self._owner_admin.close)
+        await attempt("initial Ring restore", lambda: cancel_background("_initial_restore_task"))
+        await attempt("account operations", lambda: drain(self._account_tasks))
+        await attempt("Ring device monitoring", self._device_monitor.close)
         if self._rtsp_gateway is not None:
-            await attempt("RTSP gateway", asyncio.to_thread(self._rtsp_gateway.stop))
-        self._accept_events = False
-        self._listener_generation += 1
-        await attempt("incident timer", cancel_background(self._tick_task))
-        self._tick_task = None
+            await attempt("RTSP gateway", lambda: owned_thread(self._rtsp_gateway.stop))
+        await attempt("incident timer", lambda: cancel_background("_tick_task"))
         if self._expiry_workers is not None:
             self._expiry_workers.close()
             self._expiry_workers = None
-        await attempt("Ring restore", cancel_background(self._restore_task))
-        self._restore_task = None
-        await attempt("inventory refresh", cancel_background(self._inventory_task))
-        self._inventory_task = None
-        listener = self._listener
-        self._listener = None
-        if listener is not None:
-            await attempt("Ring event listener", asyncio.to_thread(listener.stop))
+        await attempt("Ring restore", lambda: cancel_background("_restore_task"))
+        await attempt("inventory refresh", lambda: cancel_background("_inventory_task"))
         for camera_id, coordinator in tuple(self._incidents.items()):
             try:
                 self._handle_incident_actions(camera_id, coordinator.stop())
             except Exception as exc:
                 failures.append(exc)
                 _log.exception("Failed to stop incident camera_id=%s", camera_id)
-        await attempt("media tasks", self._drain_media_tasks())
-        await attempt("media sessions", self._stop_media_sessions("service_stop"))
-        await attempt("Ring session", asyncio.to_thread(self._sessions.shutdown))
+        await attempt("media sessions", lambda: self._stop_media_sessions("service_stop"))
+        await attempt("Ring session", lambda: owned_thread(self._sessions.shutdown))
         # A cancelled asyncio waiter cannot prove that a worker thread stopped.
         # Keep the source guard until all outstanding expiry calls really return.
         if self._expiry_tasks:
             _, pending = await asyncio.wait(
-                tuple(self._expiry_tasks.values()), timeout=MEDIA_EXPIRY_TIMEOUT
+                tuple(self._expiry_tasks.values()), timeout=remaining(MEDIA_EXPIRY_TIMEOUT)
             )
             if pending:
                 failures.append(RuntimeError("Ring camera expiry is still pending"))
-        for camera_id, session in tuple(self._captures.retiring.items()):
-            self._captures.finish_retirement(camera_id, session)
+        if "media sessions" not in self._shutdown_stages and not self._media_tasks:
+            for camera_id, session in tuple(self._captures.retiring.items()):
+                self._captures.finish_retirement(camera_id, session)
         if self._captures.retiring:
             failures.append(RuntimeError("Ring camera receiver teardown is still pending"))
         self._retire_account_observations()
@@ -531,12 +599,14 @@ class HaloService:
         self._account_integrations_ready = False
         self._started_at = None
         self._main_loop = None
-        self._shutdown_complete = not failures
+        if self._shutdown_stages and not failures:
+            failures.append(RuntimeError("Shutdown operations are still pending"))
         if failures:
             raise ExceptionGroup("Halo Server shutdown failed", failures)
         if self._source_guard_lease is not None:
             self._source_guard_lease.close()
             self._source_guard_lease = None
+        self._shutdown_complete = True
 
     async def _try_restore_ring_session(self) -> bool:
         """Attempt a cached login and report whether a later retry is warranted."""
@@ -554,10 +624,12 @@ class HaloService:
                         self._sessions.restore, **self._account_admission_options()
                     )
                 )
+                if self._stop_requested.is_set():
+                    return False
                 if client is not None:
                     return await self._reconcile_account_integrations(client)
 
-                retry = await asyncio.to_thread(self._sessions.has_stored_credentials)
+                retry = await owned_thread(self._sessions.has_stored_credentials)
                 self._last_account_error = (
                     "Ring session restore is temporarily unavailable; retrying" if retry else None
                 )
@@ -577,8 +649,12 @@ class HaloService:
 
     async def _reconcile_account_integrations(self, client) -> bool:
         """Bring media registration and Ring events in line with an authenticated client."""
+        if self._stop_requested.is_set():
+            return False
         # Hub discovery has its own health and does not require camera readiness.
         await self._device_monitor.reconcile()
+        if self._stop_requested.is_set():
+            return False
         self._account_integrations_ready = False
         if self._media_client is not client:
             self._media_epoch += 1
@@ -592,6 +668,8 @@ class HaloService:
             self._last_account_error = "Ring account integrations are unavailable; retrying"
             _log.exception("Ring account integration reconciliation failed")
             return True
+        if self._stop_requested.is_set():
+            return False
         self._account_integrations_ready = True
         self._remember_control_observations(client)
         self._last_account_error = None
@@ -642,6 +720,8 @@ class HaloService:
         """Dispatch one authenticated local admin request."""
         from halo_server.owner_activity import OWNER_ACTIONS
 
+        if self._stop_requested.is_set() and method not in {"status", "shutdown"}:
+            raise AdminProtocolError("service_stopping", "Halo Server is stopping")
         if method not in OWNER_ACTIONS:
             return await self._dispatch_admin(method, params)
         if len(self._owner_tasks) >= 16:
@@ -710,6 +790,8 @@ class HaloService:
         return await asyncio.shield(task)
 
     async def _dispatch_admin(self, method: str, params: dict[str, Any]) -> Any:
+        if self._stop_requested.is_set() and method not in {"status", "shutdown"}:
+            raise AdminProtocolError("service_stopping", "Halo Server is stopping")
         if method in self._owner_admin.methods:
             return await self._owner_admin.handle(method, params)
         if method == "status":
@@ -1262,13 +1344,17 @@ class HaloService:
             return self.status()
 
     async def _replace_listener(self, client) -> None:
+        if self._stop_requested.is_set():
+            return
         self._accept_events = False
         self._listener_generation += 1
         generation = self._listener_generation
         previous = self._listener
         self._listener = None
         if previous is not None:
-            await asyncio.to_thread(previous.stop)
+            await owned_thread(previous.stop)
+            if self._stop_requested.is_set():
+                return
         listener_args = (
             client,
             lambda event: self._receive_event(generation, event),
@@ -1280,10 +1366,12 @@ class HaloService:
             None,
         )
         if callable(prepare_credentials):
-            credentials, credentials_updated_callback = await asyncio.to_thread(
+            credentials, credentials_updated_callback = await owned_thread(
                 prepare_credentials,
                 client,
             )
+            if self._stop_requested.is_set():
+                return
             listener = self._listener_factory(
                 *listener_args,
                 credentials=credentials,
@@ -1291,16 +1379,24 @@ class HaloService:
             )
         else:
             listener = self._listener_factory(*listener_args)
+        # Keep an in-progress listener reachable by the shutdown owner even
+        # while the thread waiting for startup has not returned.
+        self._starting_listener = listener
         try:
             future = listener.start()
             wait_until_started = getattr(listener, "wait_until_started", None)
             if callable(wait_until_started):
-                await asyncio.to_thread(wait_until_started)
-        except Exception:
+                await owned_thread(wait_until_started)
+        except BaseException:
             self._event_state = EventConnectionState.OFFLINE
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(listener.stop)
+            if not self._stop_requested.is_set() and self._starting_listener is listener:
+                self._starting_listener = None
+                with contextlib.suppress(Exception):
+                    await owned_thread(listener.stop)
             raise
+        if self._stop_requested.is_set() or self._starting_listener is not listener:
+            return
+        self._starting_listener = None
         self._listener = listener
         self._accept_events = True
         add_done_callback = getattr(future, "add_done_callback", None)
@@ -1525,13 +1621,17 @@ class HaloService:
     def _schedule_media_expiry(self) -> None:
         # One outstanding worker per camera, even if a native stop stalls.
         # Never let one slow camera delay another camera's lease or privacy check.
+        if self._stop_requested.is_set():
+            return
         for camera_id, session in tuple(self._media_sessions.items()):
             if camera_id not in self._expiry_tasks:
                 self._expire_camera(camera_id, session)
 
     async def _tick_incidents(self) -> None:
-        while True:
+        while not self._stop_requested.is_set():
             await asyncio.sleep(TICK_INTERVAL)
+            if self._stop_requested.is_set():
+                return
             self._fence_camera_privacy_changes(self._camera_privacy.expire())
             try:
                 await self._owner_admin.stream_capture.reconcile()
@@ -1555,6 +1655,8 @@ class HaloService:
             await self._refresh_active_inventory()
 
     async def _refresh_active_inventory(self) -> None:
+        if self._stop_requested.is_set():
+            return
         client = self._sessions.active_client
         refresh = getattr(client, "refresh_devices", None)
         if (
@@ -1566,7 +1668,7 @@ class HaloService:
             return
         epoch = self._media_epoch
         try:
-            devices = await asyncio.to_thread(refresh)
+            devices = await owned_thread(refresh)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1993,7 +2095,7 @@ class HaloService:
             client = self._media_client
             devices = summarize_cameras(client.all_devices if client is not None else [])
             camera_ids = [device["id"] for device in devices]
-        await asyncio.to_thread(gateway.sync_cameras, camera_ids)
+        await owned_thread(gateway.sync_cameras, camera_ids)
 
     def _open_rtsp_consumer(self, camera_id: str) -> BufferedMediaConsumer:
         session, lease_id = self._run_gateway_call(self._acquire_rtsp_consumer(camera_id))
@@ -2790,7 +2892,7 @@ class HaloService:
         return lock
 
     def _notify_homekit_inventory(self) -> None:
-        if self._homekit_bridge is not None:
+        if self._homekit_bridge is not None and not self._stop_requested.is_set():
             self._homekit_bridge.notify_inventory()
             self._homekit_bridge.notify_event()
 
