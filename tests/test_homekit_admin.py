@@ -205,6 +205,7 @@ def test_listener_queue_keeps_original_wrapper_and_drops_unknown_cameras(tmp_pat
     assert not service._incidents
     service._receive_event(service._listener_generation, replace(ring_event(), camera_id="unknown"))
     assert not queued and not service._incidents
+    assert service._event_counts["unknown_device"] == service._event_counts["device_rejected"] == 1
 
 
 def test_source_motion_lifetime_includes_delay_before_daemon_callback():

@@ -663,3 +663,23 @@ async def test_actual_policy_spends_one_incident_before_source_start_even_if_it_
     finally:
         await owner.close()
         await broker.retired(boot)
+
+
+@pytest.mark.asyncio
+async def test_failed_transfer_reservation_is_distinct_from_source_failure(tmp_path, monkeypatch):
+    from halo_server.homekit import broker as module
+
+    broker, boot, _, manager, channel, _, data = await configured(tmp_path)
+    try:
+        _, opened = await rpc(broker, boot, "recording_open", data)
+        assert opened["payload"]["status"] == "accepted"
+        channel.busy = True
+        monkeypatch.setattr(module, "RECORDING_TRANSFER_SECONDS", 0)
+        scoped = {name: data[name] for name in ("scope", "job_id")}
+        _, result = await rpc(broker, boot, "recording_next", scoped | {"sequence": 0})
+        assert result["payload"]["status"] == "rejected"
+        scope = broker.controller.inventory().cameras[0].scope
+        assert broker.recording_trace.snapshot(scope)["end_reason"] == "transfer_failed"
+        assert not manager.streams
+    finally:
+        await broker.retired(boot)

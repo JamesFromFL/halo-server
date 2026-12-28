@@ -533,6 +533,11 @@ async def test_restored_seven_camera_bridge_requires_one_real_event_and_matching
         _, other = await rpc(broker, boot, "recording_open", data)
         assert other["payload"]["status"] == "rejected" and not manager.opens
         data["scope"] = asdict(target)
+        service._process_event(
+            replace(
+                motion, event_id="late", occurred_at=motion.occurred_at - 15, source_expires_in=30
+            )
+        )
         _, opened = await rpc(broker, boot, "recording_open", data)
         assert opened["payload"]["status"] == "accepted" and len(manager.opens) == 1
         page = await service.handle_admin("homekit_recording_list", {})
@@ -550,6 +555,22 @@ async def test_restored_seven_camera_bridge_requires_one_real_event_and_matching
         service._process_event(extension)
         service._process_event(motion)
         await owner.refresh(boot)
+        assert not manager.streams and not owner._pending and not broker.recording_resources
+        # A new incident during post-roll may be adopted once after release.
+        service._process_event(replace(motion, event_id="third"))
+        data["job_id"] = str(uuid4())
+        _, third = await rpc(broker, boot, "recording_open", data)
+        assert third["payload"]["status"] == "accepted"
+        service._incidents[target.camera_id].stop()
+        service._process_event(replace(motion, event_id="new-incident"))
+        subsequent = dict(data, job_id=str(uuid4()))
+        _, busy = await rpc(broker, boot, "recording_open", subsequent)
+        assert busy["payload"]["code"] == "busy"
+        assert len(manager.streams) == 1 and len(owner._pending) == 1
+        await rpc(broker, boot, "recording_stop", {k: data[k] for k in ("scope", "job_id")})
+        _, opened = await rpc(broker, boot, "recording_open", subsequent)
+        assert opened["payload"]["status"] == "accepted"
+        await rpc(broker, boot, "recording_stop", {k: subsequent[k] for k in ("scope", "job_id")})
         assert not manager.streams and not owner._pending and not broker.recording_resources
         assert not service._media_sessions and client.submissions == 0
     finally:

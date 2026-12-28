@@ -338,3 +338,18 @@ def test_readiness_watchdog_does_not_overwrite_a_more_precise_capture_failure():
     assert coordinator.tick() == []
     assert coordinator.snapshot().failure == "negotiation_failed"
     assert coordinator.snapshot().motion_published is True
+
+
+def test_delayed_observation_cannot_displace_fresher_trigger_or_move_quiet_deadline():
+    from halo_server.incidents.coordinator import IncidentCoordinator
+
+    c = IncidentCoordinator(capture=False)
+    c.on_motion("new", trigger_at=90, now=91)
+    before = c.snapshot()
+    c.on_motion("older", trigger_at=75, expires_in=10, now=92)
+    after = c.snapshot()
+    assert after.distinct_signals == 2
+    assert after.trigger_at == before.trigger_at
+    assert after.trigger_number == before.trigger_number
+    assert after.motion_deadline == before.motion_deadline
+    assert after.quiet_deadline == before.quiet_deadline

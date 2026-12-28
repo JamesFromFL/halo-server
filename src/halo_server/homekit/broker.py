@@ -152,9 +152,10 @@ class HomeKitBroker:
         self._refresh_lock = asyncio.Lock()
         self.cleanup_failed = False
 
-    def recording_owned(self, scope):
+    def recording_owned(self, scope, generation):
         return any(
-            job.scope.source_key == scope.source_key for job in self._recording_jobs.values()
+            job.scope.source_key == scope.source_key and job.event.generation == generation
+            for job in self._recording_jobs.values()
         )
 
     @property
@@ -776,6 +777,7 @@ class HomeKitBroker:
             if channel is None:
                 raise HomeKitOperationError("not_ready")
             job.pulling = asyncio.current_task()
+            failure = "source_failed"
             try:
                 packet = await anext(job.stream)
                 if not self._recording_current(job):
@@ -794,6 +796,7 @@ class HomeKitBroker:
                     or (packet.kind == "fragment" and not 1 <= packet.duration_ms <= 4000)
                 ):
                     raise HomeKitOperationError("invalid_recording_output")
+                failure = "transfer_failed"
                 delivery = _SnapshotDelivery(boot, scope, identity, str(uuid4()), image=packet)
                 delivery.prepared = await self._prepare_recording_transfer(
                     job,
@@ -831,9 +834,7 @@ class HomeKitBroker:
             except BaseException:
                 if not job.cancelled:
                     with contextlib.suppress(Exception):
-                        await self._stop_recording(
-                            job, "source_failed" if job.delivery is None else "transfer_failed"
-                        )
+                        await self._stop_recording(job, failure)
                 raise
             finally:
                 if job.pulling is asyncio.current_task():

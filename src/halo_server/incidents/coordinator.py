@@ -56,6 +56,7 @@ class IncidentSnapshot:
     failure: str | None
     motion_deadline: float | None
     motion_known: bool
+    distinct_signals: int = 0
     trigger_number: int = 0
     trigger_at: float | None = None
 
@@ -88,6 +89,7 @@ class IncidentCoordinator:
         self._lock = threading.RLock()
         self._phase = IncidentPhase.IDLE
         self._generation = 0
+        self._distinct_signals = 0
         self._trigger_number = 0
         self._trigger_at: float | None = None
         self._started_at: float | None = None
@@ -115,6 +117,7 @@ class IncidentCoordinator:
                 failure=self._failure,
                 motion_deadline=self._motion_deadline,
                 motion_known=self._motion_known,
+                distinct_signals=self._distinct_signals,
                 trigger_number=self._trigger_number,
                 trigger_at=self._trigger_at,
             )
@@ -267,6 +270,12 @@ class IncidentCoordinator:
         expires_in: float | None = None,
     ) -> list[IncidentAction]:
         current_time = self._now(now)
+        if trigger_at is not None and (
+            type(trigger_at) not in {float, int}
+            or not math.isfinite(trigger_at)
+            or not 0 <= trigger_at <= current_time
+        ):
+            raise ValueError("invalid recording trigger time")
         with self._lock:
             actions = self._advance_locked(current_time)
             key = (kind, event_id)
@@ -294,18 +303,27 @@ class IncidentCoordinator:
                         )
                     )
 
+            # Account for out-of-order delivery without replacing a newer
+            # grant or shortening an already asserted motion state. Allow 1 ms
+            # for converting equal Ring wall stamps onto the monotonic clock.
+            at = current_time if trigger_at is None else trigger_at
+            older = self._trigger_at is not None and self._trigger_at - at > 0.001
             if not is_update:
-                # A new edge can arrive while motion is already asserted. A
-                # recovered state may extend quiet, never refresh admission.
-                self._trigger_number += 1
-                self._trigger_at = current_time if trigger_at is None else trigger_at
-            self._last_signal_at = current_time
-            self._quiet_deadline = current_time + self._quiet_period
+                self._distinct_signals += 1
+                if not older:
+                    self._trigger_number += 1
+                    self._trigger_at = at
+            if not older:
+                self._last_signal_at = current_time
+                self._quiet_deadline = current_time + self._quiet_period
             if kind == "motion":
                 self._motion_known = True
-                self._motion_deadline = current_time + min(
+                deadline = current_time + min(
                     self._quiet_period,
                     self._quiet_period if expires_in is None else expires_in,
+                )
+                self._motion_deadline = (
+                    max(self._motion_deadline or 0, deadline) if older else deadline
                 )
                 if not self._motion_published:
                     self._motion_published = True

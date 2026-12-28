@@ -374,7 +374,7 @@ class HaloService:
         self._device_monitor.invalidate()
         self._incidents.clear()
         self._expired_events = 0
-        self._event_counts.clear()
+        self._event_counts = Counter()
         self._recent_events.clear()
         self._recent_actions.clear()
         self._plugin_events.reset()
@@ -1476,8 +1476,13 @@ class HaloService:
             or not self._accept_events
         ):
             return
+        counts = self._event_counts
         source_device = self._find_media_device(event.camera_id)
         if source_device is None:
+            # Do not enqueue unknown camera traffic. The counter object is
+            # retired with the account, including callbacks still in flight.
+            if generation == self._listener_generation:
+                counts["unknown_device"] += 1
             return
         loop.call_soon_threadsafe(self._process_listener_event, generation, event, source_device)
 
@@ -1559,8 +1564,8 @@ class HaloService:
         coordinator = self._incidents.setdefault(
             event.camera_id, IncidentCoordinator(capture=False)
         )
-        previous = coordinator.snapshot().trigger_number
-        trigger_at = min(now, event.received_at, now - (wall_now - event.occurred_at))
+        previous = coordinator.snapshot()
+        trigger_at = max(0, min(now, event.received_at, now - (wall_now - event.occurred_at)))
         if event.type is RingEventType.MOTION:
             actions = coordinator.on_motion(
                 event.event_id,
@@ -1579,7 +1584,7 @@ class HaloService:
             event.camera_id, actions, source_received_at=event.received_at
         )
         snapshot = coordinator.snapshot()
-        if snapshot.trigger_number == previous:
+        if snapshot.distinct_signals == previous.distinct_signals:
             self._event_counts["update" if event.is_update else "duplicate"] += 1
             return
         self._event_counts["distinct"] += 1
@@ -1590,13 +1595,16 @@ class HaloService:
             from halo_server.media.recording_policy import EVENT_OPEN_SECONDS
 
             expires = min(now + remaining, trigger_at + EVENT_OPEN_SECONDS)
-            if expires > now:
+            if snapshot.trigger_number == previous.trigger_number:
+                self._event_counts["recording_too_late" if expires <= now else "out_of_order"] += 1
+            elif expires > now:
                 offered = self._homekit_bridge.offer_recording(
                     event.camera_id, started_at=trigger_at, expires=expires
                 )
                 self._event_counts["recording_offered" if offered else "recording_not_armed"] += 1
             else:
                 self._event_counts["recording_too_late"] += 1
+                self._homekit_bridge.expired_trigger(event.camera_id)
 
     def _timer_stopped(self, task: asyncio.Task) -> None:
         if task is self._tick_task and not self._stop_requested.is_set():

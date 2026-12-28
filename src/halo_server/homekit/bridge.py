@@ -383,6 +383,12 @@ class HomeKitBridge:
             incident.trigger_number,
         )
 
+    def expired_trigger(self, camera_id):
+        for camera in self._broker.controller.inventory().cameras:
+            if camera.scope.camera_id == camera_id:
+                self._broker.recording_trace.trigger(camera.scope, "expired")
+                return
+
     def offer_recording(self, camera_id, *, started_at, expires):
         boot = self._broker.boot_id
         trace = self._broker.recording_trace
@@ -393,10 +399,10 @@ class HomeKitBridge:
             if boot is None or not self._publication_enabled or not self._recording.ready:
                 trace.trigger(scope, "offline")
                 return False
-            if self._broker.recording_owned(scope):
+            event = self._recording_event_for_scope(scope)
+            if event and self._broker.recording_owned(scope, event.generation):
                 trace.trigger(scope, "active")
                 return False
-            event = self._recording_event_for_scope(scope)
             offered = (
                 event is not None
                 and event.event_at == started_at
