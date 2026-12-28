@@ -869,6 +869,24 @@ async def test_real_sdk_inflight_and_cancelled_refresh_keep_authoritative_old_vi
 
 
 @pytest.mark.asyncio
+async def test_real_sdk_inventory_does_not_undo_concurrent_listener_renewal():
+    ring, state = _real_sdk_ring([_camera_row(1)])
+    ring.session_refresh_time = 10
+    state.group_entered = asyncio.Event()
+    state.group_release = asyncio.Event()
+    refreshing = asyncio.create_task(RingClient._async_update_inventory(ring))
+    await state.group_entered.wait()
+    replacement = {"fixture": "new"}
+    ring.session = replacement
+    ring.session_refresh_time = 20
+    state.group_release.set()
+    await refreshing
+    assert ring.session is replacement
+    assert ring.session_refresh_time == 20
+    assert ring.devices().get_device(1) is not None
+
+
+@pytest.mark.asyncio
 async def test_real_sdk_malformed_inventory_does_not_replace_last_good_view():
     rows = [_camera_row(1)]
     ring, _state = _real_sdk_ring(rows)

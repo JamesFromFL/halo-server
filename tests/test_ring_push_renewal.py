@@ -1,0 +1,197 @@
+"""Offline registration checks with the pinned listener and a virtual clock."""
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from ring_doorbell import RingEventListener, RingEventListenerConfig
+
+from halo_server.ring import push, push_health
+from halo_server.ring.events import EventListener
+
+INTERVAL = 12 * 3600
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = SimpleNamespace(now=60, delays=[], pause_after=None, paused=asyncio.Event())
+    clock.monotonic = lambda: clock.now
+
+    async def sleep(delay):
+        if clock.pause_after is not None and len(clock.delays) == clock.pause_after:
+            clock.paused.set()
+            await asyncio.Event().wait()
+        clock.delays.append(delay)
+        clock.now += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(push, "time", clock)
+    monkeypatch.setattr(push_health, "time", clock)
+    monkeypatch.setattr(
+        push,
+        "asyncio",
+        SimpleNamespace(sleep=sleep, timeout=asyncio.timeout, gather=asyncio.gather),
+    )
+    return clock
+
+
+@pytest.fixture
+def owner():
+    auth = SimpleNamespace(
+        _session=object(),
+        get_device_model=lambda: "offline-model",
+        async_query=AsyncMock(return_value=SimpleNamespace(status_code=204)),
+    )
+    ring = SimpleNamespace(
+        auth=auth,
+        session={"fixture": True},
+        devices_data={"fixture": True},
+        session_refresh_time=0,
+        async_create_session=AsyncMock(),
+        _add_event_to_dings_data=lambda event: None,
+    )
+    client = SimpleNamespace(ring=ring)
+    sdk = push.create_ring_event_listener(
+        ring,
+        None,
+        None,
+        config=RingEventListenerConfig.default_config(),
+        current=lambda: client.ring is ring,
+    )
+    sdk._receiver.checkin_or_register = AsyncMock(return_value="offline-fixture")
+    sdk._receiver.start = AsyncMock()
+    return SimpleNamespace(sdk=sdk, ring=ring, client=client, query=auth.async_query)
+
+
+async def test_registration_matches_pinned_sdk_without_logging_failure_bodies(owner, caplog):
+    reference = RingEventListener(owner.ring)
+    await reference.add_subscription_to_ring("offline-fixture")
+    await owner.sdk.add_subscription_to_ring("offline-fixture")
+    assert owner.sdk.subscribed
+    assert owner.query.await_args_list[0] == owner.query.await_args_list[1]
+    owner.query.return_value = SimpleNamespace(status_code=401, text="private-body")
+    await owner.sdk.add_subscription_to_ring("offline-fixture")
+    assert not owner.sdk.subscribed
+    assert "private-body" not in caplog.text
+
+
+async def test_one_sdk_task_renews_over_three_days_and_joins_on_stop(owner, clock):
+    sdk = owner.sdk
+    clock.pause_after = 6
+    assert await sdk.start()
+    task = sdk.session_refresh_task
+    try:
+        await asyncio.wait_for(clock.paused.wait(), timeout=1)
+        assert clock.delays == [INTERVAL - 60] + [INTERVAL] * 5
+        assert clock.now == 3 * 24 * 3600
+        assert sdk.session_refresh_task is task and not task.done()
+        assert owner.query.await_count == 7  # initial registration plus six renewals
+        assert owner.ring.async_create_session.await_count == 6
+        clock.now += 90
+        report = sdk.health.snapshot()
+        assert report["renewals"] == 6 and report["renewal_failures"] == 0
+        assert report["last_renewal_age_seconds"] == report["registration_age_seconds"] == 90
+    finally:
+        await sdk.stop()
+    assert task.cancelled()
+    assert sdk.session_refresh_task is None and sdk._callbacks == {}
+    assert not sdk.started
+
+
+async def test_transient_session_and_registration_errors_preserve_the_timer(owner, clock, caplog):
+    clock.pause_after = 4
+    owner.ring.async_create_session.side_effect = [TimeoutError("private"), None, None]
+    success = SimpleNamespace(status_code=204)
+    owner.query.side_effect = [success, SimpleNamespace(status_code=500), success, success]
+    assert await owner.sdk.start()
+    try:
+        await asyncio.wait_for(clock.paused.wait(), timeout=1)
+        assert clock.delays == [INTERVAL - 60, 5, 10, INTERVAL]
+        assert owner.ring.async_create_session.await_count == 3
+        assert owner.query.await_count == 4
+        report = owner.sdk.health.snapshot()
+        assert report["renewals"] == 2 and report["renewal_failures"] == 2
+        assert report["registration"] == "registered"
+        assert not report["retry_exhausted"]
+        assert "private" not in caplog.text
+    finally:
+        await owner.sdk.stop()
+
+
+async def test_expired_account_cannot_register_or_accept_callbacks_after_session_creation(
+    owner, clock
+):
+    async def detach():
+        owner.client.ring = object()
+
+    owner.ring.async_create_session.side_effect = detach
+    assert await owner.sdk.start()
+    try:
+        await asyncio.wait_for(owner.sdk.session_refresh_task, timeout=1)
+        assert clock.delays == [INTERVAL - 60]
+        assert owner.query.await_count == 1
+        owner.sdk._credentials_updated_cb({"fixture": "late"})
+        owner.sdk._on_notification({}, "late")
+        assert owner.sdk._credentials is None
+        report = owner.sdk.health.snapshot()
+        assert report["renewals"] == report["callbacks"] == 0
+        assert report["last_renewal_age_seconds"] is None
+    finally:
+        await owner.sdk.stop()
+
+
+async def test_failed_renewal_exhausts_once_without_replacing_the_receiver(
+    owner, clock, monkeypatch
+):
+    listener = EventListener(owner.client, lambda _: None)
+    owner.ring.async_create_session.side_effect = TimeoutError()
+    sdk = owner.sdk
+    sdk.health = listener._health
+    sdk._receiver.health = listener._health
+    monkeypatch.setattr(push, "create_ring_event_listener", lambda *args, **kwargs: sdk)
+
+    async def tick(_delay):
+        if listener.diagnostics()["retry_exhausted"] and not sdk.started:
+            listener._stop.set()
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(listener, "_sleep_until_stopped", tick)
+    await asyncio.wait_for(listener._run(), timeout=1)
+    assert clock.delays == [INTERVAL - 60, 5, 10]
+    assert owner.query.await_count == 1
+    assert owner.ring.async_create_session.await_count == 3
+    assert sdk.session_refresh_task is None
+    assert sdk._receiver.checkin_or_register.await_count == 1
+    report = listener.diagnostics()
+    assert report["retry_exhausted"]
+    assert report["transport"] == "offline"
+    assert report["registration"] == "failed"
+    assert report["renewal_failures"] == 3
+    assert report["renewals"] == report["reconnects"] == 0
+
+
+async def test_replacing_a_receiver_fences_its_callbacks_even_under_the_same_account(
+    owner, monkeypatch
+):
+    listener = EventListener(owner.client, lambda _: None)
+    previous = []
+
+    async def start(self):
+        if previous:
+            stale = previous[0]
+            stale._credentials_updated_cb({"fixture": "late"})
+            stale._on_notification({}, "late")
+            await stale.add_subscription_to_ring("offline-fixture")
+            assert self.current()
+            assert not stale.current()
+            listener._stop.set()
+        previous.append(self)
+        return False
+
+    monkeypatch.setattr(push._HaloRingEventListener, "start", start)
+    monkeypatch.setattr("halo_server.ring.events.RECONNECT_MIN", 0)
+    await asyncio.wait_for(listener._run(), timeout=1)
+    assert len(previous) == 2
+    assert listener._credentials is None
+    assert owner.query.await_count == listener.diagnostics()["callbacks"] == 0

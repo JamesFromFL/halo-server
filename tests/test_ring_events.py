@@ -123,6 +123,7 @@ async def test_listener_normalizes_events_and_reports_state(monkeypatch):
             *,
             config,
             health,
+            current,
         ):
             assert ring == "ring"
             assert credentials is None
@@ -181,6 +182,7 @@ async def test_listener_retries_failed_start_and_stops_each_sdk_listener(monkeyp
             *,
             config,
             health,
+            current,
         ):
             self.config = config
             self.callback = None
@@ -232,6 +234,7 @@ async def test_listener_retains_updated_credentials_when_persistence_fails(monke
             *,
             config,
             health,
+            current,
         ):
             self.credentials = credentials
             self.credentials_updated_callback = credentials_updated_callback
@@ -370,7 +373,7 @@ async def test_listener_restarts_terminal_receiver_unless_owner_stops(
     replacement_credentials = {"gcm": {"android_id": "replacement"}}
 
     class FakeSdkListener:
-        def __init__(self, _ring, credentials, credentials_updated, *, config, health):
+        def __init__(self, _ring, credentials, credentials_updated, *, config, health, current):
             self.index = len(instances)
             self.credentials = credentials
             self.credentials_updated = credentials_updated
@@ -426,7 +429,7 @@ async def test_listener_keeps_receiver_during_transient_reconnect(monkeypatch, t
     polls = 0
 
     class FakeSdkListener:
-        def __init__(self, _ring, _credentials, _credentials_updated, *, config, health):
+        def __init__(self, _ring, _credentials, _credentials_updated, *, config, health, current):
             self._receiver = SimpleNamespace(run_state=SimpleNamespace(name=transient_state))
             self.stopped = False
             instances.append(self)

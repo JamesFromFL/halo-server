@@ -426,6 +426,8 @@ class RingClient:
             return
         if version("ring-doorbell") != "0.9.14":
             raise RuntimeError("Ring inventory adapter requires ring-doorbell 0.9.14")
+        previous_session = ring.session
+        previous_refresh = ring.session_refresh_time
         staged = copy.copy(ring)
         staged._devices = None
         await staged.async_update_data()
@@ -451,8 +453,11 @@ class RingClient:
         ring.devices_data = staged.devices_data
         ring.dings_data = staged.dings_data
         ring.groups_data = staged.groups_data
-        ring.session = staged.session
-        ring.session_refresh_time = staged.session_refresh_time
+        # A push renewal can complete during any of the inventory awaits.
+        # Publishing a detached pre-renewal session would undo that refresh.
+        if ring.session is previous_session and ring.session_refresh_time == previous_refresh:
+            ring.session = staged.session
+            ring.session_refresh_time = staged.session_refresh_time
         ring._devices = refreshed
 
     async def _async_snapshot_bytes(

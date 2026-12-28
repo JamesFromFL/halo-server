@@ -178,6 +178,23 @@ control readiness nor a private live lease means an Apple camera stream is ready
 
 ## S07 identities, selection, storage and event delivery
 
+The event listener tracks session registration, Firebase transport, message
+receipt, header and payload rejection, callback delivery and parsing separately.
+Connected means the transport reported a successful login. A quiet receiver
+is not evidence of a broken camera. The listener never opens media as a probe.
+
+One SDK-owned task renews the Ring session and push registration every 12 hours.
+The first wait accounts for session age. Each renewal has at most three
+30-second attempts with 5- and 10-second retry delays. Diagnostics retain
+the age of the last successful renewal through a failed attempt.
+
+The receiver limits each connection sequence to three attempts, stops after
+three consecutive SDK errors and bounds internal resets to three per five
+minutes. The supervisor allows three replacements with 1-, 2- and 4-second
+delays. Five minutes of observed connected transport restores that budget.
+Failed cleanup or exhausted recovery leaves the listener offline with
+`retry_exhausted` set. Investigate the connection before restarting the service.
+
 The private registry retains opaque profile/camera identities across rename,
 outage and ordinary restart. UUIDs, locally administered HomeKit usernames and
 camera/doorbell birth class are durable; runtime account/device/privacy generations

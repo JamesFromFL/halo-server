@@ -154,6 +154,7 @@ class EventListener:
         self._future: concurrent.futures.Future | None = None
         self._state = EventConnectionState.OFFLINE
         self._health = PushHealth()
+        self._receiver_owner: object | None = None
         self._startup_ready = threading.Event()
         self._startup_error: BaseException | None = None
         self._credentials = (
@@ -307,12 +308,22 @@ class EventListener:
                         if self._credentials is not None
                         else None
                     )
+                self._receiver_owner = object()
+
+                def current(owner=self._receiver_owner):
+                    return (
+                        owner is self._receiver_owner
+                        and not self._stop.is_set()
+                        and self._client.ring is ring
+                    )
+
                 listener = create_ring_event_listener(
                     ring,
                     credentials,
                     self._credentials_updated,
                     config=config,
                     health=self._health,
+                    current=current,
                 )
                 listener.add_notification_callback(self._emit)
                 self._signal_startup()
@@ -328,6 +339,7 @@ class EventListener:
                     if started and await self._monitor(listener, ring):
                         retries = 0
                 finally:
+                    self._receiver_owner = None
                     try:
                         async with asyncio.timeout(STOP_TIMEOUT):
                             await listener.stop()
@@ -335,7 +347,7 @@ class EventListener:
                         cleanup_failed = True
                 if self._stop.is_set() or self._client.ring is not ring:
                     break
-                if cleanup_failed or retries >= MAX_RECONNECTS:
+                if cleanup_failed or retries >= MAX_RECONNECTS or self._health.exhausted:
                     # Keep this owner dormant. Exiting would cause the service
                     # account repair loop to start an unbounded fresh budget.
                     self._health.exhaust()
@@ -365,6 +377,9 @@ class EventListener:
         stable = False
         while not self._stop.is_set() and self._client.ring is ring:
             state = _listener_run_state(listener)
+            renewal = getattr(listener, "session_refresh_task", None)
+            if renewal is not None and renewal.done():
+                break
             receiver_tasks = getattr(getattr(listener, "_receiver", None), "tasks", ())
             # SDK 0.4.5 can return from _listen without changing STARTING_CONNECTION.
             if state in {"STOPPING", "STOPPED"} or any(task.done() for task in receiver_tasks):

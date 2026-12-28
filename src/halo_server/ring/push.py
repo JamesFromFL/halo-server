@@ -7,6 +7,7 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 import re
 import time
 from collections import deque
@@ -18,14 +19,21 @@ from firebase_messaging import FcmPushClient, FcmRegisterConfig
 from http_ece import ECEException
 from ring_doorbell import RingEventListener
 from ring_doorbell.const import (
+    API_URI,
+    API_VERSION,
     FCM_API_KEY,
     FCM_APP_ID,
     FCM_PROJECT_ID,
     FCM_RING_SENDER_ID,
     PUSH_ACTION_INTERCOM_UNLOCK,
+    SUBSCRIPTION_ENDPOINT,
 )
 
 from halo_server.ring.push_health import PushHealth
+
+_log = logging.getLogger(__name__)
+RENEWAL_TIMEOUT = 30.0
+RENEWAL_BACKOFF = (5.0, 10.0)
 
 
 class RingPushCompatibilityError(RuntimeError):
@@ -164,11 +172,102 @@ class _HaloFcmPushClient(FcmPushClient):
 class _HaloRingEventListener(RingEventListener):
     """Keep the pinned SDK parsers but never log raw event data or IDs."""
 
-    def __init__(self, *args, health, **kwargs):
+    def __init__(self, *args, health, current, **kwargs):
         super().__init__(*args, **kwargs)
         self.health = health
+        self.current = current
+
+    def _credentials_updated_cb(self, creds):
+        if self.current():
+            super()._credentials_updated_cb(creds)
+
+    async def add_subscription_to_ring(self, token):
+        # Mirror the pinned session token registration. SDK 0.9.14 logs the
+        # response body on failure and cannot recheck ownership across awaits.
+        self.subscribed = False
+        if not self.current():
+            return
+        if not self._ring.session:
+            await self._ring.async_create_session()
+            if not self.current():
+                return
+        device = {
+            "metadata": {
+                "api_version": API_VERSION,
+                "device_model": self._device_model,
+                "pn_dict_version": "2.0.0",
+                "pn_service": "fcm",
+            },
+            "os": "android",
+            "push_notification_token": token,
+        }
+        response = await self._ring.auth.async_query(
+            API_URI + SUBSCRIPTION_ENDPOINT,
+            method="PATCH",
+            json={"device": device},
+            raise_for_status=False,
+        )
+        if self.current() and response.status_code == 204:
+            if not self._ring.devices_data:
+                await self._ring.async_update_devices()
+            self.subscribed = self.current()
+
+    async def _periodic_session_refresh(self):
+        # SDK start() owns exactly this one task. Its original implementation
+        # sleeps for elapsed time and exits after the first refresh.
+        previous = self._ring.session_refresh_time
+        due = (time.monotonic() if previous is None else previous) + self.SESSION_REFRESH_INTERVAL
+        while self.started and self.current():
+            remaining = due - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+                continue
+            if not await self._renew_registration():
+                if self.started and self.current():
+                    self.health.exhaust()
+                return
+            # Always use a new full interval, even after a delayed wakeup.
+            due = time.monotonic() + self.SESSION_REFRESH_INTERVAL
+
+    async def _renew_registration(self) -> bool:
+        created = False
+        for delay in (0, *RENEWAL_BACKOFF):
+            if delay:
+                await asyncio.sleep(delay)
+            if not self.started or not self.current():
+                return False
+            self.health.registering()
+            try:
+                async with asyncio.timeout(RENEWAL_TIMEOUT):
+                    if not created:
+                        await self._ring.async_create_session()
+                        created = True
+                    if not self.started or not self.current() or not self.fcm_token:
+                        return False
+                    await self.add_subscription_to_ring(self.fcm_token)
+                    success = self.subscribed
+            except Exception:
+                success = False
+            if not self.started or not self.current():
+                return False
+            self.health.registered(success, renewal=True)
+            if success:
+                return True
+            _log.warning("Ring event registration renewal failed")
+        return False
+
+    async def stop(self):
+        # Stop the registration owner before waiting for transport shutdown.
+        self.started = False
+        refresh = self.session_refresh_task
+        if refresh is not None:
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
+        await super().stop()
 
     def _on_notification(self, notification, persistent_id, obj=None):
+        if not self.current():
+            return
         self.health.count("callbacks")
         try:
             data = notification["data"]
@@ -193,7 +292,9 @@ class _HaloRingEventListener(RingEventListener):
                 self.health.count("callback_failures")
 
 
-def create_ring_event_listener(ring, credentials, updated, *, config, health=None):
+def create_ring_event_listener(
+    ring, credentials, updated, *, config, health=None, current=lambda: True
+):
     """Install an isolated receiver while preserving the SDK's listener lifecycle."""
     try:
         compatible = (
@@ -205,7 +306,7 @@ def create_ring_event_listener(ring, credentials, updated, *, config, health=Non
         raise RingPushCompatibilityError("unsupported-ring-push-contract")
 
     listener = _HaloRingEventListener(
-        ring, credentials, updated, config=config, health=health or PushHealth()
+        ring, credentials, updated, config=config, health=health or PushHealth(), current=current
     )
     # Mirror ring-doorbell 0.9.14 start(): a preinstalled receiver is reused.
     # This changes one listener instance, never either SDK's global classes.
