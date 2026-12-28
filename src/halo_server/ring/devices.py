@@ -62,13 +62,14 @@ def summarize_device(device: Any) -> DeviceSummary | None:
         model = _text_attr(device, "model", maximum_units=MAX_DEVICE_MODEL_UNITS)
     has_light = has_ring_camera_capability(device, "light")
     has_siren = has_ring_camera_capability(device, "siren")
+    status = _safe_attr(device, "connection_status")
     return DeviceSummary(
         id=device_id,
         name=_text_attr(device, "name", maximum_units=MAX_DEVICE_NAME_UNITS),
         family=family,
         kind=kind,
         model=model,
-        online=_bool_attr(device, "subscribed"),
+        online=True if status == "online" else False if status == "offline" else None,
         battery_percent=_battery_attr(device),
         motion_detection=_bool_attr(device, "motion_detection"),
         has_light=has_light,
@@ -77,6 +78,31 @@ def summarize_device(device: Any) -> DeviceSummary | None:
         siren_on=_siren_on_attr(device) if has_siren else None,
         has_intercom=supports_ring_camera_intercom(device),
     )
+
+
+def summarize_push_enrollment(devices: list[Any]) -> dict[str, dict[str, int]]:
+    """Count explicit notification hints in the authorized inventory, without I/O.
+
+    ring-doorbell 0.9.14 reports both SDK subscription properties as true
+    for ANY non-null field (including false). Only count literal booleans.
+    No assumption about endpoint requirements, entitlement or reachability.
+    """
+    counts = {
+        kind: {"true": 0, "false": 0, "unknown": 0} for kind in ("subscribed", "subscribed_motions")
+    }
+    seen = set()
+    for device in devices:
+        if _text_attr(device, "family") not in CAMERA_FAMILIES:
+            continue
+        camera_id = _identifier_attr(device, "id")
+        if camera_id is None or camera_id in seen:
+            continue
+        seen.add(camera_id)
+        attrs = _safe_attr(device, "_attrs")
+        for field, buckets in counts.items():
+            value = attrs.get(field) if isinstance(attrs, dict) else None
+            buckets["true" if value is True else "false" if value is False else "unknown"] += 1
+    return counts
 
 
 def summarize_cameras(devices: list[Any]) -> list[dict[str, Any]]:

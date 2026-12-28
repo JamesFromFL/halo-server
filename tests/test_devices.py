@@ -1,4 +1,4 @@
-from halo_server.ring.devices import summarize_cameras, summarize_device
+from halo_server.ring.devices import summarize_cameras, summarize_device, summarize_push_enrollment
 
 
 class FakeCamera:
@@ -8,6 +8,7 @@ class FakeCamera:
     kind = "lpd_v4"
     model = "Doorbell Pro"
     subscribed = True
+    connection_status = "online"
     battery_life = "89"
     motion_detection = True
 
@@ -58,6 +59,37 @@ def test_device_summary_ignores_non_camera_and_missing_identity():
 
     assert summarize_device(Light()) is None
     assert summarize_device(MissingIdentity()) is None
+
+
+def test_online_requires_an_explicit_connection_status_independent_of_subscription():
+    camera = FakeCamera()
+    for subscription in (True, False):
+        camera.subscribed = subscription
+        for state, expected in (
+            ("online", True),
+            ("offline", False),
+            ("unknown", None),
+            (None, None),
+        ):
+            camera.connection_status = state
+            assert summarize_device(camera).online is expected
+
+
+def test_notification_counts_use_only_literal_fields_from_distinct_camera_inventory():
+    camera = FakeCamera()
+    camera._attrs = {"subscribed": False, "subscribed_motions": True, "token": "private"}
+    other = FakeCamera()
+    other.id = 43
+    other._attrs = {"subscribed": "private", "subscribed_motions": 1}
+    unavailable = FakeCamera()
+    unavailable.id = 44
+    light = FakeCamera()
+    light.id = 45
+    light.family = "lights"
+    assert summarize_push_enrollment([camera, camera, other, unavailable, light]) == {
+        "subscribed": {"true": 0, "false": 1, "unknown": 2},
+        "subscribed_motions": {"true": 1, "false": 0, "unknown": 2},
+    }
 
 
 def test_device_summary_contains_attribute_failures():

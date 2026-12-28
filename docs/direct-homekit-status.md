@@ -111,7 +111,12 @@ wrappers, while metadata-only changes preserve their generation. Account display
 names, Ring credentials and SDK objects never appear in native inventory.
 Observed media format and audio capability stay unknown until measured; capability
 labels distinguish SDK reports from Halo's exact-kind compatibility overrides.
-The SDK's `subscribed` flag is not used to claim network reachability.
+Both native HomeKit and the device list report reachability only when Ring
+explicitly reports `online` or `offline`. Push enrollment diagnostics count
+literal `subscribed` and `subscribed_motions` flags in the current camera
+inventory. Missing and non-boolean values count as unknown. These are
+read-only hints. They cannot establish a paid plan, successful notification
+delivery or a requirement to change camera settings.
 
 Initial native limits are two live handles per camera, eight total, two snapshots,
 two controls, and one speaker globally. The speaker also shares the existing
