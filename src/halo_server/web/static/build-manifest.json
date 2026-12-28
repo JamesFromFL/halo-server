@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_hash": "c442d514a170e63ddfe4682d119443efddb2a1a22d19141c6fcadefb1c04c089",
+  "source_hash": "d49280c58acfd6bff8da3d58bf7bed2604fba876adced431f1ae82060fcb3369",
   "source_files": [
     {
       "path": ".prettierignore",
@@ -48,7 +48,7 @@
     },
     {
       "path": "scripts/browser-smoke.mjs",
-      "sha256": "2a62c0ba5d3f226eb4b5546a37f3f4ad1fcad33c9ec544f30c4ace6798013453"
+      "sha256": "45ec77ba35ada6081d9fc20a9884b3d4026edde31737396e87b2391c7f8647a1"
     },
     {
       "path": "scripts/build-manifest.mjs",
@@ -160,7 +160,7 @@
     },
     {
       "path": "src/components/RecordingActivity.svelte",
-      "sha256": "1284c22522bafe2682db5e470f05815486a4fd35c63f4b735a5e9a3e09f4e025"
+      "sha256": "52de058b80e33c647425576b5b6d75905cf185df426391003dbd318b2df129ce"
     },
     {
       "path": "src/components/Row.svelte",
@@ -224,7 +224,7 @@
     },
     {
       "path": "src/lib/recording.ts",
-      "sha256": "494aecff54a6725fc1ab063e7f0c4fd295ba2b425f8eb03d6b9c7fccd3881329"
+      "sha256": "1024ad858d7ac8212e03ff037f1d648476f5c4df684ab7079538df34c4bc3016"
     },
     {
       "path": "src/lib/types.ts",
@@ -240,7 +240,7 @@
     },
     {
       "path": "src/pages/Devices.svelte",
-      "sha256": "61a8729da597323a34b9239824659c944dcbe692d82f23818c7754171ac45eb1"
+      "sha256": "eec6222b9d7e6eef2bec8dbf0829ee6ad820d677bd5304ab2cfedd2340a7a31b"
     },
     {
       "path": "src/pages/Diagnostics.svelte",
@@ -320,7 +320,7 @@
     },
     {
       "path": "tests/recording.test.ts",
-      "sha256": "15e326d6418ae8772e5be4cca4f0249ebd1eb86662f92455cc49d11235501149"
+      "sha256": "3567d2583b6e09ae22adaab72ff88a6ed095e27ad2bcc073e9341f441b0ebb8d"
     },
     {
       "path": "tsconfig.json",
@@ -341,8 +341,8 @@
       "sha256": "ae72a099b645366507d6c4b29b7963f1f3ba17de9f6f3b67c091c160b63970de"
     },
     {
-      "path": "assets/index-DOnJANiA.js",
-      "sha256": "f9dfb2f85d1a6e0c668b249eaf3e58066c2ea96c5128b45f5f058c0a10c994f8"
+      "path": "assets/index-nwbGHYuF.js",
+      "sha256": "bf093ccf4dae25d89a07e899ef6a11c42e93965d847aae43068b74e850558984"
     },
     {
       "path": "halo.png",
@@ -350,7 +350,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "0d2cd9c8c256a687aeb64c2ed68099a15dbb9efb43ef6065d8cdcce0ed8636d3"
+      "sha256": "deb2b2210827b07c6780098808120666ab1b5fb1dbe645c4d1a16b8a4cd4dcc4"
     }
   ]
 }

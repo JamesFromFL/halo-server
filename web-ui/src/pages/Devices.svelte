@@ -9,7 +9,12 @@
     tri,
   } from '../lib/model.ts';
   import { cameraDetailTarget, noncameraDevice } from '../lib/noncamera.ts';
-  import { recordingCamera, recordingEligibility, recordingReadiness } from '../lib/recording.ts';
+  import {
+    recordingActivity,
+    recordingCamera,
+    recordingEligibility,
+    recordingReadiness,
+  } from '../lib/recording.ts';
   import { cameraControl } from '../lib/camera-light.ts';
   import {
     cameraPrivacy,
@@ -92,6 +97,8 @@
       !pair.pending_reset,
   );
   const permission = $derived(recordingCamera(recording, device));
+  const recordingFresh = $derived(fresh && recording?.available === true);
+  const activity = $derived(recordingActivity(recordingFresh, permission?.trace));
   const eligibility = $derived(
     recordingEligibility(
       fresh,
@@ -622,9 +629,7 @@
     <Row
       title="Recording status"
       subtitle="As of the last refresh. Check the Apple Home timeline to confirm a clip was saved and plays."
-      ><span
-        >{recordingReadiness(fresh && recording?.available === true, permission?.warm_state)}</span
-      ></Row
+      ><span>{recordingReadiness(recordingFresh, permission?.warm_state, activity)}</span></Row
     >
     <Row
       title="Apple Home recording"
@@ -639,7 +644,7 @@
           : 'Unknown'}</span
       ></Row
     >
-    <RecordingActivity fresh={fresh && recording?.available === true} trace={permission?.trace} />
+    <RecordingActivity {activity} empty={recordingFresh && permission?.trace === null} />
   </div>
   {#if control?.has_light === true}<CameraLighting
       lighting={control.lighting}

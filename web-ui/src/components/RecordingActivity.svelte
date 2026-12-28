@@ -1,10 +1,10 @@
 <script lang="ts">
   import { when } from '../lib/model.ts';
-  import { recordingActivity } from '../lib/recording.ts';
+  import type { recordingActivity } from '../lib/recording.ts';
   import Row from './Row.svelte';
 
-  let { fresh, trace }: { fresh: boolean; trace: unknown } = $props();
-  const activity = $derived(recordingActivity(fresh, trace));
+  let { activity, empty }: { activity: ReturnType<typeof recordingActivity>; empty: boolean } =
+    $props();
 </script>
 
 {#if activity}
@@ -59,7 +59,7 @@
       transfer only. Check playback in the Apple Home timeline.
     </p>
   </details>
-{:else if fresh && trace === null}
+{:else if empty}
   <Row title="Recording activity" subtitle="No activity reported for this camera this session." />
 {/if}
 

@@ -238,6 +238,7 @@ try {
     stages: {
       trigger: { at: 1700000000, outcome: 'offered', count: 1 },
       request: { at: 1700000001, outcome: 'accepted', count: 1 },
+      queued: { at: 1700000022, outcome: 'fragment', count: 7 },
       fragment: { at: 1700000023, outcome: 'sent', count: 6 },
       hds: { at: 1700000028, outcome: 'acknowledged', count: 1 },
     },
@@ -264,7 +265,8 @@ try {
   await activity
     .getByText('Check playback in the Apple Home timeline.', { exact: false })
     .waitFor();
-  assert.equal(await activity.getByRole('listitem').count(), 4);
+  await activity.getByText('Queued for transfer', { exact: true }).waitFor();
+  assert.equal(await activity.getByRole('listitem').count(), 5);
   for (const width of [320, 1440]) {
     await page.setViewportSize({ width, height: 1000 });
     assert.ok(

@@ -66,6 +66,23 @@ test('recording details are scoped to the current camera and account', () => {
   assert.equal(recordingCamera(null, device), undefined);
 });
 
+test('active and failed cleanup states override waiting without treating queued media as sent', () => {
+  for (const outcome of ['init', 'fragment']) {
+    const trace = {
+      active: true,
+      owner: 'homekit_recording',
+      stages: { queued: { at: 42, outcome, count: 1 } },
+    };
+    const active = recordingActivity(true, trace);
+    assert.equal(active?.latest.title, 'Queued for transfer');
+    assert.equal(active?.latest.result, outcome === 'init' ? 'Initial data' : 'Media fragment');
+    assert.equal(recordingReadiness(true, 'waiting_for_event', active), 'Recording session active');
+    const failed = recordingActivity(true, { ...trace, end_reason: 'cleanup_failed' });
+    assert.equal(recordingReadiness(true, 'waiting_for_event', failed), 'Release unconfirmed');
+    assert.equal(recordingReadiness(false, 'waiting_for_event', failed), 'Unknown');
+  }
+});
+
 test('recording activity shows only observed stages in time order and never infers playback', () => {
   const trace = {
     active: false,

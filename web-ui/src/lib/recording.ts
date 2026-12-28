@@ -67,6 +67,7 @@ const stages: Record<string, [string, Record<string, string>]> = {
   ],
   request: ['Home hub request', { accepted: 'Accepted', rejected: 'Rejected' }],
   source: ['Ring stream', { opening: 'Opening', ready: 'Ready', failed: 'Failed' }],
+  queued: ['Queued for transfer', { init: 'Initial data', fragment: 'Media fragment' }],
   init: ['Initial data', { sent: 'Sent' }],
   fragment: ['Media fragments', { sent: 'Sent' }],
   final: ['Final data', { sent: 'Sent' }],
@@ -143,8 +144,14 @@ export function recordingActivity(fresh: boolean, trace: unknown) {
   };
 }
 
-export function recordingReadiness(fresh: boolean, value: unknown): string {
+export function recordingReadiness(
+  fresh: boolean,
+  value: unknown,
+  activity: ReturnType<typeof recordingActivity> = null,
+): string {
   if (!fresh) return 'Unknown';
+  if (activity?.cleanupFailed) return 'Release unconfirmed';
+  if (activity?.active) return 'Recording session active';
   switch (value) {
     case 'disabled':
       return 'Disabled';
