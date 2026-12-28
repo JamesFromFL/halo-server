@@ -54,11 +54,12 @@ from halo_server.incidents.coordinator import (
     IncidentCoordinator,
 )
 from halo_server.media.consumers import BufferedMediaConsumer
+from halo_server.media.expiry import ExpiryWorkers
 from halo_server.media.leases import LeasePurpose, maximum_session_seconds
 from halo_server.media.manager import CaptureRegistry, acquire_owned, owned_thread
 from halo_server.media.ring_media import validate_media_compatibility
 from halo_server.media.ring_speaker import supports_ring_camera_intercom
-from halo_server.media.session import CameraMediaSession, MediaSessionState
+from halo_server.media.session import STOP_TIMEOUT, CameraMediaSession, MediaSessionState
 from halo_server.media.telemetry import DiagnosticBudget
 from halo_server.paths import ServerPaths
 from halo_server.ring.client import RingSessionManager, SessionSupersededError
@@ -79,6 +80,7 @@ from halo_server.ring.lighting import LightingRetiredError, client_lighting
 _log = logging.getLogger(__name__)
 
 TICK_INTERVAL = 0.25
+MEDIA_EXPIRY_TIMEOUT = STOP_TIMEOUT + 1.0
 RECENT_EVENT_LIMIT = 100
 GATEWAY_CALL_TIMEOUT = 10.0
 RESTORE_RETRY_INITIAL_SECONDS = 5.0
@@ -290,6 +292,8 @@ class HaloService:
         self._media_sessions: dict[str, CameraMediaSession] = self._captures.active
         self._intercom_leases: dict[str, str] = {}
         self._media_tasks: set[asyncio.Task] = set()
+        self._expiry_tasks: dict[str, asyncio.Future] = {}
+        self._expiry_workers: ExpiryWorkers | None = None
         self._account_tasks: set[asyncio.Task] = set()
         self._owner_tasks: set[asyncio.Task] = set()
         self._owner_boot_id = str(uuid.uuid4())
@@ -373,7 +377,7 @@ class HaloService:
             raise RuntimeError("Previous source release retirement is incomplete")
         for camera_id in tuple(self._captures.retiring):
             self._captures.can_admit(camera_id)
-        if self._captures.retiring:
+        if self._captures.retiring or self._expiry_tasks:
             raise RuntimeError("Previous Ring camera teardown is still pending")
         validate_media_compatibility()
         self.paths.prepare()
@@ -427,6 +431,7 @@ class HaloService:
                 self._source_guard_lease = None
             raise
         self._tick_task = asyncio.create_task(self._tick_incidents(), name="incident-timer")
+        self._tick_task.add_done_callback(self._timer_stopped)
         self._inventory_task = asyncio.create_task(
             self._refresh_inventory_loop(),
             name="ring-inventory-refresh",
@@ -454,6 +459,12 @@ class HaloService:
                 failures.append(exc)
                 _log.exception("Failed to stop %s", label)
 
+        async def cancel_background(task: asyncio.Task | None) -> None:
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
         cancel_pending = getattr(self._sessions, "cancel_pending_operations", None)
         if callable(cancel_pending):
             await attempt("pending Ring authentication", owned_thread(cancel_pending))
@@ -469,12 +480,8 @@ class HaloService:
             if pending:
                 failures.append(RuntimeError("Owner operation retirement is pending"))
         await attempt("owner administration", self._owner_admin.close())
-        initial_restore = self._initial_restore_task
+        await attempt("initial Ring restore", cancel_background(self._initial_restore_task))
         self._initial_restore_task = None
-        if initial_restore is not None:
-            initial_restore.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await initial_restore
         if self._account_tasks:
             await asyncio.gather(*tuple(self._account_tasks), return_exceptions=True)
         await attempt("Ring device monitoring", self._device_monitor.close())
@@ -482,33 +489,36 @@ class HaloService:
             await attempt("RTSP gateway", asyncio.to_thread(self._rtsp_gateway.stop))
         self._accept_events = False
         self._listener_generation += 1
-        tick_task = self._tick_task
+        await attempt("incident timer", cancel_background(self._tick_task))
         self._tick_task = None
-        if tick_task is not None:
-            tick_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await tick_task
-        restore_task = self._restore_task
+        if self._expiry_workers is not None:
+            self._expiry_workers.close()
+            self._expiry_workers = None
+        await attempt("Ring restore", cancel_background(self._restore_task))
         self._restore_task = None
-        if restore_task is not None:
-            restore_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await restore_task
-        inventory_task = self._inventory_task
+        await attempt("inventory refresh", cancel_background(self._inventory_task))
         self._inventory_task = None
-        if inventory_task is not None:
-            inventory_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await inventory_task
         listener = self._listener
         self._listener = None
         if listener is not None:
             await attempt("Ring event listener", asyncio.to_thread(listener.stop))
-        for camera_id, coordinator in self._incidents.items():
-            self._handle_incident_actions(camera_id, coordinator.stop())
+        for camera_id, coordinator in tuple(self._incidents.items()):
+            try:
+                self._handle_incident_actions(camera_id, coordinator.stop())
+            except Exception as exc:
+                failures.append(exc)
+                _log.exception("Failed to stop incident camera_id=%s", camera_id)
         await attempt("media tasks", self._drain_media_tasks())
         await attempt("media sessions", self._stop_media_sessions("service_stop"))
         await attempt("Ring session", asyncio.to_thread(self._sessions.shutdown))
+        # A cancelled asyncio waiter cannot prove that a worker thread stopped.
+        # Keep the source guard until all outstanding expiry calls really return.
+        if self._expiry_tasks:
+            _, pending = await asyncio.wait(
+                tuple(self._expiry_tasks.values()), timeout=MEDIA_EXPIRY_TIMEOUT
+            )
+            if pending:
+                failures.append(RuntimeError("Ring camera expiry is still pending"))
         for camera_id, session in tuple(self._captures.retiring.items()):
             self._captures.finish_retirement(camera_id, session)
         if self._captures.retiring:
@@ -1443,6 +1453,50 @@ class HaloService:
             event.camera_id, actions, source_received_at=event.received_at
         )
 
+    def _timer_stopped(self, task: asyncio.Task) -> None:
+        if task is self._tick_task and not self._stop_requested.is_set():
+            # A global fault must not leave a running service without expiry.
+            _log.error("Incident timer stopped unexpectedly, requesting service shutdown")
+            self.request_stop()
+
+    def _expiry_failed(self, camera_id: str, session: CameraMediaSession, reason: str) -> None:
+        if self._media_sessions.get(camera_id) is not session:
+            return
+        _log.error("Retiring camera after expiry failure camera_id=%s reason=%s", camera_id, reason)
+        self._fence_camera_privacy_changes((camera_id,), reason)
+
+    def _expire_camera(self, camera_id: str, session: CameraMediaSession) -> None:
+        if self._expiry_workers is None:
+            self._expiry_workers = ExpiryWorkers()
+        try:
+            worker = self._expiry_workers.submit(session.expire)
+        except Exception:
+            self._expiry_failed(camera_id, session, "expiry_unavailable")
+            return
+
+        def timeout() -> None:
+            if not worker.done():
+                worker.cancel()  # Only queued work can be cancelled.
+                self._expiry_failed(camera_id, session, "expiry_timeout")
+
+        def finished(task: asyncio.Future) -> None:
+            deadline.cancel()
+            self._expiry_tasks.pop(camera_id, None)
+            if not task.cancelled() and (failure := task.result()) is not None:
+                _log.error("Camera expiry failed camera_id=%s error_class=%s", camera_id, failure)
+                self._expiry_failed(camera_id, session, "expiry_failed")
+
+        deadline = asyncio.get_running_loop().call_later(MEDIA_EXPIRY_TIMEOUT, timeout)
+        task = self._expiry_tasks[camera_id] = asyncio.wrap_future(worker)
+        task.add_done_callback(finished)
+
+    def _schedule_media_expiry(self) -> None:
+        # One outstanding worker per camera, even if a native stop stalls.
+        # Never let one slow camera delay another camera's lease or privacy check.
+        for camera_id, session in tuple(self._media_sessions.items()):
+            if camera_id not in self._expiry_tasks:
+                self._expire_camera(camera_id, session)
+
     async def _tick_incidents(self) -> None:
         while True:
             await asyncio.sleep(TICK_INTERVAL)
@@ -1453,8 +1507,7 @@ class HaloService:
                 _log.exception("Diagnostic capture cleanup failed")
             for camera_id, coordinator in list(self._incidents.items()):
                 self._handle_incident_actions(camera_id, coordinator.tick())
-            for session in list(self._media_sessions.values()):
-                await asyncio.to_thread(session.expire)
+            self._schedule_media_expiry()
 
     async def _refresh_inventory_loop(self) -> None:
         while not self._stop_requested.is_set():
@@ -1621,7 +1674,7 @@ class HaloService:
                     continue
 
     def _create_media_session(self, camera_id: str) -> CameraMediaSession | None:
-        if not self._captures.can_admit(camera_id):
+        if camera_id in self._expiry_tasks or not self._captures.can_admit(camera_id):
             return None
         client = self._media_client
         if client is None or not self._account_authority_current():
