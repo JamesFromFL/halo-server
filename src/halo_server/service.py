@@ -223,7 +223,11 @@ class HaloService:
         from halo_server.release_execution import validate_operating_mode
 
         validate_operating_mode(self.configuration)
-        self._camera_privacy = CameraPrivacy(paths.state_directory / "camera-privacy.json")
+        self._camera_privacy = CameraPrivacy(
+            paths.state_directory / "camera-privacy.json",
+            homekit_only=self.configuration.homekit_enabled
+            and not self.configuration.compatibility_enabled,
+        )
         from halo_server.owner_admin import OwnerAdministration
 
         self._owner_admin = OwnerAdministration(self)
@@ -1692,6 +1696,8 @@ class HaloService:
         return (self._media_epoch, self._camera_privacy.epoch(camera_id, homekit=homekit))
 
     def _camera_privacy_admission(self, camera_id, purpose, homekit, admission):
+        if purpose in {LeasePurpose.SCRYPTED_LIVE, LeasePurpose.EVENT}:
+            homekit = False
         epoch = self._camera_privacy_epoch(camera_id, homekit=homekit)
         return lambda: (
             epoch == self._camera_privacy_epoch(camera_id, homekit=homekit)

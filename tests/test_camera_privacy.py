@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from test_native_service import service_fixture
+from test_media_session import SPS_PPS_IDR
+from test_native_service import Camera, select, service_fixture
 
 from halo_server.account_scope import AccountScope
 from halo_server.api.admin import AdminProtocolError
@@ -21,6 +22,8 @@ from halo_server.camera_privacy import (
     RingPrivacyReceipt,
     ring_privacy_receipt,
 )
+from halo_server.configuration import ServerMode
+from halo_server.homekit.models import CameraPolicy
 from halo_server.media.leases import LeasePurpose
 
 
@@ -283,7 +286,7 @@ async def test_known_stale_revision_and_idempotent_save_do_not_retire_viewer(tmp
 
 
 def test_synchronous_capture_fence_clears_history_and_rejects_late_worker():
-    from test_media_session import SPS_PPS_IDR, _receiver_kwargs, _session
+    from test_media_session import _receiver_kwargs, _session
 
     capture, client = _session()
     capture.acquire(LeasePurpose.HOMEKIT_LIVE)
@@ -305,7 +308,7 @@ def test_synchronous_capture_fence_clears_history_and_rejects_late_worker():
 @pytest.mark.parametrize("permitted", [False, None])
 async def test_muted_original_and_legacy_ingress_never_retains_or_forwards_audio(permitted):
     from test_media_legacy_lane import Encoder, audio_packets, frame
-    from test_media_session import SPS_PPS_IDR, FakeClient, _receiver_kwargs, fake_supervisor
+    from test_media_session import FakeClient, _receiver_kwargs, fake_supervisor
 
     from halo_server.media.session import CameraMediaSession
 
@@ -338,8 +341,6 @@ async def test_muted_original_and_legacy_ingress_never_retains_or_forwards_audio
 
 @pytest.mark.asyncio
 async def test_store_reread_retires_other_camera_changed_outside_cached_snapshot(tmp_path):
-    from test_native_service import Camera
-
     service, _, sessions = service_fixture(tmp_path, cameras=[Camera("42"), Camera("43")])
     profile = sessions.active_scope.profile_id
     first, _ = await service._acquire_camera_consumer("42", LeasePurpose.HOMEKIT_LIVE, homekit=True)
@@ -411,3 +412,111 @@ def test_same_final_mode_with_newer_durable_revision_changes_source_token(tmp_pa
     assert manager.view("42")["mode"] == "ring"
     assert manager.view("42")["revision"] == 2
     assert manager.epoch("42") != initial
+
+
+@pytest.mark.asyncio
+async def test_homekit_only_viewer_survives_ring_observations_but_not_homekit_revocation(tmp_path):
+    service, client, sessions = service_fixture(tmp_path)
+    await service.camera_privacy_set(
+        profile_id=sessions.active_scope.profile_id,
+        account_generation=1,
+        camera_id="42",
+        mode="homekit",
+        expected_revision=0,
+    )
+    boot, scope = await select(service, streaming=True, live_audio=True)
+    viewer = await service.homekit.open_live(boot, scope)
+    capture = service._media_sessions["42"]
+    original = service._camera_privacy_epoch("42", homekit=True)
+    diagnostic = service._camera_privacy_epoch("42")
+    backend = service._homekit_backend
+    assert backend.diagnostic_scope_current(scope, privacy_token=diagnostic)
+    legacy = service._camera_privacy_admission("42", LeasePurpose.SCRYPTED_LIVE, True, None)
+    assert legacy()
+    settings = client.all_devices[0]._attrs["settings"]
+    try:
+        for motion in (False, True):
+            settings["motion_detection_enabled"] = motion
+            client._camera_privacy_receipt = ring_privacy_receipt(
+                client.all_devices, service._camera_privacy._clock()
+            )
+            service._remember_camera_privacy(client)
+            await service.homekit.reconcile()
+            assert viewer.is_current()
+            assert service._camera_source_audio_current("42", original)
+            assert not backend.diagnostic_scope_current(scope, privacy_token=diagnostic)
+            assert not legacy()
+            assert service._camera_privacy_allowed("42", "snapshot") is motion
+            assert service._camera_privacy_allowed("42", "snapshot", homekit=True)
+
+        client._camera_privacy_receipt = ring_privacy_receipt(
+            client.all_devices, service._camera_privacy._clock() - PRIVACY_TTL - 1
+        )
+        service._remember_camera_privacy(client)
+        await service.homekit.reconcile()
+        assert not service._camera_privacy_allowed("42", "live")
+        assert not service._camera_privacy_allowed("42", LeasePurpose.SCRYPTED_LIVE, homekit=True)
+        assert not service._camera_privacy_allowed("42", LeasePurpose.EVENT, homekit=True)
+        assert service._camera_source_audio_current("42", original)
+        assert service._media_sessions["42"] is capture
+        assert capture.acquired == [LeasePurpose.HOMEKIT_LIVE]
+        capture.buffer.append_video(SPS_PPS_IDR, 0)
+        assert (await viewer.read(timeout=0)).packets
+        await service.homekit.update_policy(boot, scope, CameraPolicy(synchronized=True))
+        assert not viewer.is_current() and not capture.leases
+    finally:
+        await service.homekit.detach()
+        await service._stop_media_sessions("test_complete")
+
+
+@pytest.mark.asyncio
+async def test_shared_receiver_still_retires_on_ring_audio_revocation(tmp_path):
+    service, client, sessions = service_fixture(tmp_path, mode=ServerMode.DUAL)
+    await service.camera_privacy_set(
+        profile_id=sessions.active_scope.profile_id,
+        account_generation=1,
+        camera_id="42",
+        mode="homekit",
+        expected_revision=0,
+    )
+    capture, _ = await service._acquire_camera_consumer(
+        "42", LeasePurpose.HOMEKIT_LIVE, homekit=True
+    )
+    legacy, _ = await service._acquire_rtsp_consumer("42")
+    assert legacy is capture
+    client.all_devices[0]._attrs["settings"]["enable_audio_recording"] = False
+    client._camera_privacy_receipt = ring_privacy_receipt(
+        client.all_devices, service._camera_privacy._clock()
+    )
+    service._remember_camera_privacy(client)
+    await service._drain_media_tasks()
+    assert not service._media_sessions and not capture.leases
+    assert not service._camera_privacy_allowed("42", LeasePurpose.SCRYPTED_LIVE)
+    assert service._camera_privacy_allowed("42", "audio", homekit=True)
+
+
+@pytest.mark.parametrize("change", ["account", "client", "device", "remove", "pending", "mode"])
+def test_homekit_managed_epoch_cannot_survive_authority_change(tmp_path, change):
+    manager = CameraPrivacy(tmp_path / "private" / "privacy.json", homekit_only=True)
+    scope = AccountScope(str(uuid4()), 1)
+    client, device = object(), Camera()
+    manager.set_mode(scope.profile_id, "42", "homekit", expected_revision=0)
+    manager.observe(scope, client, [device], None)
+    initial = manager.epoch("42", homekit=True)
+    if change == "pending":
+        assert manager.begin_change("42") == {"42"}
+        assert not manager.allowed("42", "live", homekit=True)
+        manager.finish_change("42")
+    elif change == "mode":
+        assert manager.set_mode(scope.profile_id, "42", "ring", expected_revision=1) == {"42"}
+        assert not manager.allowed("42", "live", homekit=True)
+    else:
+        changed = manager.observe(
+            AccountScope(scope.profile_id, 2) if change == "account" else scope,
+            object() if change == "client" else client,
+            [] if change == "remove" else [Camera() if change == "device" else device],
+            None,
+        )
+        assert changed == {"42"}
+        manager.observe(scope, client, [device], None)
+    assert manager.epoch("42", homekit=True) != initial

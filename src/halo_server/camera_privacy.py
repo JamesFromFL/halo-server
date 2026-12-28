@@ -205,7 +205,7 @@ class CameraPrivacyStore(PrivateJsonStore):
 
 
 class CameraPrivacy:
-    def __init__(self, path, *, clock=time.monotonic):
+    def __init__(self, path, *, clock=time.monotonic, homekit_only=False):
         self.store = CameraPrivacyStore(
             path,
             snapshot_type=Preferences,
@@ -218,6 +218,10 @@ class CameraPrivacy:
             conflict_type=CameraPrivacyConflict,
         )
         self._clock, self._lock = clock, threading.RLock()
+        # A dual-mode receiver also feeds compatibility consumers. Their shared
+        # buffers must still be fenced on a Ring privacy change.
+        self._homekit_only = homekit_only is True
+        self._managed_epochs = {}
         self._preferences, self._store_available = Preferences(), False
         self._scope = self._client = self._received_at = None
         self._rows, self._epochs, self._signatures = {}, {}, {}
@@ -245,23 +249,21 @@ class CameraPrivacy:
 
     def _signature(self, camera_id):
         device, observation = self._rows[camera_id]
+        authority = (
+            self._scope,
+            id(self._client),
+            id(device),
+            self._preference(camera_id),
+            self._store_available,
+            camera_id in self._pending,
+        )
         fresh = self._fresh()
         values = (
             (observation.live_allowed, observation.motion_allowed, observation.audio_allowed)
             if fresh and observation
             else (None, None, None)
         )
-        return (
-            self._scope,
-            id(self._client),
-            id(device),
-            values,
-            fresh,
-            self._preference(camera_id).mode,
-            self._preference(camera_id).revision,
-            self._store_available,
-            camera_id in self._pending,
-        )
+        return authority, values, fresh
 
     def _changed(self):
         signatures = {key: self._signature(key) for key in self._rows}
@@ -270,12 +272,24 @@ class CameraPrivacy:
             for key in self._signatures.keys() | signatures.keys()
             if self._signatures.get(key) != signatures.get(key)
         }
+        retire = set()
         for key in changed:
             self._serial += 1
             self._epochs[key] = self._serial
+            # Raw Ring observations always invalidate diagnostics and legacy
+            # admissions. A HomeKit-only override uses the owner/account/device
+            # authority instead. Never reuse its epoch across removal or a
+            # preference transition, even if the final mode looks identical.
+            if key in signatures and self._homekit_only and self._preference(key).mode == "homekit":
+                if key in self._managed_epochs and self._signatures[key][0] == signatures[key][0]:
+                    continue
+                self._managed_epochs[key] = self._serial
+            else:
+                self._managed_epochs.pop(key, None)
+            retire.add(key)
         self._signatures = signatures
         self._epochs = {key: value for key, value in self._epochs.items() if key in self._rows}
-        return changed
+        return retire
 
     def observe(self, scope, client, devices, receipt):
         with self._lock:
@@ -314,6 +328,7 @@ class CameraPrivacy:
             changed = set(self._rows)
             self._scope = self._client = self._received_at = None
             self._rows, self._signatures, self._epochs = {}, {}, {}
+            self._managed_epochs.clear()
             self._serial += 1
             return changed
 
@@ -333,11 +348,12 @@ class CameraPrivacy:
 
     def epoch(self, camera_id, *, homekit=False):
         with self._lock:
-            return (
-                self._serial
-                if camera_id not in self._rows
-                else (self._epochs.get(camera_id), self._signature(camera_id))
-            )
+            if camera_id not in self._rows:
+                return self._serial
+            signature = self._signature(camera_id)
+            if homekit and camera_id in self._managed_epochs:
+                return self._managed_epochs[camera_id], signature[0]
+            return self._epochs[camera_id], signature
 
     def allowed(self, camera_id, purpose, *, homekit=False):
         with self._lock:
@@ -349,14 +365,15 @@ class CameraPrivacy:
                 or camera_id in self._pending
             ):
                 return False
-            if homekit and self._preference(camera_id).mode == "homekit":
+            compatibility = purpose in ("event", "scrypted_live")
+            if homekit and not compatibility and self._preference(camera_id).mode == "homekit":
                 return True
             observation = self._rows[camera_id][1]
             if not self._fresh() or observation is None:
                 return False
             if index == 3:
                 return observation.audio_allowed is True
-            if purpose in ("event", "scrypted_live") and observation.audio_allowed is not True:
+            if compatibility and observation.audio_allowed is not True:
                 # These compatibility consumers cannot yet filter their audio
                 # track. Do not leak audio through a nominally video-only grant.
                 return False
