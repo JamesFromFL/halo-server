@@ -227,6 +227,10 @@ class RingMediaProgressError(RuntimeError):
     """A negotiated attempt did not deliver timely accepted video."""
 
 
+class RingMediaCleanupError(RuntimeError):
+    """There is no positive completion receipt for Ring or peer teardown."""
+
+
 class RingMediaUnsupportedCodecError(MediaCompatibilityError):
     """Negotiated codecs cannot use the validated encoded-media boundary."""
 
@@ -1481,6 +1485,7 @@ class RingStreamReceiver:
         microphone_source: MicrophonePcmBuffer | None = None,
         first_video_timeout: float = FIRST_VIDEO_TIMEOUT,
         video_stall_timeout: float = VIDEO_STALL_TIMEOUT,
+        on_source_open: Callable[[], bool] | None = None,
         on_terminating: Callable[[BaseException | None], None] | None = None,
         diagnostic_trace=None,
         complete_audio: bool = False,
@@ -1504,6 +1509,7 @@ class RingStreamReceiver:
                 raise ValueError("Video progress timeout must be finite and positive")
         self._first_video_timeout = first_video_timeout
         self._video_stall_timeout = video_stall_timeout
+        self._on_source_open = on_source_open
         self._on_terminating = on_terminating
         self._diagnostic_trace = diagnostic_trace
         # Explicit internal opt-in: legacy users keep the two-positional-arg
@@ -1733,6 +1739,38 @@ class RingStreamReceiver:
                 self._on_encoded_incompatible(kind, mime_type)
             terminal.set()
 
+        async def submit_offer() -> None:
+            nonlocal ring_session_started, stream_info
+            # Offer preparation and task scheduling both yield. Recheck the
+            # exact lease and rolling start allowance at the Ring boundary.
+            if (
+                stop.is_set()
+                or terminal.is_set()
+                or (self._on_source_open is not None and not self._on_source_open())
+            ):
+                return
+            if self._on_receiver_stats is not None:
+                from halo_server.media.ring_stream_info import RingStreamInfo
+
+                stream_info = RingStreamInfo(
+                    self._device,
+                    session_id,
+                    current=lambda: not stop.is_set() and not terminal.is_set(),
+                )
+                spawn(
+                    stream_info.install(timeout=WEBRTC_SIGNALING_TIMEOUT),
+                    "Ring signaling observation",
+                )
+            ring_session_started = True
+            await self._device.generate_async_webrtc_stream(
+                pc.localDescription.sdp,
+                session_id,
+                on_rtc_message,
+                # Halo owns the finite lifetime. The SDK's independent
+                # watchdog would silently stop pings after five minutes.
+                keep_alive_timeout=None,
+            )
+
         try:
             async with asyncio.timeout(self._first_video_timeout) as startup_deadline:
                 pc = RTCPeerConnection(
@@ -1895,33 +1933,23 @@ class RingStreamReceiver:
                     summarize_sdp_codecs(pc.localDescription.sdp),
                 )
                 retain_aiortc_connect_tasks(pc, retain)
-                ring_session_started = True
+                signaling = asyncio.create_task(submit_offer())
                 try:
                     async with asyncio.timeout(WEBRTC_SIGNALING_TIMEOUT):
-                        if self._on_receiver_stats is not None:
-                            from halo_server.media.ring_stream_info import RingStreamInfo
-
-                            stream_info = RingStreamInfo(
-                                self._device,
-                                session_id,
-                                current=lambda: not stop.is_set() and not terminal.is_set(),
-                            )
-                            spawn(
-                                stream_info.install(timeout=WEBRTC_SIGNALING_TIMEOUT),
-                                "Ring signaling observation",
-                            )
-                        await self._device.generate_async_webrtc_stream(
-                            pc.localDescription.sdp,
-                            session_id,
-                            on_rtc_message,
-                            # This attempt is already bounded by Halo's leases,
-                            # progress deadlines and joined stop/close ownership.
-                            # The SDK's separate watchdog is not renewed by those
-                            # leases and otherwise silently stops pings at 5 min.
-                            keep_alive_timeout=None,
-                        )
+                        while not signaling.done():
+                            if stop.is_set():
+                                return
+                            await asyncio.wait((signaling,), timeout=0.05)
+                        signaling.result()
+                        if not ring_session_started:
+                            return
                 except TimeoutError as exc:
                     raise RingMediaNegotiationError("Ring WebRTC signaling timed out") from exc
+                finally:
+                    # Don't let the SDK finish an abandoned open after close.
+                    if not signaling.done():
+                        signaling.cancel()
+                    await _settle_cleanup((signaling,))
                 _log.info(
                     "Ring WebRTC initiated camera_id=%s kind=%s session=%s",
                     camera_id,
@@ -2118,8 +2146,19 @@ class RingStreamReceiver:
                         )
                     )
                 await _settle_cleanup([*closers, *pending])
+                return all(
+                    not task.cancelled() and task.exception() is None and task.result() is True
+                    for task in closers
+                )
 
-            await _settle_cleanup((asyncio.create_task(cleanup()),))
+            cleanup_task = asyncio.create_task(cleanup())
+            await _settle_cleanup((cleanup_task,))
+            if (
+                cleanup_task.cancelled()
+                or cleanup_task.exception() is not None
+                or not cleanup_task.result()
+            ):
+                raise RingMediaCleanupError("source_cleanup_pending")
 
 
 def summarize_sdp_codecs(sdp: object) -> str:

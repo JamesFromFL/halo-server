@@ -43,9 +43,11 @@ from halo_server.media.ring_media import (
     EncodedFrameAdapterError,
     MediaCompatibilityError,
     MicrophonePcmBuffer,
+    RingMediaCleanupError,
     RingMediaProgressError,
     SourceClockObservation,
 )
+from halo_server.media.source_budget import SourceBudget, SourceBudgetExceeded, SourceReservation
 from halo_server.media.supervisor import supervise_receiver
 from halo_server.media.telemetry import StreamMetrics
 
@@ -103,6 +105,7 @@ class CameraMediaSession:
         clock: Callable[[], float] = time.monotonic,
         retry_initial: float = RETRY_INITIAL_SECONDS,
         retry_max: float = RETRY_MAX_SECONDS,
+        source_budget: SourceBudget | None = None,
     ) -> None:
         _validate_retry_delay(retry_initial, "initial retry delay")
         _validate_retry_delay(retry_max, "maximum retry delay")
@@ -114,6 +117,13 @@ class CameraMediaSession:
         self._device = device
         self._camera_id = str(device.id)
         self._clock = clock
+        self._source_budget = source_budget or SourceBudget(clock=clock)
+        self._source: SourceReservation | None = None
+        self._source_timer: threading.Timer | None = None
+        self._alarm_at = math.inf
+        self._source_deadline: float | None = None
+        self._source_attempts = 0
+        self._cleanup_uncertain = False
         self._leases = lease_coordinator or MediaLeaseCoordinator(clock=clock)
         self._buffer = buffer or EncodedMediaBuffer(clock=clock)
         self._original_audio_buffer = OriginalOpusBuffer(clock=clock)
@@ -543,6 +553,7 @@ class CameraMediaSession:
         with self._lock:
             return (
                 self._future is None
+                and not self._cleanup_uncertain
                 and not self._retiring_audio
                 and self._audio_owner is None
                 and not self._leases.snapshot().leases
@@ -558,7 +569,18 @@ class CameraMediaSession:
         """Check delivery authority without renewing or mutating lease state."""
         with self._measured_state_lock("authority_wait"):
             lease = self._current_lease_locked(lease_id)
-            return lease is not None and self._clock() < lease.expires_at
+            now = self._clock()
+            return (
+                lease is not None
+                and lease.generation == self._runner_generation
+                and now < lease.expires_at
+                and not self._source_terminal_locked(now)
+            )
+
+    def _source_terminal_locked(self, now: float) -> bool:
+        return self._permanent_failure or (
+            self._source_deadline is not None and now >= self._source_deadline
+        )
 
     def _attach_keyframes(self, generation, callback):
         with self._lock:
@@ -614,7 +636,13 @@ class CameraMediaSession:
             with self._lock:
                 if self._privacy_fenced:
                     raise RuntimeError("camera privacy authority was retired")
+                if self._cleanup_uncertain:
+                    raise SourceBudgetExceeded("source_cleanup_pending")
                 current_time = self._now(now)
+                if self._source_terminal_locked(current_time) and any(
+                    lease.expires_at > current_time for lease in self._leases.snapshot().leases
+                ):
+                    raise SourceBudgetExceeded(self._failure or "source_lifetime_limit")
                 intercom_was_active = self._intercom_active_locked()
                 lease, actions = self._leases.acquire(
                     purpose,
@@ -625,6 +653,12 @@ class CameraMediaSession:
                 try:
                     stop_requests.extend(self._apply_actions_locked(actions))
                     self._retry_if_due_locked(current_time)
+                    if (
+                        self._source_terminal_locked(current_time)
+                        and self._state is not MediaSessionState.STOPPING
+                    ):
+                        raise SourceBudgetExceeded(self._failure or "source_lifetime_limit")
+                    self._arm_watchdog_locked()
                 except BaseException:
                     failure = self._failure
                     stop_requests.extend(
@@ -659,10 +693,17 @@ class CameraMediaSession:
         stop_requests: list[_ReceiverStopRequest]
         with self._lock:
             current_time = self._now(now)
+            if self._source_terminal_locked(current_time):
+                return None
             lease, actions = self._leases.renew(lease_id, ttl=ttl, now=current_time)
             stop_requests = self._apply_actions_locked(actions)
             self._retry_if_due_locked(current_time)
-            current_lease = None if lease is None else self._current_lease_locked(lease.id) or lease
+            self._arm_watchdog_locked()
+            current_lease = (
+                None
+                if lease is None or self._source_terminal_locked(current_time)
+                else self._current_lease_locked(lease.id) or lease
+            )
         self._wait_for_stop_requests(stop_requests)
         return current_lease
 
@@ -675,11 +716,19 @@ class CameraMediaSession:
             )
             self._finish_intercom_if_inactive_locked(intercom_was_active)
             self._clear_retry_without_demand_locked()
+            self._arm_watchdog_locked()
         self._wait_for_stop_requests(stop_requests)
 
     def expire(self, *, now: float | None = None) -> None:
         with self._lock:
             current_time = self._now(now)
+            if (
+                self._source is not None
+                and current_time >= self._source.deadline
+                and self._stop is not None
+                and not self._stop.is_set()
+            ):
+                self._limit_source(self._stop)
             intercom_was_active = self._intercom_active_locked()
             stop_requests = self._apply_actions_locked(self._leases.expire(now=current_time))
             self._finish_intercom_if_inactive_locked(intercom_was_active)
@@ -793,8 +842,77 @@ class CameraMediaSession:
                     stop_requests.append(request)
         return stop_requests
 
+    def _reject_source_locked(self, reason: str) -> None:
+        if self._stop is not None:
+            self._stop.set()
+        self._clear_media_locked()
+        self._microphone_source.clear()
+        self._permanent_failure = True
+        self._retry_at = None
+        self._failure = reason
+        self._state = MediaSessionState.FAILED
+        _log.warning(
+            "Ring source denied camera_id=%s attempts=%d reason=%s",
+            self._camera_id,
+            self._source_attempts,
+            reason,
+        )
+
+    def _limit_source(self, stop: threading.Event) -> None:
+        # Set the exact runner's stop signal even if the service tick is stalled.
+        stop.set()
+        with self._lock:
+            if self._stop is stop and self._state is not MediaSessionState.STOPPING:
+                self._reject_source_locked("source_lifetime_limit")
+
+    def _arm_watchdog_locked(self) -> None:
+        stop, source = self._stop, self._source
+        if stop is None or stop.is_set() or source is None:
+            return
+        # This receiver can run while at least one consumer remains. A renewal
+        # may extend demand, but cannot extend the physical source deadline.
+        latest = max((lease.expires_at for lease in self._leases.snapshot().leases), default=0.0)
+        alarm_at = min(source.deadline, latest)
+        if self._source_timer is not None:
+            if self._alarm_at <= alarm_at:
+                return  # The earlier wakeup will recheck the renewed leases.
+            self._source_timer.cancel()
+
+        def check_demand():
+            if alarm_at == source.deadline:
+                self._limit_source(stop)
+                return
+            with self._lock:
+                if self._stop is not stop or stop.is_set() or self._source_timer is not timer:
+                    return
+                self._source_timer = None
+                now = self._clock()
+                if now >= source.deadline:
+                    self._limit_source(stop)
+                elif not any(lease.expires_at > now for lease in self._leases.snapshot().leases):
+                    self._reject_source_locked("source_demand_expired")
+                else:
+                    self._arm_watchdog_locked()
+
+        self._alarm_at = alarm_at
+        timer = self._source_timer = threading.Timer(
+            max(0.0, alarm_at - self._clock()), check_demand
+        )
+        timer.daemon = True
+        timer.start()
+
+    def _release_source_locked(self) -> None:
+        if self._source_timer is not None:
+            self._source_timer.cancel()
+            self._source_timer = None
+        if self._source is not None and not self._cleanup_uncertain:
+            self._source_budget.release(self._source)
+            self._source = None
+
     def _start_locked(self, action: LeaseAction) -> None:
-        if self._future is not None and not self._future.done():
+        # A done future can still have a pending completion callback. Only that
+        # callback, after audio retirement, releases the old reservation.
+        if self._future is not None:
             _log.info(
                 "Ring media generation waiting for teardown camera_id=%s "
                 "active_generation=%d pending_generation=%d",
@@ -806,9 +924,23 @@ class CameraMediaSession:
         if self._retiring_audio:
             return
         self._runner_generation = action.generation
-        self._capture_attempt += 1
         self._permanent_failure = False
         self._retry_at = None
+        if action.reason != "receiver_retry":
+            self._source_attempts = 0
+            self._source_deadline = None
+        try:
+            if self._source_attempts >= self._source_budget.attempts:
+                raise SourceBudgetExceeded("source_attempt_limit")
+            self._source = self._source_budget.reserve(
+                self._camera_id, deadline=self._source_deadline
+            )
+        except SourceBudgetExceeded as exc:
+            self._reject_source_locked(exc.reason)
+            raise
+        self._source_deadline = self._source.deadline
+        self._source_attempts += 1
+        self._capture_attempt += 1
         self._state = MediaSessionState.STARTING
         self._failure = None
         self._opus_frame_duration_ms = None
@@ -826,6 +958,7 @@ class CameraMediaSession:
         self._stop = stop
         receiver_kwargs = {
             "on_attempt": lambda attempt: self._attempt_started(action.generation, attempt),
+            "on_source_open": lambda: self._source_authorized(action.generation),
             "on_attempt_end": lambda attempt, error: self._attempt_ended(
                 action.generation, attempt, error
             ),
@@ -881,6 +1014,7 @@ class CameraMediaSession:
 
         coroutine = None
         try:
+            self._arm_watchdog_locked()
             coroutine = self._receiver_supervisor(
                 self._device,
                 None,
@@ -898,6 +1032,7 @@ class CameraMediaSession:
             self._stop = None
             self._audio_encoder = None
             self._retire_audio_locked()
+            self._release_source_locked()
             self._state = MediaSessionState.FAILED
             self._failure = "receiver_submission_failed"
             raise
@@ -974,15 +1109,36 @@ class CameraMediaSession:
         )
         self._microphone_source.end_intercom()
 
-    def _attempt_started(self, generation: int, attempt: int) -> None:
+    def _source_authorized(self, generation: int, *, retry: bool = False) -> bool:
         with self._lock:
-            if not self._accepts_media_locked(generation):
-                return
-            if attempt == 1:
-                self._trace_attempt(generation, attempt)
-                return
+            if not self._accepts_media_locked(generation) or self._source is None:
+                return False
             if self._retiring_audio:
                 raise AudioNormalizationError("Previous legacy audio cleanup pending")
+            now = self._clock()
+            if not any(
+                lease.generation == generation and lease.expires_at > now
+                for lease in self._leases.snapshot().leases
+            ):
+                self._reject_source_locked("source_demand_expired")
+                return False
+            try:
+                if retry and self._source_attempts >= self._source_budget.attempts:
+                    raise SourceBudgetExceeded("source_attempt_limit")
+                self._source_budget.admit(self._source, retry=retry)
+            except SourceBudgetExceeded as exc:
+                self._reject_source_locked(exc.reason)
+                return False
+            return True
+
+    def _attempt_started(self, generation: int, attempt: int) -> bool:
+        with self._lock:
+            if not self._source_authorized(generation, retry=attempt > 1):
+                return False
+            if attempt == 1:
+                self._trace_attempt(generation, attempt)
+                return True
+            self._source_attempts += 1
             self._capture_attempt += 1
             self._clear_media_locked()
             self._state = MediaSessionState.STARTING
@@ -998,6 +1154,7 @@ class CameraMediaSession:
             self._legacy_failure = None
             self._microphone_source.clear()
             self._trace_attempt(generation, attempt)
+            return True
 
     def _trace_attempt(self, generation, attempt):
         if self._diagnostic_trace is not None:
@@ -1011,16 +1168,19 @@ class CameraMediaSession:
                     capture_epoch=self._buffer.capture_epoch,
                 )
 
-    def _attempt_ended(self, generation: int, _attempt: int, error: Exception | None) -> None:
+    def _attempt_ended(self, generation: int, _attempt: int, error: BaseException | None) -> None:
         with self._lock:
-            if not self._accepts_media_locked(generation):
+            if self._permanent_failure or not self._accepts_media_locked(generation):
                 return
             self._clear_media_locked()
             self._opus_frame_duration_ms = None
             self._audio_encoder = None
             self._microphone_source.clear()
             self._state = MediaSessionState.FAILED
-            if isinstance(error, (MediaCompatibilityError, EncodedFrameAdapterError)):
+            if error is None or isinstance(error, asyncio.CancelledError):
+                self._permanent_failure = True
+                self._failure = "receiver_stopped"
+            elif isinstance(error, (MediaCompatibilityError, EncodedFrameAdapterError)):
                 self._permanent_failure = True
                 self._failure = "media_incompatible"
             elif isinstance(error, RingMediaProgressError):
@@ -1268,6 +1428,7 @@ class CameraMediaSession:
             self._permanent_failure = True
             if self._stop is not None:
                 self._stop.set()
+            self._clear_media_locked()
         _log.warning(
             "Ring camera %s negotiated unsupported %s codec %s",
             self._device.name,
@@ -1284,13 +1445,21 @@ class CameraMediaSession:
             if generation != self._runner_generation or future is not self._future:
                 self._condition.notify_all()
                 return
-            self._receiver_completed = (generation, self._state is MediaSessionState.STOPPING)
+            # Cancelling run_coroutine_threadsafe's proxy can complete it before
+            # the worker has actually finished. Neither this nor a failed close
+            # is evidence that a new source is safe.
+            if isinstance(future, concurrent.futures.Future) and (
+                future.cancelled() or isinstance(future.exception(), RingMediaCleanupError)
+            ):
+                self._cleanup_uncertain = True
+            was_stopping = self._state is MediaSessionState.STOPPING
             self._future = None
             # Completion ends this receiver's callback authority immediately.
             # Native cleanup may still be owned and joined asynchronously.
             if self._stop is not None:
                 self._stop.set()
-            self._retire_audio_locked()
+            self._clear_media_locked()
+            self._receiver_completed = (generation, was_stopping)
             if self._retiring_audio:
                 self._state = MediaSessionState.STOPPING
             self._finish_runner_locked()
@@ -1304,8 +1473,11 @@ class CameraMediaSession:
         self._stop = None
         self._audio_encoder = None
         self._microphone_source.clear()
+        self._release_source_locked()
         leases = self._leases.snapshot()
-        if leases.upstream_requested and was_stopping:
+        if self._cleanup_uncertain:
+            self._reject_source_locked("source_cleanup_pending")
+        elif leases.upstream_requested and was_stopping:
             try:
                 self._start_locked(
                     LeaseAction(
@@ -1314,7 +1486,7 @@ class CameraMediaSession:
                 )
             except Exception:
                 self._state = MediaSessionState.FAILED
-                self._failure = "receiver_submission_failed"
+                self._failure = self._failure or "receiver_submission_failed"
                 self._schedule_retry_locked()
         elif leases.upstream_requested:
             self._state = MediaSessionState.FAILED
@@ -1373,7 +1545,7 @@ class CameraMediaSession:
         if (
             self._retry_at is None
             or now < self._retry_at
-            or (self._future is not None and not self._future.done())
+            or self._future is not None
             or self._retiring_audio
             or not self._leases.snapshot().leases
         ):
@@ -1397,6 +1569,9 @@ class CameraMediaSession:
         if not self._leases.snapshot().leases:
             self._cancel_retry_locked()
             return
+        if self._source_attempts >= self._source_budget.attempts:
+            self._reject_source_locked("source_attempt_limit")
+            return
         current_time = self._now(now)
         self._retry_at = current_time + self._retry_delay
         self._retry_delay = min(self._retry_delay * 2, self._retry_max)
@@ -1406,6 +1581,10 @@ class CameraMediaSession:
         self._retry_delay = self._retry_initial
 
     def _clear_retry_without_demand_locked(self) -> None:
+        if self._cleanup_uncertain:
+            self._failure = "source_cleanup_pending"
+            self._state = MediaSessionState.FAILED
+            return
         if self._leases.snapshot().leases:
             return
         self._cancel_retry_locked()
@@ -1415,7 +1594,6 @@ class CameraMediaSession:
 
     def _media_recovered_locked(self) -> None:
         self._retry_at = None
-        self._retry_delay = self._retry_initial
 
     def _accepts_media_locked(self, generation: int) -> bool:
         return (

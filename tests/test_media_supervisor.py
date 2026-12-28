@@ -37,7 +37,7 @@ async def test_receiver_supervisor_restarts_after_failure():
 
 
 @pytest.mark.asyncio
-async def test_receiver_supervisor_restarts_after_natural_end():
+async def test_receiver_supervisor_does_not_restart_after_natural_end():
     stop = threading.Event()
     attempts = 0
 
@@ -61,11 +61,11 @@ async def test_receiver_supervisor_restarts_after_natural_end():
         retry_max=0,
     )
 
-    assert attempts == 2
+    assert attempts == 1
 
 
 @pytest.mark.asyncio
-async def test_receiver_supervisor_resets_backoff_after_delivering_media(monkeypatch):
+async def test_receiver_supervisor_one_frame_cannot_reset_backoff(monkeypatch):
     stop = threading.Event()
     attempts = 0
     sleeps: list[float] = []
@@ -101,7 +101,7 @@ async def test_receiver_supervisor_resets_backoff_after_delivering_media(monkeyp
     )
 
     assert attempts == 3
-    assert sleeps.count(0.1) == 20
+    assert sum(sleeps) == pytest.approx(3)
 
 
 @pytest.mark.asyncio

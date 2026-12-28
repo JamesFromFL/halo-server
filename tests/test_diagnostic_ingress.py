@@ -318,6 +318,8 @@ async def test_supervisor_attempt_scope_expires_before_successor_runs():
             if len(retained) == 2:
                 retained[0].event("source_frame", "audio", timestamp=900)
             self.trace.event("source_frame", "audio", timestamp=10)
+            if len(retained) == 1:
+                raise RuntimeError("transient error")
             if len(retained) == 2:
                 stop.set()
 

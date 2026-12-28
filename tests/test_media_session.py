@@ -321,7 +321,8 @@ def test_repeated_receiver_failures_use_bounded_exponential_backoff():
 
     clock.value = 5
     session.expire(now=clock.value)
-    assert len(client.futures) == 4
+    assert len(client.futures) == 3
+    assert session.snapshot().failure == "source_attempt_limit"
     session.stop_all()
 
 

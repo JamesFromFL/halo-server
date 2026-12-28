@@ -110,6 +110,8 @@ async def test_supervisor_cannot_publish_an_old_attempt_requester_after_replacem
 
         async def receive(self, _stop):
             self.publish(len(callbacks))
+            if len(callbacks) == 1:
+                raise RuntimeError("transient error")
             if len(callbacks) == 2:
                 assert callbacks[0]("stale") is False
                 stop.set()

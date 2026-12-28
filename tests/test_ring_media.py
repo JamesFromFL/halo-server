@@ -1013,6 +1013,36 @@ async def test_receiver_local_offer_timeout_closes_peer(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_owner_stop_cancels_and_joins_unfinished_ring_signaling(monkeypatch):
+    peer = install_media_fakes(monkeypatch)
+    started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    stop = threading.Event()
+
+    async def delayed_generate(_session_id, _on_rtc_message):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+
+    device = FakeDevice(on_generate=delayed_generate)
+    receiver = ring_media.RingStreamReceiver(device, None)
+    task = asyncio.create_task(receiver.receive(stop))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        stop.set()
+        await asyncio.wait_for(cancelled.wait(), 1)
+        assert not task.done()
+        assert not device.closed_sessions
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 1)
+    assert len(device.closed_sessions) == 1
+    assert peer.closed
+
+
+@pytest.mark.asyncio
 async def test_receiver_ring_signaling_timeout_closes_partial_session(monkeypatch):
     peer = install_media_fakes(monkeypatch)
     signaling_cancelled = False
@@ -1070,7 +1100,8 @@ async def test_receiver_bounds_ring_and_peer_close(monkeypatch):
     monkeypatch.setattr(ring_media, "RECEIVER_CLOSE_TIMEOUT", 0.01)
     receiver = ring_media.RingStreamReceiver(device, lambda *_args: None)
 
-    await asyncio.wait_for(receiver.receive(stop), timeout=0.2)
+    with pytest.raises(ring_media.RingMediaCleanupError, match="source_cleanup_pending"):
+        await asyncio.wait_for(receiver.receive(stop), timeout=0.2)
     await asyncio.sleep(0)
 
     assert ring_close_started.is_set()

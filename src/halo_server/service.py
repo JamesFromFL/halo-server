@@ -60,6 +60,7 @@ from halo_server.media.manager import CaptureRegistry, acquire_owned, owned_thre
 from halo_server.media.ring_media import validate_media_compatibility
 from halo_server.media.ring_speaker import supports_ring_camera_intercom
 from halo_server.media.session import STOP_TIMEOUT, CameraMediaSession, MediaSessionState
+from halo_server.media.source_budget import SourceBudget
 from halo_server.media.telemetry import DiagnosticBudget
 from halo_server.paths import ServerPaths
 from halo_server.ring.client import RingSessionManager, SessionSupersededError
@@ -242,6 +243,8 @@ class HaloService:
         )
         self._listener_factory = listener_factory
         self._media_session_factory = media_session_factory
+        # Shared across camera replacement, viewer churn and adapter restarts.
+        self._source_budget = SourceBudget()
         self._plugin_tokens = plugin_token_store or PluginTokenStore(paths.integration_directory)
         self._plugin_events = event_journal or EventJournal()
         if rtsp_host is not None and rtsp_gateway_factory is None:
@@ -1687,6 +1690,11 @@ class HaloService:
             client,
             device,
             legacy_audio_enabled=self.configuration.compatibility_enabled,
+            **(
+                {"source_budget": self._source_budget}
+                if self._media_session_factory is CameraMediaSession
+                else {}
+            ),
             **({"diagnostic_trace": trace} if trace is not None else {}),
         )
         audio_gate = getattr(session, "set_source_audio_admission", None)
