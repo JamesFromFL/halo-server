@@ -9,7 +9,7 @@
     tri,
   } from '../lib/model.ts';
   import { cameraDetailTarget, noncameraDevice } from '../lib/noncamera.ts';
-  import { recordingEligibility, recordingReadiness } from '../lib/recording.ts';
+  import { recordingCamera, recordingEligibility, recordingReadiness } from '../lib/recording.ts';
   import { cameraControl } from '../lib/camera-light.ts';
   import {
     cameraPrivacy,
@@ -36,6 +36,7 @@
   import OperationStatus from '../components/OperationStatus.svelte';
   import NoncameraDevices from '../components/NoncameraDevices.svelte';
   import CameraLighting from '../components/CameraLighting.svelte';
+  import RecordingActivity from '../components/RecordingActivity.svelte';
   let {
     snapshot,
     fresh,
@@ -90,7 +91,7 @@
       pair.pairing_revision != null &&
       !pair.pending_reset,
   );
-  const permission = $derived(recording?.cameras.find((d) => d.camera_id === device?.camera_id));
+  const permission = $derived(recordingCamera(recording, device));
   const eligibility = $derived(
     recordingEligibility(
       fresh,
@@ -298,7 +299,8 @@
     );
   }
   async function setRecordingPermission(enabled: boolean) {
-    if (!device || !recording || disabled || (enabled && !eligibility.eligible)) return;
+    if (!device || !recording || !permission || disabled || (enabled && !eligibility.eligible))
+      return;
     if (enabled && confirmation !== 'recording') {
       confirmation = 'recording';
       return;
@@ -637,6 +639,7 @@
           : 'Unknown'}</span
       ></Row
     >
+    <RecordingActivity fresh={fresh && recording?.available === true} trace={permission?.trace} />
   </div>
   {#if control?.has_light === true}<CameraLighting
       lighting={control.lighting}

@@ -226,6 +226,57 @@ try {
     );
     await page.screenshot({ path: `${output}/recording-${width}.png`, fullPage: true });
   }
+  await navigate('devices');
+  const trace = {
+    active: false,
+    owner: null,
+    elapsed_ms: 27500,
+    deadline_ms: null,
+    video_delay_ms: 1300,
+    audio_delay_ms: 750,
+    end_reason: 'quiet',
+    stages: {
+      trigger: { at: 1700000000, outcome: 'offered', count: 1 },
+      request: { at: 1700000001, outcome: 'accepted', count: 1 },
+      fragment: { at: 1700000023, outcome: 'sent', count: 6 },
+      hds: { at: 1700000028, outcome: 'acknowledged', count: 1 },
+    },
+  };
+  await page.route('**/api/web/v1/recording', (route) =>
+    route.fulfill({
+      json: {
+        ok: true,
+        result: {
+          ...recording,
+          cameras: recording.cameras.map((camera) =>
+            camera.camera_id === recordingCamera.camera_id ? { ...camera, trace } : camera,
+          ),
+        },
+      },
+    }),
+  );
+  await navigate(recordingRoute);
+  const activity = page.locator('details').filter({ hasText: 'Recording activity' });
+  await activity.locator('summary').click();
+  await activity.getByText('Acknowledged', { exact: true }).waitFor();
+  await activity.getByText('Video 1.3 s', { exact: true }).waitFor();
+  await activity.getByText('Audio 750 ms', { exact: true }).waitFor();
+  await activity
+    .getByText('Check playback in the Apple Home timeline.', { exact: false })
+    .waitFor();
+  assert.equal(await activity.getByRole('listitem').count(), 4);
+  for (const width of [320, 1440]) {
+    await page.setViewportSize({ width, height: 1000 });
+    assert.ok(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
+      `recording activity fits at ${width}px`,
+    );
+    await activity.screenshot({ path: `${output}/recording-activity-${width}.png` });
+  }
+  await page.unroute('**/api/web/v1/recording');
+  checks.push(
+    'Synthetic recording activity shows timestamps, trigger delays and transfer acknowledgment separately from Apple Home playback',
+  );
   for (const [value, explanation] of [
     [
       {

@@ -1,3 +1,17 @@
+import type { CameraPage, Device } from './types.ts';
+
+export function recordingCamera(page: CameraPage | null, device: Device | undefined) {
+  if (
+    !page ||
+    !device ||
+    page.profile_id !== device.scope.profile_id ||
+    page.account_generation !== device.scope.account_generation ||
+    !Array.isArray(page.cameras)
+  )
+    return undefined;
+  return page.cameras.find((row) => row?.camera_id === device.camera_id);
+}
+
 export function recordingEligibility(
   fresh: boolean,
   selected: boolean,
@@ -34,6 +48,99 @@ export function recordingEligibility(
         label: 'Video unavailable',
         detail: 'Halo needs a discovered video-capable camera to enable event recording.',
       };
+}
+
+const stages: Record<string, [string, Record<string, string>]> = {
+  trigger: [
+    'Ring event',
+    {
+      offered: 'Offered',
+      active: 'Active',
+      denied: 'Denied',
+      expired: 'Expired',
+      offline: 'Offline',
+    },
+  ],
+  format: [
+    'Recording format',
+    { selected: 'Selected', cleared: 'Cleared', restored: 'Restored', rejected: 'Rejected' },
+  ],
+  request: ['Home hub request', { accepted: 'Accepted', rejected: 'Rejected' }],
+  source: ['Ring stream', { opening: 'Opening', ready: 'Ready', failed: 'Failed' }],
+  init: ['Initial data', { sent: 'Sent' }],
+  fragment: ['Media fragments', { sent: 'Sent' }],
+  final: ['Final data', { sent: 'Sent' }],
+  hds: ['Home hub transfer', { acknowledged: 'Acknowledged', closed: 'Closed' }],
+  stop: ['Recording source', { released: 'Released', cleanup_failed: 'Cleanup failed' }],
+};
+
+const endings: Record<string, string> = {
+  quiet: 'Activity stopped',
+  new_incident: 'New event',
+  limit: 'Time limit reached',
+  controller_stop: 'Home hub stopped recording',
+  source_failed: 'Ring stream failed',
+  transfer_failed: 'Transfer failed',
+  privacy: 'Privacy restriction',
+  shutdown: 'Server shutdown',
+  cleanup_failed: 'Cleanup failed',
+  complete: 'Session ended',
+};
+
+function label(labels: Record<string, string>, value: unknown) {
+  return typeof value === 'string' && Object.hasOwn(labels, value) ? labels[value] : 'Unknown';
+}
+
+function duration(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return null;
+  return value < 1000 ? `${value} ms` : `${value / 1000} s`;
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Keep only reported observations. A transfer receipt cannot establish Apple Home playback. */
+export function recordingActivity(fresh: boolean, trace: unknown) {
+  if (!fresh || !object(trace) || typeof trace.active !== 'boolean' || !object(trace.stages))
+    return null;
+  const entries = [];
+  for (const [key, [title, labels]] of Object.entries(stages)) {
+    const stage = trace.stages[key];
+    if (!object(stage)) continue;
+    const { at, count, outcome } = stage;
+    if (
+      typeof at !== 'number' ||
+      !(at > 0 && at <= 8.64e12) ||
+      typeof count !== 'number' ||
+      !Number.isSafeInteger(count) ||
+      count < 1
+    )
+      continue;
+    const code =
+      key === 'hds' && typeof outcome === 'string' ? /^closed_(\d{1,5})$/.exec(outcome) : null;
+    entries.push({
+      at,
+      title,
+      count,
+      result: code ? `Closed (code ${code[1]})` : label(labels, outcome),
+    });
+  }
+  entries.sort((a, b) => a.at - b.at);
+  const latest = entries.at(-1);
+  if (!latest) return null;
+  return {
+    entries,
+    latest,
+    active: trace.active,
+    cleanupFailed: trace.end_reason === 'cleanup_failed',
+    owner: trace.active && trace.owner === 'homekit_recording' ? 'HomeKit recording' : null,
+    remaining: trace.active ? duration(trace.deadline_ms) : null,
+    elapsed: duration(trace.elapsed_ms),
+    video: duration(trace.video_delay_ms),
+    audio: duration(trace.audio_delay_ms),
+    ending: !trace.active && trace.end_reason != null ? label(endings, trace.end_reason) : null,
+  };
 }
 
 export function recordingReadiness(fresh: boolean, value: unknown): string {
