@@ -747,6 +747,14 @@ PAYLOAD_VALIDATORS = {
     ),
     "recording_next": _object(**_recording_job, sequence=_integer(0, 2**32 - 1)),
     "recording_next_result": _recording_next_result,
+    "recording_transport": lambda value: (
+        _object(
+            **_recording_job,
+            outcome=_enum("acknowledged", "closed"),
+            reason=_nullable(_integer(0, 255)),
+        )(value)
+        and (value["outcome"] == "closed" or value["reason"] is None)
+    ),
     "recording_stop": _object(**_recording_job),
     "recording_stop_result": lambda value: (
         _object(**_recording_job, status=_enum("stopped", "rejected"), code=_code)(value)
@@ -939,6 +947,7 @@ HAP_KINDS = frozenset(
         "recording_open",
         "recording_next",
         "recording_stop",
+        "recording_transport",
         "audio_settings_update",
         "video_prepare",
         "video_start",

@@ -487,6 +487,7 @@ class HomeKitRuntime:
                 "lease_stop",
                 "snapshot_cancel",
                 "recording_stop",
+                "recording_transport",
                 "transfer_cancel",
             }:
                 raise HomeKitProtocolError("HomeKit adapter is stopping")
@@ -532,6 +533,7 @@ class HomeKitRuntime:
                 "lease_stop",
                 "snapshot_cancel",
                 "recording_stop",
+                "recording_transport",
                 "transfer_cancel",
             }:
                 raise HomeKitProtocolError("HomeKit adapter is stopping")

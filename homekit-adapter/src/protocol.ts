@@ -12,7 +12,7 @@ export const KINDS = [
   "pairing_status_request", "pairing_status_result", "pairing_reveal_request", "pairing_reveal_result", "pairing_reset_prepare", "pairing_reset_prepare_result",
   "control_state_request", "control_state_result",
   "recording_settings_update", "recording_settings_result", "recording_open", "recording_open_result",
-  "recording_next", "recording_next_result", "recording_stop", "recording_stop_result",
+  "recording_next", "recording_next_result", "recording_stop", "recording_stop_result", "recording_transport",
   "audio_settings_update", "audio_settings_result",
   "video_prepare", "video_prepare_result", "video_start", "video_start_result", "video_reconfigure", "video_reconfigure_result", "video_stop", "video_stop_result", "video_ended",
   "accessory_config", "accessory_config_ack", "accessory_status", "event_sync", "event_sync_ack", "event_state", "camera_event",
@@ -341,6 +341,8 @@ const payloadValidators: Record<Kind, Check> = {
   recording_open:object({...recordingJob,configuration:recordingConfiguration}),
   recording_open_result:value=>object({...recordingJob,status:choice("accepted","rejected"),code})(value)&&record(value)&&((value.status==="accepted")===(value.code==="ok")),
   recording_next:object({...recordingJob,sequence:integer(0,0xffffffff)}),recording_next_result:recordingNextResult,
+  recording_transport:value=>object({...recordingJob,outcome:choice("acknowledged","closed"),reason:nullable(integer(0,255))})(value)
+    && record(value) && (value.outcome==="closed" || value.reason===null),
   recording_stop:object(recordingJob),
   recording_stop_result:value=>object({...recordingJob,status:choice("stopped","rejected"),code})(value)&&record(value)&&((value.status==="stopped")===(value.code==="ok")),
   audio_settings_update:object({scope,expected_revision:revision,settings:audioSettings}),
@@ -388,7 +390,7 @@ const payloadValidators: Record<Kind, Check> = {
   transfer_result: object({...transfer, status: choice("complete", "cancelled", "rejected"), code}),
 };
 const pythonKinds: readonly Kind[] = ["pairing_status_request", "pairing_reveal_request", "pairing_reset_prepare", "control_state_result", "recording_settings_result", "recording_open_result", "recording_next_result", "recording_stop_result", "audio_settings_result", "video_prepare_result", "video_start_result", "video_reconfigure_result", "video_stop_result", "video_ended", "accessory_config", "event_sync_ack", "event_state", "camera_event", "hello", "ping", "shutdown", "inventory_reset", "inventory_page", "camera_status", "policy_ack", "lease_result", "lease_renew_result", "lease_stop_result", "snapshot_result", "talkback_result", "control_result"];
-const hapKinds: readonly Kind[] = ["pairing_status_result", "pairing_reveal_result", "pairing_reset_prepare_result", "control_state_request", "recording_settings_update", "recording_open", "recording_next", "recording_stop", "audio_settings_update", "video_prepare", "video_start", "video_reconfigure", "video_stop", "accessory_config_ack", "accessory_status", "event_sync", "hello_ack", "pong", "shutdown_ack", "inventory_request", "policy_update", "lease_request", "lease_renew", "lease_stop", "snapshot_request", "snapshot_cancel", "talkback_request", "control_request"];
+const hapKinds: readonly Kind[] = ["pairing_status_result", "pairing_reveal_result", "pairing_reset_prepare_result", "control_state_request", "recording_settings_update", "recording_open", "recording_next", "recording_stop", "recording_transport", "audio_settings_update", "video_prepare", "video_start", "video_reconfigure", "video_stop", "accessory_config_ack", "accessory_status", "event_sync", "hello_ack", "pong", "shutdown_ack", "inventory_request", "policy_update", "lease_request", "lease_renew", "lease_stop", "snapshot_request", "snapshot_cancel", "talkback_request", "control_request"];
 export function validateScope(value: unknown): MediaScope {
   if (!scope(value)) throw new ProtocolError("invalid-scope");
   return value as MediaScope;

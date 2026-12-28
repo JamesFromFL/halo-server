@@ -4142,6 +4142,9 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 4000
+        },
+        "is_last": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false,
@@ -4257,6 +4260,20 @@
                 }
               }
             ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "is_last"
+            ]
+          },
+          "then": {
+            "properties": {
+              "kind": {
+                "const": "fragment"
+              }
+            }
           }
         }
       ]
@@ -5008,6 +5025,52 @@
           }
         }
       ]
+    },
+    "recording_transport_payload": {
+      "type": "object",
+      "required": [
+        "scope",
+        "job_id",
+        "outcome",
+        "reason"
+      ],
+      "properties": {
+        "scope": {
+          "$ref": "#/$defs/media_scope"
+        },
+        "job_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "outcome": {
+          "enum": [
+            "acknowledged",
+            "closed"
+          ]
+        },
+        "reason": {
+          "type": [
+            "null",
+            "integer"
+          ],
+          "minimum": 0,
+          "maximum": 255
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "acknowledged"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reason": {
+            "type": "null"
+          }
+        }
+      }
     }
   },
   "oneOf": [
@@ -7118,6 +7181,36 @@
       "additionalProperties": false,
       "x-sender": "hap",
       "x-reply-kind": null
+    },
+    {
+      "type": "object",
+      "required": [
+        "v",
+        "kind",
+        "boot_id",
+        "request_id",
+        "payload"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "type": "integer"
+        },
+        "kind": {
+          "const": "recording_transport"
+        },
+        "boot_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "request_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/recording_transport_payload"
+        }
+      },
+      "additionalProperties": false,
+      "x-sender": "hap"
     }
   ],
   "x-literal-text-policy": "Unicode16 Cc/Cf/Cs ranges frozen in homekit/text.py and Node FORBIDDEN_TEXT_RANGES; independent of host Unicode database."

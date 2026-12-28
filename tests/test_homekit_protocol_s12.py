@@ -115,3 +115,16 @@ def test_optional_accessory_recording_metadata_absence_remains_disabled_compatib
     item["payload"]["entries"][0]["recording"]["owner_opt_in"] = True
     with pytest.raises(HomeKitProtocolError):
         validate_envelope(item)
+
+
+def test_transport_receipts_cannot_be_confused_with_job_control_or_completion():
+    notice = fixture("recording_transport")
+    assert validate_direction(notice, "hap") is notice
+    with pytest.raises(HomeKitProtocolError):
+        validate_direction(notice, "python")
+    notice["payload"].update(outcome="closed", reason=7)
+    validate_envelope(notice)
+    for reason in [True, -1, 256, "text"]:
+        notice["payload"]["reason"] = reason
+        with pytest.raises(HomeKitProtocolError):
+            validate_envelope(notice)

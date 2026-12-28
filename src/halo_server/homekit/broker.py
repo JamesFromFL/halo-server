@@ -1167,6 +1167,11 @@ class HomeKitBroker:
 
     async def notice(self, envelope: dict) -> None:
         self._require_boot(envelope)
+        if envelope["kind"] == "recording_transport":
+            data = envelope["payload"]
+            outcome = data["outcome"] if data["reason"] is None else f"closed_{data['reason']}"
+            self.recording_trace.transport(_scope(data), data["job_id"], outcome)
+            return
         if envelope["kind"] == "snapshot_cancel":
             data = envelope["payload"]
             delivery = self._snapshot_jobs.get(data["job_id"])

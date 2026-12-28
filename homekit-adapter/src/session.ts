@@ -856,6 +856,10 @@ export class AdapterSession {
         catch { return false; }
       }});
   }
+  recordingTransport(scope: MediaScope, jobId: string, outcome: "acknowledged" | "closed", reason?: number): void {
+    // A late receipt is observational only. Never wait for it to release media.
+    void this.sendNotice("recording_transport", {scope, job_id: jobId, outcome, reason: reason ?? null}).catch(() => {});
+  }
   private async sendNotice(kind: Kind, payload: JsonObject): Promise<void> {
     if (this.closed) return;
     await this.options.send(validateDirection({v: 1, kind, boot_id: this.bootId, request_id: randomUUID(), payload}, "hap"));
@@ -955,5 +959,8 @@ export class NativeRecording {
   get scope(): MediaScope { return { ...this.frozenScope }; }
   isCurrent(): boolean { return this.session.recordingCurrent(this.jobId); }
   next(signal?: AbortSignal): Promise<NativeRecordingPacket | null> { return this.session.nextRecording(this.jobId, signal); }
+  transport(outcome: "acknowledged" | "closed", reason?: number): void {
+    this.session.recordingTransport(this.frozenScope, this.jobId, outcome, reason);
+  }
   stop(): Promise<void> { return this.session.stopRecording(this.jobId); }
 }

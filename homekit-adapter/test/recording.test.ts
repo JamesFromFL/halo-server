@@ -17,6 +17,8 @@ const configuration = (): CameraRecordingConfiguration => ({prebufferLength: 400
     samplerate: AudioRecordingSamplerate.KHZ_24, bitrate: 32}});
 type Packet = NonNullable<Awaited<ReturnType<NativeRecording["next"]>>>;
 class Source {
+  outcomes: unknown[] = [];
+  transport(...args: unknown[]): void { this.outcomes.push(args); }
   packets: (Packet | null)[] = [
     {kind: "init", sequence: 0, data: Buffer.from("init"), durationMs: 0},
     {kind: "fragment", sequence: 1, data: Buffer.from("first"), durationMs: 2000},
@@ -244,5 +246,30 @@ test("a missing muxer tail never upgrades the previous fragment to final", async
   await stream.next();
   assert.equal((await stream.next()).value!.isLast, false);
   await assert.rejects(stream.next(), /terminal-required/);
+  assert.equal(value.source.stops, 1);
+});
+
+test("only a final matching receipt is reported after the source is released", async () => {
+  const value = harness(); await value.activate();
+  const stream = value.delegate.handleRecordingStreamRequest(6, new AbortController().signal);
+  await stream.next();
+  value.delegate.acknowledgeStream(6);
+  assert.deepEqual(value.source.outcomes, []);
+  await stream.next(); await stream.next(); await stream.return(undefined);
+  assert.equal(value.source.stops, 1);
+  value.delegate.acknowledgeStream(7);
+  assert.deepEqual(value.source.outcomes, []);
+  value.delegate.acknowledgeStream(6);
+  value.delegate.closeRecordingStream(6, 1);
+  assert.deepEqual(value.source.outcomes, [["acknowledged"]]);
+});
+
+test("transport cancellation reports its reason once without granting a second stop", async () => {
+  const value = harness(); await value.activate();
+  const abort = new AbortController();
+  const stream = value.delegate.handleRecordingStreamRequest(7, abort.signal);
+  await stream.next(); abort.abort(); value.delegate.closeRecordingStream(7, 1);
+  await stream.return(undefined);
+  assert.deepEqual(value.source.outcomes, [["closed", 1]]);
   assert.equal(value.source.stops, 1);
 });

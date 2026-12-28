@@ -71,6 +71,7 @@ export class HapRecordingDelegate implements CameraRecordingDelegate {
   private settingsFailure: string | null = null;
   private pending: Promise<void> | null = null;
   private job: OwnedRecording | null = null;
+  private receipt: {id: number; source: NativeRecording; signal: AbortSignal; terminal: boolean} | undefined;
   private fencing: Promise<void> | null = null;
   private audioCharacteristic: Characteristic | null = null;
   private retirement = new AbortController();
@@ -235,6 +236,7 @@ export class HapRecordingDelegate implements CameraRecordingDelegate {
     const timer = setTimeout(() => { abort.abort(); void this.fence().catch(() => this.fail()); }, RECORDING_STREAM_TIMEOUT_MS);
     const job: OwnedRecording = {hapId: streamId, abort, retired: false, native: null, opening: null, closing: null, timer};
     this.job = job;
+    this.receipt = undefined;
     const closed = () => { void this.stop(job).catch(() => this.fail()); };
     signal.addEventListener("abort", closed, {once: true});
     if (signal.aborted) closed();
@@ -242,6 +244,7 @@ export class HapRecordingDelegate implements CameraRecordingDelegate {
       await this.synchronizePolicy(abort.signal); this.assertCurrent(job);
       job.opening = this.native.openRecording(configuration, abort.signal);
       job.native = await job.opening; this.assertCurrent(job);
+      const receipt = this.receipt = {id: streamId, source: job.native, signal, terminal: false as boolean};
       let packet = await job.native.next(abort.signal); this.assertCurrent(job);
       if (!packet || packet.kind !== "init") throw new ProtocolError("recording-init-required");
       yield {data: packet.data, isLast: false};
@@ -252,6 +255,7 @@ export class HapRecordingDelegate implements CameraRecordingDelegate {
       if (packet.isLast !== undefined) {
         while (true) {
           const isLast: boolean = packet.isLast;
+          receipt.terminal = isLast;
           yield {data: packet.data, isLast};
           if (isLast) return;
           packet = await job.native.next(abort.signal); this.assertCurrent(job);
@@ -264,7 +268,8 @@ export class HapRecordingDelegate implements CameraRecordingDelegate {
         const following = await job.native.next(abort.signal); this.assertCurrent(job);
         if (following !== null && following.kind !== "fragment") throw new ProtocolError("recording-fragment-required");
         this.assertCurrent(job);
-        yield {data: packet.data, isLast: following === null};
+        receipt.terminal = following === null;
+        yield {data: packet.data, isLast: receipt.terminal};
         if (following === null) return;
         packet = following;
       }
@@ -273,10 +278,21 @@ export class HapRecordingDelegate implements CameraRecordingDelegate {
       await this.stop(job);
     }
   }
-  // HAP guarantees its AbortSignal is fenced before either callback. Never use
-  // the reusable numerical ID as authority to cancel a possibly newer job.
-  acknowledgeStream(_streamId: number): void { }
-  closeRecordingStream(_streamId: number, _reason: HDSProtocolSpecificErrorReason | undefined): void { }
+  // HAP checks the stream ID and endOfStream flag before calling us. An
+  // acknowledgment can follow generator retirement. Preserve one private job
+  // handle for telemetry only, never authorize cleanup by numeric HDS ID.
+  acknowledgeStream(streamId: number): void {
+    const receipt = this.receipt;
+    if (!receipt?.terminal || receipt.id !== streamId) return;
+    this.receipt = undefined;
+    receipt.source.transport?.("acknowledged");
+  }
+  closeRecordingStream(streamId: number, reason: HDSProtocolSpecificErrorReason | undefined): void {
+    const receipt = this.receipt;
+    if (!receipt || receipt.id !== streamId || !(receipt.signal.aborted || receipt.terminal)) return;
+    this.receipt = undefined;
+    receipt.source.transport?.("closed", reason);
+  }
 
   private stop(job: OwnedRecording): Promise<void> {
     job.retired = true; job.abort.abort(); clearTimeout(job.timer);

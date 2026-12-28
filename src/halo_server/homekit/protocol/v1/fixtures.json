@@ -3567,6 +3567,48 @@
         "published": 0,
         "advertised": 0
       }
+    },
+    {
+      "v": 1,
+      "kind": "recording_transport",
+      "boot_id": "00000000-0000-0000-0000-000000000001",
+      "request_id": "00000000-0000-0000-0000-000000000002",
+      "payload": {
+        "scope": {
+          "profile_id": "00000000-0000-0000-0000-000000000003",
+          "camera_id": "42",
+          "account_generation": 1,
+          "device_generation": 1,
+          "privacy_generation": 1
+        },
+        "job_id": "00000000-0000-0000-0000-000000000004",
+        "outcome": "acknowledged",
+        "reason": null
+      }
+    },
+    {
+      "v": 1,
+      "kind": "recording_next_result",
+      "boot_id": "00000000-0000-0000-0000-000000000001",
+      "request_id": "00000000-0000-0000-0000-000000000002",
+      "payload": {
+        "scope": {
+          "profile_id": "00000000-0000-0000-0000-000000000003",
+          "camera_id": "42",
+          "account_generation": 1,
+          "device_generation": 1,
+          "privacy_generation": 1
+        },
+        "job_id": "00000000-0000-0000-0000-000000000004",
+        "status": "ready",
+        "code": "ok",
+        "transfer_id": "00000000-0000-0000-0000-000000000005",
+        "kind": "fragment",
+        "sequence": 1,
+        "total_bytes": 2048,
+        "duration_ms": 2000,
+        "is_last": true
+      }
     }
   ],
   "invalid": [
@@ -25047,6 +25089,24 @@
         "configured": 1,
         "published": 1,
         "advertised": 1
+      }
+    },
+    {
+      "v": 1,
+      "kind": "recording_transport",
+      "boot_id": "00000000-0000-0000-0000-000000000001",
+      "request_id": "00000000-0000-0000-0000-000000000002",
+      "payload": {
+        "scope": {
+          "profile_id": "00000000-0000-0000-0000-000000000003",
+          "camera_id": "42",
+          "account_generation": 1,
+          "device_generation": 1,
+          "privacy_generation": 1
+        },
+        "job_id": "00000000-0000-0000-0000-000000000004",
+        "outcome": "acknowledged",
+        "reason": 1
       }
     }
   ],
