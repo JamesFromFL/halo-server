@@ -35,20 +35,21 @@ async def test_notification_alone_never_opens_media_in_any_mode(tmp_path, mode, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "purpose,prefix",
-    [
-        ("HOMEKIT_RECORDING", "homekit-recording-"),
-        ("HOMEKIT_RECORDING_WARM", "homekit-recording-warm-"),
-    ],
-)
-async def test_recording_consumer_uses_exact_independent_purpose(tmp_path, purpose, prefix):
+async def test_service_rejects_background_warm_consumers_before_camera_lookup(tmp_path):
+    service, client, _ = service_fixture(tmp_path)
+    with pytest.raises(ValueError, match="purpose"):
+        await service._acquire_camera_consumer("42", LeasePurpose.HOMEKIT_RECORDING_WARM)
+    assert not service._media_sessions and client.submissions == 0
+
+
+@pytest.mark.asyncio
+async def test_recording_consumer_uses_exact_independent_purpose(tmp_path):
     service, _, _ = service_fixture(tmp_path)
     service._main_loop = asyncio.get_running_loop()
-    purpose = getattr(LeasePurpose, purpose)
+    purpose = LeasePurpose.HOMEKIT_RECORDING
     capture, lease = await service._acquire_camera_consumer("42", purpose, admission=lambda: True)
     assert capture.acquired == [purpose]
-    assert lease.startswith(prefix)
+    assert lease.startswith("homekit-recording-")
     assert await service._renew_camera_consumer("42", capture, lease, admission=lambda: True)
     await service._release_camera_consumer("42", capture, lease)
     assert not capture.leases
@@ -94,3 +95,29 @@ def test_event_age_subtracts_queue_delay_once_and_never_extends_source_lifetime(
     assert event.remaining_seconds(wall_now=109, now=10) == 0
     assert replace(event, source_expires_in=None).remaining_seconds(wall_now=100, now=10) == 30
     assert replace(event, occurred_at=0).remaining_seconds(wall_now=0, now=10) == 0
+
+
+@pytest.mark.parametrize("kind", [RingEventType.MOTION, RingEventType.DOORBELL])
+@pytest.mark.parametrize(
+    "age,update,allowed", [(0, False, True), (15, False, False), (0, True, False)]
+)
+def test_only_a_new_fresh_incident_offers_permission_once(tmp_path, kind, age, update, allowed):
+    service, client, _ = service_fixture(tmp_path)
+    offers = []
+    service._homekit_bridge.offer_recording = lambda camera_id, **kw: offers.append((camera_id, kw))
+    event = replace(
+        ring_event(kind, received_at=time.monotonic()),
+        occurred_at=time.time() - age,
+        source_expires_in=20,
+        is_update=update,
+    )
+    service._process_event(event)
+    service._process_event(event)
+    service._process_event(replace(event, event_id="second"))
+    assert len(offers) == int(allowed)
+    if allowed:
+        camera_id, grant = offers[0]
+        assert (
+            camera_id == "42" and grant["started_at"] < grant["expires"] <= event.received_at + 12
+        )
+    assert not service._media_sessions and client.submissions == 0

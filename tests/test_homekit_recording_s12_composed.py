@@ -1,4 +1,4 @@
-"""Actual HAP encrypted HDS -> private IPC/bulk -> scoped warm native recording."""
+"""Actual HAP encrypted HDS -> private IPC/bulk -> cold event-driven recording."""
 
 import asyncio
 import io
@@ -35,7 +35,7 @@ SCENARIO = Path(__file__).with_name("fixtures").joinpath("homekit-recording-s12.
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["video", "audio", "shutdown", "privacy"])
-async def test_native_warm_recording_through_real_HAP_HDS_and_private_channels(tmp_path, mode):
+async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(tmp_path, mode):
     audio = mode == "audio"
     broker, old_boot, _, service, client, _ = await setup_broker(tmp_path)
     await broker.retired(old_boot)
@@ -46,10 +46,8 @@ async def test_native_warm_recording_through_real_HAP_HDS_and_private_channels(t
     resources, opened_configurations = [], []
 
     async def acquire(scope, *, admission, warm=False):
-        assert admission()
+        assert admission() and not warm and not resources
         resource = Resource(source, original, sps, pps, loop.time())
-        if resources:
-            resource.video_configuration_callback = resources[0].video_configuration_callback
         resources.append(resource)
         return resource
 
@@ -62,6 +60,7 @@ async def test_native_warm_recording_through_real_HAP_HDS_and_private_channels(t
 
     async def observe_open(*args, **kwargs):
         opened_configurations.append(args[3])
+        assert kwargs["allow_reduced"] is True
         return await actual_open(*args, **kwargs)
 
     manager.open = observe_open
@@ -86,7 +85,7 @@ async def test_native_warm_recording_through_real_HAP_HDS_and_private_channels(t
             True,
         )
 
-    owner = RecordingPolicyOwner(service.homekit, captures, authority)
+    owner = RecordingPolicyOwner(service.homekit, authority)
     broker.recording_manager, broker.recording_policy = manager, owner
     broker._recording_authority = authority
     event = [None]
@@ -194,6 +193,13 @@ async def test_native_warm_recording_through_real_HAP_HDS_and_private_channels(t
     try:
         await asyncio.wait_for(runtime.start(), 4)
         await asyncio.wait_for(prepared, 4)
+        current = service.homekit.inventory().cameras[0].scope
+        assert owner.status(current).state == "waiting_for_event" and not resources
+        now = loop.time()
+        event[0] = RecordingEvent(1, now, now + 4)
+        owner.offer(broker.boot_id, current, event[0], expires=now + 4)
+        assert not resources
+        await runtime.send("status", {"state": "ready", "reason": "event-ready"})
         async with asyncio.timeout(3):
             while not resources:
                 await asyncio.sleep(0.001)
@@ -217,16 +223,6 @@ async def test_native_warm_recording_through_real_HAP_HDS_and_private_channels(t
                         opus[audio_cursor], audio_cursor * 960, received_at=base + audio_cursor / 50
                     )
                     audio_cursor += 1
-            if index == 75:
-                current = service.homekit.inventory().cameras[0].scope
-                async with asyncio.timeout(2):
-                    while not owner.status(current).history_ready:
-                        await asyncio.sleep(0.001)
-                status = owner.status(current)
-                assert status.video_seconds >= 4 and (not audio or status.audio_seconds >= 4)
-                now = loop.time()
-                event[0] = RecordingEvent(1, now, now + 0.01)
-                await runtime.send("status", {"state": "ready", "reason": "warm-ready"})
             if mode in {"shutdown", "privacy"} and stalled.done():
                 break
             if outcome.done() and outcome.result() != "done":
@@ -250,6 +246,7 @@ async def test_native_warm_recording_through_real_HAP_HDS_and_private_channels(t
             and not captures.pending_resources
             and not broker.recording_resources
         )
+        assert len(resources) == 1
         assert not service.homekit.pending_resources and all(
             resource.closed for resource in resources
         )

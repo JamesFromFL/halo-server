@@ -187,12 +187,7 @@ class HomeKitBridge:
         self._recording_available = False
         self._recording_lock = asyncio.Lock()
         self._recording_support = {}
-        self._recording_policy = RecordingPolicyOwner(
-            controller,
-            self._recording.captures,
-            self._recording_for_scope,
-            changed=self.notify_inventory,
-        )
+        self._recording_policy = RecordingPolicyOwner(controller, self._recording_for_scope)
         self._store = RegistryStore(paths.homekit_registry_file) if paths is not None else None
         self._registry = CameraRegistry()
         self._audio_store = (
@@ -382,6 +377,18 @@ class HomeKitBridge:
         if incident is None or incident.started_at is None or incident.quiet_deadline is None:
             return None
         return RecordingEvent(incident.generation, incident.started_at, incident.quiet_deadline)
+
+    def offer_recording(self, camera_id, *, started_at, expires):
+        boot = self._broker.boot_id
+        if boot is None or not self._publication_enabled or not self._recording.ready:
+            return
+        for camera in self._broker.controller.inventory().cameras:
+            scope = camera.scope
+            if scope.camera_id == camera_id:
+                event = self._recording_event_for_scope(scope)
+                if event is not None and event.event_at == started_at:
+                    self._recording_policy.offer(boot, scope, event, expires=expires)
+                return
 
     def _fence_recording_settings(self, saved=None):
         boot = self._broker.boot_id
@@ -1063,7 +1070,7 @@ class HomeKitBridge:
             reason = "snapshot_cleanup_failed"
         if self._recording.cleanup_failures or self._recording.captures.cleanup_failures:
             reason = "recording_cleanup_failed"
-        if self._recording_policy.cleanup_failures or self._broker.recording_cleanup_failures:
+        if self._broker.recording_cleanup_failures:
             reason = "recording_cleanup_failed"
         if self._recording_store is not None and not self._recording_available and transport_ready:
             reason = "recording_settings_unavailable"
@@ -1101,7 +1108,7 @@ class HomeKitBridge:
                 finally:
                     os.close(directory)
         selected = self._broker.controller.inventory().cameras
-        warm = tuple(self._recording_policy.status(camera.scope) for camera in selected)
+        states = {self._recording_policy.status(camera.scope).state for camera in selected}
         recording_enabled = any(
             state is not None and state.owner_opt_in and state.recording_supported
             for camera in selected
@@ -1111,7 +1118,7 @@ class HomeKitBridge:
             transport_ready
             and self._recording.ready
             and self._recording_available
-            and any(state.history_ready for state in warm)
+            and "waiting_for_event" in states
         )
         fallback = (
             None
@@ -1120,7 +1127,9 @@ class HomeKitBridge:
             if not self._live.ready
             else "recording_output_unavailable"
             if not self._recording.ready
-            else "recording_prebuffer_warming"
+            else "recording_waiting_for_format"
+            if "waiting_for_format" in states
+            else "recording_policy_inactive"
             if recording_enabled
             else "recording_disabled"
         )
@@ -1188,10 +1197,10 @@ class HomeKitBridge:
             "recording_cleanup_failures": self._recording.cleanup_failures,
             "recording_capture_cleanup_failures": self._recording.captures.cleanup_failures,
             "recording_broker_resources": self._broker.recording_resources,
-            "recording_warm_resources": self._recording_policy.pending_resources,
-            "recording_warm_cleanup_failures": self._recording_policy.cleanup_failures,
+            "recording_warm_resources": 0,
+            "recording_warm_cleanup_failures": 0,
             "recording_settings_revision": self._recording_settings.revision,
-            "recording_warm_ready": sum(state.history_ready for state in warm),
+            "recording_warm_ready": 0,
             "snapshots_ready": self._snapshots.ready,
             "snapshot_resources": self._snapshots.pending_resources,
             "snapshot_cleanup_failures": self._snapshots.cleanup_failures,

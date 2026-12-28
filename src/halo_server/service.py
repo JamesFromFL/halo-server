@@ -794,6 +794,8 @@ class HaloService:
                                     selected[row.camera_id].scope
                                 ).state
                                 if row.camera_id in selected
+                                else "unavailable"
+                                if settings and settings.owner_warm
                                 else "disabled",
                             }
                             for row in rows[offset : offset + limit]
@@ -1411,7 +1413,8 @@ class HaloService:
 
     def _process_event(self, event: NormalizedRingEvent) -> None:
         now = time.monotonic()
-        remaining = event.remaining_seconds(wall_now=time.time(), now=now)
+        wall_now = time.time()
+        remaining = event.remaining_seconds(wall_now=wall_now, now=now)
         eligible = event.type in {RingEventType.MOTION, RingEventType.DOORBELL}
         if eligible and not remaining:
             self._expired_events += 1
@@ -1455,6 +1458,28 @@ class HaloService:
         self._handle_incident_actions(
             event.camera_id, actions, source_received_at=event.received_at
         )
+        if (
+            self._homekit_bridge is not None
+            and not event.is_update
+            and coordinator.snapshot().started_at == now
+            and any(
+                action.type in {IncidentActionType.MOTION_ON, IncidentActionType.DOORBELL}
+                for action in actions
+            )
+            and self._account_authority_current()
+        ):
+            # Record only a one-use permission. Refreshes, recovered motion and
+            # later signals within this incident cannot arm a second recording.
+            from halo_server.media.recording_policy import EVENT_OPEN_SECONDS
+
+            expires = min(
+                now + remaining,
+                min(event.received_at, now - (wall_now - event.occurred_at)) + EVENT_OPEN_SECONDS,
+            )
+            if expires > now:
+                self._homekit_bridge.offer_recording(
+                    event.camera_id, started_at=now, expires=expires
+                )
 
     def _timer_stopped(self, task: asyncio.Task) -> None:
         if task is self._tick_task and not self._stop_requested.is_set():
@@ -2003,7 +2028,6 @@ class HaloService:
             LeasePurpose.HOMEKIT_LIVE: "homekit",
             LeasePurpose.SCRYPTED_LIVE: "rtsp",
             LeasePurpose.HOMEKIT_RECORDING: "homekit-recording",
-            LeasePurpose.HOMEKIT_RECORDING_WARM: "homekit-recording-warm",
         }
         if purpose not in prefixes:
             raise ValueError(

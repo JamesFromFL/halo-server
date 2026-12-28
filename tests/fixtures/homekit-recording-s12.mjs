@@ -17,7 +17,7 @@ const control = new ControlChannel(new Socket({
 const binary = new Socket({
   fd: Number(process.env.HALO_BULK_FD), readable: true, writable: true
 });
-let session, bulk, boot, delegate, connection, stream, warm = false, ran = false, ending = false, stalled = false, incoming = 0, outgoing = 0, selected, qualityChanged = false, eos = false, closeReason = null;
+let session, bulk, boot, delegate, connection, stream, eventReady = false, ran = false, ending = false, stalled = false, incoming = 0, outgoing = 0, selected, qualityChanged = false, eos = false, closeReason = null;
 const send = (kind, payload, request_id = randomUUID()) => control.send({
   v: 1, kind, boot_id: boot, request_id, payload
 });
@@ -127,7 +127,7 @@ async function exercise() {
     await delegate.setAudioActive(audio);
     await delegate.changing;
     await send('status', { state: 'ready', reason: 'settings-ready' });
-    while (!warm)
+    while (!eventReady)
       await pause();
     socket = new HdsSocket();
     connection = new hap.DataStreamConnection(socket, {
@@ -199,8 +199,8 @@ control.on('message', message => {
       control.close();
       return;
     }
-    if (message.kind === 'status' && message.payload.reason === 'warm-ready') {
-      warm = true;
+    if (message.kind === 'status' && message.payload.reason === 'event-ready') {
+      eventReady = true;
       return;
     }
     await session.receive(message);

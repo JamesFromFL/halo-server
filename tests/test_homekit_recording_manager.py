@@ -37,7 +37,7 @@ class Capture:
             ready=ready,
             reduced_reason=None if ready else "cold_reduced_history",
             timing_mode="receipt_estimate",
-            samples=("a", "b", "c"),
+            samples=tuple(SimpleNamespace(kind="video", sequence=i) for i in range(3)),
             cursor=3,
             video_sps=b"sps",
             video_pps=b"pps",
@@ -178,7 +178,7 @@ async def test_recording_is_pull_driven_and_normal_eos_retires_every_owner():
         assert workers[0].fed == []
         assert (await anext(stream)).kind == "init"
         await asyncio.sleep(0)
-        assert workers[0].fed == ["a"]  # No producer task or fragment queue.
+        assert workers[0].fed == [captures.capture.snapshot_state.samples[0]]
         assert (await anext(stream)).sequence == 1
         stream.finish()
         assert (await anext(stream)).sequence == 2
@@ -532,5 +532,31 @@ async def test_requalification_reserves_probe_before_admitting_new_recordings(mo
     finally:
         release.set()
         await asyncio.gather(probing, return_exceptions=True)
+        await manager.close()
+        await controller.detach()
+
+
+@pytest.mark.asyncio
+async def test_cold_audio_and_parameter_sets_must_wait_for_first_decodable_picture():
+    manager, controller, boot, (scope,), captures, workers = await setup(audio=True)
+    history = captures.capture.snapshot_state
+    history.ready = False
+    history.reduced_reason = "missing_keyframe"
+    history.samples = (SimpleNamespace(kind="audio"),)
+    try:
+        opening = asyncio.create_task(
+            manager.open(boot, scope, str(uuid4()), configuration(audio=True), allow_reduced=True)
+        )
+        async with asyncio.timeout(1):
+            while not captures.capture.reads:
+                await asyncio.sleep(0.001)
+        assert not workers and not opening.done()
+        history.samples = (SimpleNamespace(kind="video"),)
+        history.reduced_reason = "cold_reduced_history"
+        stream = await opening
+        assert not stream.history_ready and len(workers) == 1
+        await stream.close()
+        assert captures.capture.closed
+    finally:
         await manager.close()
         await controller.detach()

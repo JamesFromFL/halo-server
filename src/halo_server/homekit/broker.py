@@ -671,7 +671,7 @@ class HomeKitBroker:
                 state = self._recording_authority(scope) if self._recording_authority else None
                 if (
                     state is None
-                    or not state.active
+                    or not state.recording_allowed
                     or state.effective_configuration != configuration
                 ):
                     raise HomeKitOperationError("policy_denied")
@@ -680,15 +680,15 @@ class HomeKitBroker:
                     self.controller.authorize(boot, scope, "recording_audio")
                 if self.recording_policy is None:
                     raise HomeKitOperationError("not_ready")
-                self.recording_policy.authorize_open(boot, scope, configuration)
                 event = self._recording_event(scope) if self._recording_event else None
                 now = asyncio.get_running_loop().time()
                 if (
                     not isinstance(event, RecordingEvent)
-                    or not 0 <= event.event_at <= now
+                    or not 0 <= event.event_at <= now < event.end_at
                     or now - event.event_at > 12
                 ):
                     raise HomeKitOperationError("not_ready")
+                self.recording_policy.authorize_open(boot, scope, configuration, event)
                 job = _RecordingJob(
                     boot, scope, identity, configuration, state.capture_signature, event, now
                 )
@@ -696,7 +696,12 @@ class HomeKitBroker:
                 self._recording_jobs[identity] = job
                 try:
                     job.stream = await manager.open(
-                        boot, scope, identity, configuration, event_at=event.event_at
+                        boot,
+                        scope,
+                        identity,
+                        configuration,
+                        event_at=event.event_at,
+                        allow_reduced=True,
                     )
                     if not self._recording_current(job):
                         raise HomeKitOperationError("cancelled")

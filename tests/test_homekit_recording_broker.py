@@ -106,7 +106,10 @@ class Manager:
         self.gate = None
         self.events = []
 
-    async def open(self, boot, scope, identity, configuration, *, event_at=None):
+    async def open(
+        self, boot, scope, identity, configuration, *, event_at=None, allow_reduced=False
+    ):
+        assert allow_reduced is True
         self.opens.append(configuration)
         self.events.append(event_at)
         stream = self.streams[identity] = Stream()
@@ -126,7 +129,7 @@ class Manager:
 class Policy:
     ready = True
 
-    def authorize_open(self, boot, scope, configuration):
+    def authorize_open(self, boot, scope, configuration, event):
         if not self.ready:
             raise HomeKitOperationError("prebuffer_unavailable")
 
@@ -195,7 +198,9 @@ async def test_frozen_recording_packets_reserve_before_ready_and_pull_one_at_a_t
 
 
 @pytest.mark.asyncio
-async def test_cold_or_mismatched_config_is_rejected_without_waking_recording_source(tmp_path):
+async def test_ineligible_or_mismatched_config_is_rejected_without_waking_recording_source(
+    tmp_path,
+):
     broker, boot, state, manager, _, policy, data = await configured(tmp_path)
     try:
         policy.ready = False
@@ -604,4 +609,43 @@ async def test_privacy_fence_before_unknown_stop_still_denies_late_open_without_
         assert rejected["payload"]["code"] == "conflict"
         assert not manager.opens and not broker.recording_resources
     finally:
+        await broker.retired(boot)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [False, True])
+async def test_actual_policy_spends_one_incident_before_source_start_even_if_it_fails(
+    tmp_path, failure
+):
+    from halo_server.media.recording_policy import RecordingPolicyOwner
+
+    broker, boot, state, manager, _, _, data = await configured(tmp_path)
+    owner = broker.recording_policy = RecordingPolicyOwner(
+        broker.controller, lambda scope: state[0]
+    )
+    await owner.ready(boot)
+    scope = broker.controller.inventory().cameras[0].scope
+    now = asyncio.get_running_loop().time()
+    event = RecordingEvent(1, now, now + 30)
+    broker._recording_event = lambda scope: event
+    try:
+        _, denied = await rpc(broker, boot, "recording_open", data)
+        assert denied["payload"]["code"] == "not-ready" and not manager.opens
+        owner.offer(boot, scope, event, expires=now + 12)
+        if failure:
+
+            async def fail(*args, **kwargs):
+                manager.opens.append(args[3])
+                raise HomeKitOperationError("source_timeout")
+
+            manager.open = fail
+        _, opened = await rpc(broker, boot, "recording_open", data)
+        assert opened["payload"]["status"] == ("rejected" if failure else "accepted")
+        if not failure:
+            await rpc(broker, boot, "recording_stop", {k: data[k] for k in ("job_id", "scope")})
+        assert not manager.streams and not broker.recording_resources
+        _, retry = await rpc(broker, boot, "recording_open", data | {"job_id": str(uuid4())})
+        assert retry["payload"]["code"] == "not-ready" and len(manager.opens) == 1
+    finally:
+        await owner.close()
         await broker.retired(boot)

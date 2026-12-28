@@ -681,22 +681,20 @@ async def test_real_service_backend_uses_distinct_recording_purposes_and_shared_
     boot, scope = await select(service, streaming=True, recording=True)
     live = await service.homekit.open_live(boot, scope)
     recording = await service.homekit.open_recording(boot, scope)
-    warm = await service.homekit.open_recording(boot, scope, warm=True)
     try:
+        with pytest.raises(HomeKitOperationError):
+            await service.homekit.open_recording(boot, scope, warm=True)
         capture = service._media_sessions["42"]
-        assert len(service._media_sessions) == 1 and len(capture.leases) == 3
+        assert len(service._media_sessions) == 1 and len(capture.leases) == 2
         assert capture.acquired == [
             LeasePurpose.HOMEKIT_LIVE,
             LeasePurpose.HOMEKIT_RECORDING,
-            LeasePurpose.HOMEKIT_RECORDING_WARM,
         ]
         await recording.close()
-        await warm.close()
         assert len(capture.leases) == 1 and live.is_current()
     finally:
         await live.close()
         await recording.close()
-        await warm.close()
         await service.homekit.detach()
 
 

@@ -1,4 +1,4 @@
-"""Durable recording privacy and owner-only warm demand survive restarts."""
+"""Durable recording privacy and owner-only event permission survive restarts."""
 
 import asyncio
 import json
@@ -121,7 +121,7 @@ def test_recording_cas_has_one_durable_winner_and_corrupt_state_never_grants_opt
     assert sum(value is not None for value in outcomes) == 1
     assert store.load() == next(value for value in outcomes if value is not None)
     body = store.load().as_dict()
-    body["entries"][0]["owner_warm"] = 1
+    body["entries"][0]["owner_event"] = 1
     store.path.write_text(json.dumps(body))
     with pytest.raises(RecordingSettingsError):
         store.load()
@@ -194,7 +194,7 @@ async def test_configuration_only_update_preserves_scope_and_hap_cannot_set_owne
         )
         assert result["accepted"] and not bridge._recording_settings.entries[0].owner_warm
         service.homekit.validate_selected_scope(boot, scope)
-        assert not bridge._recording_policy.pending_resources and client.submissions == 0
+        assert not bridge._recording_policy._pending and client.submissions == 0
     finally:
         await bridge._broker.retired(boot)
 
@@ -300,7 +300,7 @@ async def test_owner_optin_checks_capability_and_persists_without_starting_captu
     page = await service.handle_admin("homekit_recording_list", {})
     assert not page["cameras"][0]["owner_warm"] and page["cameras"][0]["mains_confirmed"]
     assert page["cameras"][0]["recording_supported"] is True
-    assert page["warm_budget"] == {"capacity": None, "reserved": 0}
+    assert page["warm_budget"] == {"capacity": 0, "reserved": 0}
     parameters = {
         "profile_id": page["profile_id"],
         "account_generation": page["account_generation"],
@@ -311,8 +311,10 @@ async def test_owner_optin_checks_capability_and_persists_without_starting_captu
     result = await service.handle_admin("homekit_recording_warm", parameters)
     assert result["saved"] and service._homekit_bridge._recording_store.load().entries[0].owner_warm
     assert not service._media_sessions and client.submissions == 0
-    assert (await service.handle_admin("homekit_recording_list", {}))["warm_budget"] == {
-        "capacity": None,
+    saved = await service.handle_admin("homekit_recording_list", {})
+    assert saved["cameras"][0]["warm_state"] == "unavailable"
+    assert saved["warm_budget"] == {
+        "capacity": 0,
         "reserved": 0,
     }
     with pytest.raises(AdminProtocolError) as stale:
@@ -367,7 +369,7 @@ async def test_owner_admin_all_seven_video_cameras_can_opt_in_without_starting_c
     final = await service.handle_admin("homekit_recording_list", {})
     assert len(final["cameras"]) == 7 and all(row["owner_warm"] for row in final["cameras"])
     assert sum(row["mains_confirmed"] for row in final["cameras"]) == 1
-    assert final["warm_budget"] == {"capacity": None, "reserved": 0}
+    assert final["warm_budget"] == {"capacity": 0, "reserved": 0}
     assert not service._media_sessions and client.submissions == 0
 
 
@@ -454,7 +456,7 @@ async def test_publication_advertises_all_seven_cameras_and_revokes_only_lost_vi
         await bridge._configure()
         assert len(pages[-1]["entries"]) == 7
         assert all(entry["recording"]["enabled"] for entry in pages[-1]["entries"])
-        assert not bridge._recording_policy.pending_resources and client.submissions == 0
+        assert not bridge._recording_policy._pending and client.submissions == 0
         client.all_devices[0].capabilities.remove("video")
         await bridge._load_registry()
         await bridge._configure()
@@ -465,3 +467,79 @@ async def test_publication_advertises_all_seven_cameras_and_revokes_only_lost_vi
         assert client.submissions == 0
     finally:
         await bridge._broker.retired(boot)
+
+
+@pytest.mark.asyncio
+async def test_restored_seven_camera_bridge_requires_one_real_event_and_matching_request(tmp_path):
+    from time import monotonic
+    from uuid import uuid4
+
+    from test_homekit_admin import ring_event
+    from test_homekit_recording_broker import Manager, rpc, wire
+
+    from halo_server.ring.events import EventConnectionState
+
+    bridge, boot, _, service, client, _ = await selected_bridge(tmp_path, count=7)
+    broker = bridge._broker
+    owner = bridge._recording_policy
+    # Keep all transport and camera I/O fake while using the real stores,
+    # daemon, coordinator, selection, bridge and broker.
+    manager = broker.recording_manager = Manager()
+    bridge._recording.ready = True
+    service._event_state = EventConnectionState.CONNECTED
+    try:
+        for index in range(7):
+            scope = service.homekit.inventory().cameras[index].scope
+            row = bridge._recording_settings.camera(scope.profile_id, scope.camera_id)
+            await bridge.set_recording_settings(
+                boot,
+                scope,
+                row.preferences_revision,
+                RecordingPreferences(True, True, configuration()),
+            )
+            await bridge.set_recording_owner_warm(
+                scope.profile_id,
+                scope.account_generation,
+                scope.camera_id,
+                bridge._recording_settings.revision,
+                True,
+            )
+        await broker.retired(boot)
+        await bridge._load_registry()
+        boot = str(uuid4())
+        await broker.ready(boot)
+        await owner.ready(boot)
+        for camera in service.homekit.inventory().cameras:
+            await service.homekit.update_policy(
+                boot,
+                camera.scope,
+                CameraPolicy(synchronized=True, recording=True, recording_audio=True),
+            )
+        await owner.refresh(boot)
+        scopes = [camera.scope for camera in service.homekit.inventory().cameras]
+        assert len(scopes) == 7
+        assert all(owner.status(scope).state == "waiting_for_event" for scope in scopes)
+        bridge._publication_enabled = True
+        target = scopes[2]
+        motion = replace(ring_event(received_at=monotonic()), camera_id=target.camera_id)
+        service._process_event(motion)
+        assert set(owner._pending) == {target.source_key}
+        assert not manager.opens and not service._media_sessions and client.submissions == 0
+        data = {
+            "job_id": str(uuid4()),
+            "scope": asdict(scopes[1]),
+            "configuration": wire(configuration()),
+        }
+        _, other = await rpc(broker, boot, "recording_open", data)
+        assert other["payload"]["status"] == "rejected" and not manager.opens
+        data["scope"] = asdict(target)
+        _, opened = await rpc(broker, boot, "recording_open", data)
+        assert opened["payload"]["status"] == "accepted" and len(manager.opens) == 1
+        await rpc(broker, boot, "recording_stop", {k: data[k] for k in ("scope", "job_id")})
+        service._process_event(motion)
+        await owner.refresh(boot)
+        assert not manager.streams and not owner._pending and not broker.recording_resources
+        assert not service._media_sessions and client.submissions == 0
+    finally:
+        await owner.close()
+        await broker.retired(boot)

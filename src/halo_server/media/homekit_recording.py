@@ -244,7 +244,13 @@ class HomeKitRecordingManager:
         # seconds after the event cannot manufacture pre-event footage.
         if not history.ready and not job.allow_reduced:
             raise HomeKitOperationError("prebuffer_unavailable")
-        while not history.samples or not history.video_sps or not history.video_pps:
+        # A cold history can contain audio and parameter sets before the
+        # first decodable video access unit. The snapshot starts video at IDR.
+        while (
+            not history.video_sps
+            or not history.video_pps
+            or not any(sample.kind == "video" for sample in history.samples)
+        ):
             self._current(job)
             if self._clock() - job.opened_at >= SOURCE_SECONDS:
                 raise HomeKitOperationError("source_timeout")

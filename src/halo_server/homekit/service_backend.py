@@ -309,8 +309,11 @@ class ServiceHomeKitBackend:
     async def acquire_recording(self, scope, *, admission, warm=False):
         if type(warm) is not bool:
             raise HomeKitOperationError("invalid_request")
-        purpose = LeasePurpose.HOMEKIT_RECORDING_WARM if warm else LeasePurpose.HOMEKIT_RECORDING
-        return await self._acquire_buffered(scope, purpose, admission, recording=True)
+        if warm:
+            raise HomeKitOperationError("policy_denied")
+        return await self._acquire_buffered(
+            scope, LeasePurpose.HOMEKIT_RECORDING, admission, recording=True
+        )
 
     async def _acquire_buffered(self, scope, purpose, admission, recording=False):
         guard = self._guard(scope, admission, "recording" if recording else "streaming")

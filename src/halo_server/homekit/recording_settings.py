@@ -1,4 +1,4 @@
-"""Durable owner warm opt-in and HAP recording selections, without HAP secrets."""
+"""Durable owner event opt-in and HAP recording selections, without HAP secrets."""
 
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ class RecordingSettingsConflict(RecordingSettingsError):
     """A newer durable recording revision superseded the submitted change."""
 
 
+SETTINGS_VERSION = 3
+READABLE_VERSIONS = {1, 2, SETTINGS_VERSION}
 VIDEO_FIELDS = {"width", "height", "fps", "profile", "level", "max_bit_rate"}
 AUDIO_FIELDS = {"sample_rate", "bit_rate", "channels", "bitrate_mode"}
 CONFIG_FIELDS = {"video", "audio", "fragment_length_ms", "i_frame_interval_ms"}
@@ -100,6 +102,7 @@ class CameraRecordingSettings:
     profile_id: str
     camera_id: str
     accessory_id: str
+    # Preserve the management API name. On disk v3 grants event recording only.
     owner_warm: bool = False
     preferences: RecordingPreferences = RecordingPreferences()
     preferences_revision: int = 0
@@ -139,7 +142,7 @@ class CameraRecordingSettings:
             "profile_id": self.profile_id,
             "camera_id": self.camera_id,
             "accessory_id": self.accessory_id,
-            "owner_warm": self.owner_warm,
+            "owner_event": self.owner_warm,
             "preferences": self.preferences.wire(),
             "preferences_revision": self.preferences_revision,
         }
@@ -147,14 +150,14 @@ class CameraRecordingSettings:
 
 @dataclass(frozen=True)
 class RecordingSettings:
-    version: int = 2
+    version: int = SETTINGS_VERSION
     revision: int = 0
     entries: tuple[CameraRecordingSettings, ...] = ()
 
     def __post_init__(self):
         if (
             type(self.version) is not int
-            or self.version not in {1, 2}
+            or self.version not in READABLE_VERSIONS
             or type(self.revision) is not int
             or not 0 <= self.revision <= MAX_REVISION
             or not isinstance(self.entries, tuple)
@@ -169,6 +172,8 @@ class RecordingSettings:
         return next((row for row in self.entries if row.key == (profile_id, camera_id)), None)
 
     def as_dict(self):
+        if self.version != SETTINGS_VERSION:
+            raise RecordingSettingsError("Recording settings cannot be downgraded")
         return {
             "version": self.version,
             "revision": self.revision,
@@ -183,18 +188,18 @@ def _decode(value):
         or not isinstance(value["entries"], list)
         or len(value["entries"]) > 256
         or type(value["version"]) is not int
-        or value["version"] not in {1, 2}
+        or value["version"] not in READABLE_VERSIONS
     ):
         raise RecordingSettingsError("Recording settings have an invalid format")
+    owner_key = "owner_event" if value["version"] == SETTINGS_VERSION else "owner_warm"
+    fields = {"profile_id", "camera_id", "accessory_id", owner_key, "preferences"}
+    if value["version"] >= 2:
+        fields.add("preferences_revision")
     entries = []
     for row in value["entries"]:
         if (
             not isinstance(row, dict)
-            or set(row)
-            != (
-                {"profile_id", "camera_id", "accessory_id", "owner_warm", "preferences"}
-                | ({"preferences_revision"} if value["version"] == 2 else set())
-            )
+            or set(row) != fields
             or not isinstance(row["preferences"], dict)
             or set(row["preferences"]) != {"active", "audio_active", "configuration"}
         ):
@@ -203,11 +208,13 @@ def _decode(value):
         preferences["configuration"] = configuration_from_wire(preferences["configuration"])
         entries.append(
             CameraRecordingSettings(
-                **(
-                    row
-                    | {"preferences": RecordingPreferences(**preferences)}
-                    | ({"preferences_revision": value["revision"]} if value["version"] == 1 else {})
-                )
+                profile_id=row["profile_id"],
+                camera_id=row["camera_id"],
+                accessory_id=row["accessory_id"],
+                owner_warm=row[owner_key],
+                preferences=RecordingPreferences(**preferences),
+                # v1 used a single token. v2 and v3 have distinct per-camera tokens.
+                preferences_revision=row.get("preferences_revision", value["revision"]),
             )
         )
     return RecordingSettings(**(value | {"entries": tuple(entries)}))
@@ -280,15 +287,16 @@ class RecordingSettingsStore(PrivateJsonStore[RecordingSettings]):
 
     def _read_locked(self, directory):
         snapshot = super()._read_locked(directory)
-        if snapshot == RecordingSettings() and self._enrollment.load().initialized:
+        if not snapshot.entries and self._enrollment.load().initialized:
             raise RecordingSettingsError(
                 "Enrolled recording settings are missing; restore durable state"
             )
-        if snapshot.version == 1:
-            # Known S12 format: preserve every identity and preference. Its
-            # global token becomes the initial camera token, then both move
-            # independently only through future validated transactions.
-            snapshot = self._save_locked(directory, snapshot, replace(snapshot, version=2))
+        if snapshot.version != SETTINGS_VERSION:
+            # Narrow the old opt-in to events in one locked replacement.
+            # Only the store revision advances, never the HomeKit tokens.
+            snapshot = self._save_locked(
+                directory, snapshot, replace(snapshot, version=SETTINGS_VERSION)
+            )
         return snapshot
 
     def _save_locked(self, directory, current, snapshot):
@@ -344,7 +352,8 @@ class RecordingSettingsStore(PrivateJsonStore[RecordingSettings]):
             )
 
         saved = self.update(enroll)
-        if saved.revision:
+        # A schema upgrade alone advances the revision without enrolling cameras.
+        if saved.entries:
             self._enrollment.update(lambda current: replace(current, initialized=True))
         return saved
 

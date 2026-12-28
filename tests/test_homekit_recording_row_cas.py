@@ -35,6 +35,23 @@ def put(store, row, preferences, revision=None):
     )
 
 
+def encoded_settings(snapshot, version):
+    owner_field = "owner_event" if version == 3 else "owner_warm"
+    entries = []
+    for row in snapshot.entries:
+        entry = {
+            "profile_id": row.profile_id,
+            "camera_id": row.camera_id,
+            "accessory_id": row.accessory_id,
+            owner_field: row.owner_warm,
+            "preferences": row.preferences.wire(),
+        }
+        if version >= 2:
+            entry["preferences_revision"] = row.preferences_revision
+        entries.append(entry)
+    return {"version": version, "revision": 17, "entries": entries}
+
+
 def test_different_camera_concurrent_changes_preserve_both_rows(tmp_path):
     store, first = enroll(tmp_path)
     barrier = Barrier(2)
@@ -76,21 +93,84 @@ def test_same_camera_aba_rejects_old_intent_and_noop_does_not_advance(tmp_path):
         )
 
 
-def test_v1_migration_preserves_tokens_privacy_and_identity_atomically(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_event_migration_preserves_tokens_privacy_and_identity_atomically(tmp_path, version):
     store, first = enroll(tmp_path)
-    value = first.as_dict()
-    value["version"], value["revision"] = 1, 17
-    for row in value["entries"]:
-        row.pop("preferences_revision")
-    store.path.write_text(json.dumps(value))
+    selected = RecordingPreferences(True, True, configuration())
+    first = put(store, first.entries[0], selected)
+    first = store.set_owner_warm(
+        *first.entries[0].key, first.entries[0].accessory_id, True, expected_revision=first.revision
+    )
+    store.path.write_text(json.dumps(encoded_settings(first, version)))
     migrated = RecordingSettingsStore(store.path).load()
-    assert migrated.version == 2 and migrated.revision == 18
-    assert all(row.preferences_revision == 17 for row in migrated.entries)
-    assert [
-        (row.key, row.accessory_id, row.owner_warm, row.preferences) for row in migrated.entries
-    ] == [(row.key, row.accessory_id, row.owner_warm, row.preferences) for row in first.entries]
+    assert migrated.version == 3 and migrated.revision == 18
+    assert migrated.entries == tuple(
+        replace(row, preferences_revision=17) if version == 1 else row for row in first.entries
+    )
+    saved = json.loads(store.path.read_text())
+    assert saved["version"] == 3
+    assert [row["owner_event"] for row in saved["entries"]] == [True, False]
+    assert all("owner_warm" not in row for row in saved["entries"])
     assert store.load() == migrated
-    assert json.loads(store.path.read_text())["version"] == 2
+    with pytest.raises(RecordingSettingsConflict):
+        store.set_owner_warm(
+            *first.entries[0].key, first.entries[0].accessory_id, False, expected_revision=17
+        )
+    updated = put(store, migrated.entries[1], selected)
+    assert updated.entries[0] == migrated.entries[0]
+    assert updated.entries[1].preferences_revision == migrated.entries[1].preferences_revision + 1
+    with pytest.raises(RecordingSettingsConflict):
+        put(store, migrated.entries[1], RecordingPreferences())
+    store.path.unlink()
+    with pytest.raises(RecordingSettingsError, match="missing"):
+        store.load()
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("owner", [0, "false", None, "both", "wrong_key"])
+def test_malformed_opt_in_is_never_rewritten_or_accepted(tmp_path, version, owner):
+    store, first = enroll(tmp_path)
+    value = encoded_settings(first, version)
+    key, other = ("owner_event", "owner_warm") if version == 3 else ("owner_warm", "owner_event")
+    row = value["entries"][1]
+    if owner == "both":
+        row[other] = True
+    elif owner == "wrong_key":
+        row[other] = row.pop(key)
+    else:
+        row[key] = owner
+    encoded = json.dumps(value)
+    store.path.write_text(encoded)
+    with pytest.raises(RecordingSettingsError):
+        store.load()
+    assert store.path.read_text() == encoded
+
+
+@pytest.mark.parametrize("legacy", [1, 2])
+def test_store_rejects_downgrade_even_with_current_revision(tmp_path, legacy):
+    store, current = enroll(tmp_path)
+    with pytest.raises(RecordingSettingsError):
+        store.save(replace(current, version=legacy))
+    with pytest.raises(RecordingSettingsError):
+        store.update(lambda snapshot: replace(snapshot, version=legacy))
+    assert store.load() == current
+
+
+def test_empty_legacy_store_cannot_create_or_erase_enrollment(tmp_path):
+    observed = inventory()
+    registry = RegistryStore(tmp_path / "registry.json").reconcile(observed)
+    store = RecordingSettingsStore(tmp_path / "recording.json")
+    empty = json.dumps({"version": 2, "revision": 0, "entries": []})
+    store.path.write_text(empty)
+    store.path.chmod(0o600)
+    migrated = store.reconcile(registry, inventory(complete=False))
+    assert migrated.version == 3 and not migrated.entries
+    assert store.load() == migrated
+    assert store.reconcile(registry, observed).entries
+    store.path.write_text(empty)
+    with pytest.raises(RecordingSettingsError, match="missing"):
+        store.reconcile(registry, observed)
+    assert store.path.read_text() == empty
 
 
 def test_whole_store_save_cannot_rewind_or_skip_camera_revision(tmp_path):

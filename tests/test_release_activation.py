@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from halo_server import release, release_execution
 from halo_server.configuration import ConfigurationStore, ServerConfiguration, ServerMode
 from halo_server.release_activation import (
     READER_VERSION,
@@ -384,13 +385,18 @@ async def test_legacy_stop_uncertainty_prevents_first_selection_and_floor(tmp_pa
     assert not activation.selection.path.exists() and not activation.policy.path.exists()
 
 
+def test_event_recording_reader_matches_launcher_and_runtime():
+    assert release.READER_VERSION == READER_VERSION == release_execution.READER_VERSION >= 17
+
+
 @pytest.mark.asyncio
-async def test_keypad_reader_upgrade_accepts_legacy_floor_and_blocks_old_code(tmp_path):
-    activation, service = setup(tmp_path, readers={A.release_id: 14, B.release_id: 15})
+@pytest.mark.parametrize("old,new", [(14, 15), (16, READER_VERSION)], ids=["keypad", "event"])
+async def test_reader_upgrade_accepts_legacy_floor_and_blocks_old_code(tmp_path, old, new):
+    activation, service = setup(tmp_path, readers={A.release_id: old, B.release_id: new})
     first = await activation.activate(A, expected_revision=0)
-    assert first.policy.minimum_reader == 14
+    assert first.policy.minimum_reader == old
     newer = await activation.activate(B, expected_revision=first.selection.revision)
-    assert newer.policy.minimum_reader == 15
+    assert newer.policy.minimum_reader == new
     assert newer.selection.previous == A
     events = list(service.events)
     with pytest.raises(ActivationError) as error:

@@ -21,10 +21,9 @@ from halo_server.media.manager import owned_thread, settle_owned
 from halo_server.paths import open_private_directory
 from halo_server.private_json import MAX_REVISION, PrivateJsonError, PrivateJsonStore
 
-READER_VERSION = 16
-# Reader16 enforces Ring camera privacy and its per-camera management preferences.
-# Activation raises the floor before new code runs; an older reader must not
-# silently reopen media that the current privacy policy has forbidden.
+READER_VERSION = 17
+# Raise the floor before event-only recording settings can be migrated.
+# Older readers must never interpret an opt-in as permission to keep media open.
 MINIMUM_READER = 14
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
