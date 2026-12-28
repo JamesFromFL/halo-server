@@ -421,6 +421,20 @@ async def test_trusted_event_boundary_finishes_native_stream_then_drains_eos(
             await until(lambda sequence=sequence: channel.handles[sequence].success)
         _, eos = await rpc(broker, boot, "recording_next", scoped | {"sequence": 2})
         assert eos["payload"]["status"] == "eos" and not broker.recording_resources
+        scope = broker.controller.inventory().cameras[0].scope
+        summary = broker.recording_trace.snapshot(scope)
+        assert not summary["active"] and summary["owner"] is None
+        assert summary["end_reason"] == ("limit" if boundary == "maximum" else boundary)
+        assert summary["stages"]["stop"]["outcome"] == "released"
+        assert summary["stages"]["fragment"]["count"] == 1
+        assert "hds" not in summary["stages"]
+        assert data["job_id"] not in str(summary)
+        assert (
+            broker.recording_trace.snapshot(
+                replace(scope, privacy_generation=scope.privacy_generation + 1)
+            )
+            is None
+        )
     finally:
         await broker.retired(boot)
 

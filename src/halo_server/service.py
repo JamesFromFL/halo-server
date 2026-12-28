@@ -879,6 +879,11 @@ class HaloService:
                                 )
                                 if settings
                                 else None,
+                                "trace": bridge._broker.recording_trace.snapshot(
+                                    selected[row.camera_id].scope
+                                )
+                                if row.camera_id in selected
+                                else None,
                                 "warm_state": bridge._recording_policy.status(
                                     selected[row.camera_id].scope
                                 ).state

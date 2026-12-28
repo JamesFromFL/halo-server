@@ -385,19 +385,26 @@ class HomeKitBridge:
 
     def offer_recording(self, camera_id, *, started_at, expires):
         boot = self._broker.boot_id
-        if boot is None or not self._publication_enabled or not self._recording.ready:
-            return
+        trace = self._broker.recording_trace
         for camera in self._broker.controller.inventory().cameras:
             scope = camera.scope
-            if scope.camera_id == camera_id:
-                event = self._recording_event_for_scope(scope)
-                if (
-                    event is not None
-                    and event.event_at == started_at
-                    and not self._broker.recording_owned(scope)
-                ):
-                    return self._recording_policy.offer(boot, scope, event, expires=expires)
-                return
+            if scope.camera_id != camera_id:
+                continue
+            if boot is None or not self._publication_enabled or not self._recording.ready:
+                trace.trigger(scope, "offline")
+                return False
+            if self._broker.recording_owned(scope):
+                trace.trigger(scope, "active")
+                return False
+            event = self._recording_event_for_scope(scope)
+            offered = (
+                event is not None
+                and event.event_at == started_at
+                and self._recording_policy.offer(boot, scope, event, expires=expires)
+            )
+            trace.trigger(scope, "offered" if offered else "denied")
+            return bool(offered)
+        return False
 
     def _fence_recording_settings(self, saved=None):
         boot = self._broker.boot_id
@@ -455,6 +462,10 @@ class HomeKitBridge:
             self._events.start(boot)
         await self._broker.ready(boot)
         await self._recording_policy.ready(boot)
+        for camera in self._broker.controller.inventory().cameras:
+            row = self._recording_row(camera.scope)
+            if row and row.preferences.configuration is not None:
+                self._broker.recording_trace.format(camera.scope, "restored")
         self._config_signature = None
         self._publication_status = None
         await self._configure()
@@ -554,23 +565,29 @@ class HomeKitBridge:
                     ),
                 )
             except RecordingSettingsConflict:
+                self._broker.recording_trace.format(scope, "rejected")
                 return result | {
                     "accepted": False,
                     "code": "conflict",
                     "revision": camera_revision(),
                 }
             except RecordingSettingsError:
+                self._broker.recording_trace.format(scope, "rejected")
                 return result | {
                     "accepted": False,
                     "code": "not-ready",
                     "revision": camera_revision(),
                 }
             except HomeKitOperationError:
+                self._broker.recording_trace.format(scope, "rejected")
                 return result | {
                     "accepted": False,
                     "code": "stale-scope",
                     "revision": camera_revision(),
                 }
+            self._broker.recording_trace.format(
+                scope, "selected" if data["configuration"] else "cleared"
+            )
             return result | {
                 "accepted": True,
                 "code": "ok",

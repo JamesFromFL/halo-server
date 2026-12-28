@@ -52,6 +52,7 @@ class _Job:
     capture_epoch: int | None = None
     config_epoch: int | None = None
     last_source_at: float = 0
+    first_samples: dict[str, float] = field(default_factory=dict)
     next_sequence: int = 0
     init_seen: bool = False
     retired: bool = False
@@ -88,6 +89,17 @@ class RecordingStream:
         return (
             self._job.history.timing_mode if self._job.history is not None else "receipt_estimate"
         )
+
+    @property
+    def source_delays_ms(self):
+        """From Ring trigger to actual usable sample receipt, never phone playback."""
+        job = self._job
+
+        def delay(kind):
+            at = job.first_samples.get(kind)
+            return None if at is None else max(0, round((at - job.event_at) * 1000))
+
+        return delay("video"), delay("audio")
 
     @property
     def fragment_final(self):
@@ -263,7 +275,7 @@ class HomeKitRecordingManager:
             await job.capture.read_since(history.cursor, timeout=0.25)
             history = job.capture.snapshot(event_at=job.event_at)
         job.history = history
-        job.initial.extend(history.samples)
+        self._admit_samples(job, history.samples)
         job.cursor = history.cursor
         job.capture_epoch, job.config_epoch = history.capture_epoch, history.config_epoch
         job.last_source_at = self._clock()
@@ -281,6 +293,13 @@ class HomeKitRecordingManager:
             valid=lambda: self._valid(job),
         )
         self._current(job)
+
+    @staticmethod
+    def _admit_samples(job, samples):
+        for sample in samples:
+            if sample.kind not in job.first_samples and hasattr(sample, "received_at"):
+                job.first_samples[sample.kind] = sample.received_at
+            job.initial.append(sample)
 
     def _finish(self, job):
         self._current(job)
@@ -376,7 +395,7 @@ class HomeKitRecordingManager:
                 samples = tuple(sample for sample in samples if sample.sequence <= job.end_cursor)
             if samples:
                 job.last_source_at = self._clock()
-                job.initial.extend(samples)
+                self._admit_samples(job, samples)
             elif self._clock() - job.last_source_at >= IDLE_SECONDS:
                 raise HomeKitOperationError("source_timeout")
 

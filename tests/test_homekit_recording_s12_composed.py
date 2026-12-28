@@ -252,6 +252,11 @@ async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(t
         )
         assert not _OWNED
         if mode in {"video", "audio"}:
+            summary = broker.recording_trace.snapshot(current)
+            assert summary["end_reason"] == "quiet" and not summary["active"]
+            assert summary["stages"]["final"]["count"] == 1
+            assert summary["video_delay_ms"] >= 0
+            assert (summary["audio_delay_ms"] is not None) == audio
             packets = [path.read_bytes() for path in sorted(tmp_path.glob("packet-*.mp4"))]
             assert len(packets) >= 3
             movie = inspect_init(packets[0], audio=audio)

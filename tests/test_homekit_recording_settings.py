@@ -535,10 +535,18 @@ async def test_restored_seven_camera_bridge_requires_one_real_event_and_matching
         data["scope"] = asdict(target)
         _, opened = await rpc(broker, boot, "recording_open", data)
         assert opened["payload"]["status"] == "accepted" and len(manager.opens) == 1
+        page = await service.handle_admin("homekit_recording_list", {})
+        active = [row for row in page["cameras"] if row["trace"] and row["trace"]["active"]]
+        assert [row["camera_id"] for row in active] == [target.camera_id]
+        trace = active[0]["trace"]
+        assert trace["owner"] == "homekit_recording" and 0 < trace["deadline_ms"] <= 150_000
+        assert trace["stages"]["trigger"]["outcome"] == "offered"
+        assert trace["stages"]["source"]["outcome"] == "ready"
         extension = replace(motion, event_id="extension")
         service._process_event(extension)
         assert not owner._pending  # active work extends, no deferred second open
         await rpc(broker, boot, "recording_stop", {k: data[k] for k in ("scope", "job_id")})
+        assert broker.recording_trace.snapshot(target)["end_reason"] == "controller_stop"
         service._process_event(extension)
         service._process_event(motion)
         await owner.refresh(boot)

@@ -21,6 +21,7 @@ from halo_server.homekit.ipc import (
     validate_direction,
 )
 from halo_server.homekit.models import CameraPolicy, HomeKitOperationError, MediaScope
+from halo_server.homekit.recording_trace import RecordingTrace
 
 MAX_CURSOR_PAGES = 4
 CURSOR_SECONDS = 10.0
@@ -86,6 +87,7 @@ class _RecordingJob:
     privacy_signature: tuple
     event: RecordingEvent
     opened_at: float
+    end_reason: str | None = None
     quiet_deadline: float = field(init=False)
     finish_requested: bool = False
     stream: Any = field(default=None, repr=False)
@@ -134,6 +136,7 @@ class HomeKitBroker:
         self._recording_authority = recording_authority
         self.recording_policy = recording_policy
         self._recording_event = recording_event
+        self.recording_trace = RecordingTrace()
         self._recording_jobs: dict[str, _RecordingJob] = {}
         self._recording_history: dict[str, tuple[MediaScope, float]] = {}
         self.runtime = None
@@ -173,6 +176,7 @@ class HomeKitBroker:
                 or self.cleanup_failed
             ):
                 raise HomeKitOperationError("cleanup_pending")
+            self.recording_trace.clear()
             self.boot_id = boot_id
             selection = tuple(self._selection())
             await self.controller.attach(boot_id, selection)
@@ -289,7 +293,12 @@ class HomeKitBroker:
                         ):
                             continue
                         try:
-                            await self._stop_recording(job)
+                            await self._stop_recording(
+                                job,
+                                "privacy"
+                                if not self._recording_authorized(job)
+                                else "source_failed",
+                            )
                         except Exception:
                             self.cleanup_failed = True
                             self._changed()
@@ -310,9 +319,17 @@ class HomeKitBroker:
                             try:
                                 job.stream.finish()
                                 job.finish_requested = True
+                                job.end_reason = (
+                                    "limit"
+                                    if now - job.opened_at >= RECORDING_EVENT_SECONDS
+                                    else "new_incident"
+                                    if isinstance(event, RecordingEvent)
+                                    and event.generation != job.event.generation
+                                    else "quiet"
+                                )
                             except HomeKitOperationError:
                                 try:
-                                    await self._stop_recording(job)
+                                    await self._stop_recording(job, "source_failed")
                                 except Exception:
                                     self.cleanup_failed = True
                                     self._changed()
@@ -707,6 +724,7 @@ class HomeKitBroker:
                 )
                 job.request_task = asyncio.current_task()
                 self._recording_jobs[identity] = job
+                self.recording_trace.start(job, now + RECORDING_EVENT_SECONDS)
                 try:
                     job.stream = await manager.open(
                         boot,
@@ -718,10 +736,12 @@ class HomeKitBroker:
                     )
                     if not self._recording_current(job):
                         raise HomeKitOperationError("cancelled")
+                    self.recording_trace.mark(job, "source", "ready")
                 except BaseException:
                     if not job.cancelled:
+                        self.recording_trace.mark(job, "source", "failed")
                         with contextlib.suppress(Exception):
-                            await self._stop_recording(job)
+                            await self._stop_recording(job, "source_failed")
                     raise
                 finally:
                     if job.request_task is asyncio.current_task():
@@ -786,6 +806,7 @@ class HomeKitBroker:
                     valid=lambda: self._recording_current(job),
                 )
                 job.delivery = delivery
+                self.recording_trace.mark(job, "queued", packet.kind)
                 job.sequence += 1
                 delivery.task = asyncio.create_task(
                     self._deliver_recording(job, delivery), name="homekit-recording-delivery"
@@ -805,19 +826,25 @@ class HomeKitBroker:
                     ),
                 }
             except StopAsyncIteration:
-                await self._stop_recording(job)
+                await self._stop_recording(job, job.end_reason or "complete")
                 return result | {"status": "eos", "code": "ok"}
             except BaseException:
                 if not job.cancelled:
                     with contextlib.suppress(Exception):
-                        await self._stop_recording(job)
+                        await self._stop_recording(
+                            job, "source_failed" if job.delivery is None else "transfer_failed"
+                        )
                 raise
             finally:
                 if job.pulling is asyncio.current_task():
                     job.pulling = None
         except HomeKitOperationError as error:
+            if kind == "recording_open" and job is None:
+                self.recording_trace.rejected(scope)
             return result | {"status": "rejected", "code": _code(error)}
         except (RecordingError, ValueError, TypeError):
+            if kind == "recording_open" and job is None:
+                self.recording_trace.rejected(scope)
             return result | {"status": "rejected", "code": "unsupported"}
         except BulkTransferError as error:
             return result | {"status": "rejected", "code": error.code}
@@ -851,16 +878,23 @@ class HomeKitBroker:
             if not delivery.prepared.retirement_complete:
                 raise HomeKitOperationError("cleanup_pending")
             if job.delivery is delivery:
+                self.recording_trace.mark(job, delivery.image.kind, "sent")
+                if delivery.image.kind == "fragment" and getattr(
+                    job.stream, "fragment_final", False
+                ):
+                    self.recording_trace.mark(job, "final", "sent")
                 job.delivery = None
         except asyncio.CancelledError:
             if not job.cancelled:
-                await self._stop_recording(job)
+                await self._stop_recording(job, "transfer_failed")
             raise
         except Exception:
             if not job.cancelled:
-                await self._stop_recording(job)
+                await self._stop_recording(job, "transfer_failed")
 
-    async def _stop_recording(self, job):
+    async def _stop_recording(self, job, reason=None):
+        if not job.cancelled:
+            job.end_reason = reason or job.end_reason or "controller_stop"
         job.cancelled = True  # Privacy/delivery fence before any cleanup await.
         async with job.closing:
             failures = []
@@ -892,14 +926,19 @@ class HomeKitBroker:
                     failures.append(HomeKitOperationError("cleanup_pending"))
             if failures:
                 job.cleanup_failed = True
+                self.recording_trace.mark(job, "stop", "cleanup_failed")
                 raise HomeKitOperationError("cleanup_pending")
+            self.recording_trace.mark(job, "stop", "released")
             job.delivery = job.stream = None
             job.cleanup_failed = False
             self._forget_recording(job)
 
     async def _close_recordings(self):
         results = await asyncio.gather(
-            *(self._stop_recording(job) for job in tuple(self._recording_jobs.values())),
+            *(
+                self._stop_recording(job, "shutdown")
+                for job in tuple(self._recording_jobs.values())
+            ),
             return_exceptions=True,
         )
         if any(isinstance(result, BaseException) for result in results):
