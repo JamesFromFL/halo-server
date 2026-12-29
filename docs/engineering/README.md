@@ -1,5 +1,7 @@
 # Halo Server engineering
 
+Start with the [development checkpoint](refresh-checkpoint.md) and [refresh audit](refresh-audit.md) for the media work, verification limits and follow-up issues.
+
 [Camera lighting and manual switch controls](camera-light-controls-2026-11-15.md)
 records the native-motion/manual-switch goal, post-command confirmation repair,
 read-only lighting observations, and remaining owner-operated hold test.
