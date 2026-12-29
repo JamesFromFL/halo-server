@@ -1,0 +1,12 @@
+# Owner credentials, pairing state, grants, reports and diagnostic media.
+/private/
+
+# Reproducible local dependencies and runtime.
+/node_modules
+/.runtime
+__pycache__/
+*.pyc
+
+/evidence/
+/fixtures/
+/.cache/

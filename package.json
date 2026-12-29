@@ -1,0 +1,27 @@
+{
+  "name": "halo-one-camera-prototype",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Isolated, default-off Ring to HomeKit proof of concept; synthetic validation first",
+  "engines": {
+    "node": ">=24.0.0 <25"
+  },
+  "scripts": {
+    "test": "bash scripts/offline.sh",
+    "offline": "bash scripts/offline.sh",
+    "demo": "node src/demo.ts"
+  },
+  "dependencies": {
+    "@homebridge/hap-nodejs": "2.3.0",
+    "ring-client-api": "14.3.0",
+    "werift-rtp": "0.8.9",
+    "rxjs": "7.8.2",
+    "@eneris/push-receiver": "4.3.0",
+    "werift": "0.22.4"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "7.0.2"
+  }
+}
