@@ -67,11 +67,14 @@ class CompatibleCamera:
 
 @pytest.fixture(autouse=True)
 def validated_version(monkeypatch):
+    ring_speaker._ring_doorbell_version.cache_clear()
     monkeypatch.setattr(
         ring_speaker.importlib_metadata,
         "version",
         lambda _name: "0.9.14",
     )
+    yield
+    ring_speaker._ring_doorbell_version.cache_clear()
 
 
 @pytest.mark.asyncio

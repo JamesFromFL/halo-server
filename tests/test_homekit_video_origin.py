@@ -229,6 +229,11 @@ async def test_real_bframe_decoder_output_keeps_old_origin_when_new_input_releas
 
         async def measured(payload, timestamp, **kwargs):
             units = await actual_feed(payload, timestamp, **kwargs)
+            if timestamp == 0:
+                # Submit the IDR while fresh, then age it inside the real
+                # reorder decoder before a later fresh input releases it.
+                assert not units
+                clock.now += 0.5
             observed.extend(
                 (timestamp, kwargs["received_at"], unit.timestamp, unit.received_at)
                 for unit in units
@@ -240,7 +245,7 @@ async def test_real_bframe_decoder_output_keeps_old_origin_when_new_input_releas
                 payload, timestamp = next(source)
             except StopIteration:
                 raise asyncio.CancelledError from None
-            receipt = clock() - (0.600 if timestamp == 0 else 0.100)
+            receipt = clock() - 0.100
             return NS(
                 capture_epoch=session.capture_epoch,
                 resynchronized=False,
@@ -277,7 +282,7 @@ async def test_real_bframe_decoder_output_keeps_old_origin_when_new_input_releas
                 raise failures[0]
         initial = next(item for item in observed if item[2] == 0)
         assert initial[0] != 0 and initial[1] > initial[3]
-        assert initial[3] == pytest.approx(99.4)
+        assert initial[3] == pytest.approx(99.9)
         counters = session.metrics.snapshot()["counters"]
         assert counters["stale_output_units"] == 1
         assert counters["sent_access_units"] > 1

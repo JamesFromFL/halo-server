@@ -37,6 +37,7 @@ SNAPSHOT_SECONDS = 8.0
 CONTROL_SECONDS = 30.0
 CLEANUP_SECONDS = 5.0
 MAX_READ_SECONDS = 1.0
+LIVE_VIDEO_MAX_AGE = 0.5
 MAX_HANDLE_WORK = 2
 _UNKNOWN_PRIVACY = object()
 
@@ -797,9 +798,10 @@ class NativeLiveHandle:
                     raise HomeKitOperationError("authority_changed")
                 if self._recording:
                     self._controller.authorize(self._claim.boot_id, self.scope, "recording")
-                batch = await owned_thread(
-                    self._claim.resource.buffer.read, after_sequence=self._cursor, timeout=timeout
-                )
+                read_options = {"after_sequence": self._cursor, "timeout": timeout}
+                if not self._recording:
+                    read_options["maximum_age"] = LIVE_VIDEO_MAX_AGE
+                batch = await owned_thread(self._claim.resource.buffer.read, **read_options)
                 if not self.is_current():
                     raise HomeKitOperationError("authority_changed")
                 if self._recording and batch.capture_epoch != self.capture_epoch:
@@ -840,6 +842,16 @@ class NativeLiveHandle:
                 )
         finally:
             self._controller._finish_work(self._claim, task)
+
+    def reset_video_reader(self) -> None:
+        """Rejoin a fresh IDR after a live batch ages during conversion."""
+        if self._recording:
+            raise HomeKitOperationError("invalid_request")
+        if self._reading.locked():
+            raise HomeKitOperationError("busy")
+        if not self.is_current():
+            raise HomeKitOperationError("authority_changed")
+        self._cursor = None
 
     async def request_keyframe(self, *, capture_epoch: int) -> bool:
         if self._recording or type(capture_epoch) is not int or capture_epoch < 0:

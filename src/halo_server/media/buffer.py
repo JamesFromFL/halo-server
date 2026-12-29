@@ -171,8 +171,13 @@ class EncodedMediaBuffer:
         *,
         after_sequence: int | None,
         timeout: float | None = None,
+        maximum_age: float | None = None,
     ) -> BufferRead:
-        """Read a decodable initial window or packets following a prior read."""
+        """Read history, or a fresh decodable join when maximum_age is supplied.
+
+        A live reader keeps contiguous fresh deltas, but rebases to the newest
+        fresh IDR after falling behind. Recording/snapshot history is unchanged.
+        """
         if after_sequence is not None and (
             isinstance(after_sequence, bool)
             or not isinstance(after_sequence, int)
@@ -181,38 +186,65 @@ class EncodedMediaBuffer:
             raise ValueError("packet sequence must be a non-negative integer")
         if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
             raise ValueError("timeout must be finite and non-negative")
+        if maximum_age is not None and (
+            type(maximum_age) not in {int, float}
+            or not math.isfinite(maximum_age) or maximum_age <= 0
+        ):
+            raise ValueError("maximum age must be finite and positive")
         with self._condition:
 
+            def boundary() -> int | None:
+                first = self._first_retained_boundary_locked()
+                if first is None or maximum_age is None:
+                    return first
+                newest = self._decodable_boundaries[-1]
+                packet = next(item for item in reversed(self._packets) if item.sequence == newest)
+                return newest if self._clock() - packet.received_at <= maximum_age else None
+
             def contiguous() -> bool:
-                return (
+                valid = (
                     after_sequence is not None
                     and self._video_start_sequence is not None
                     and after_sequence >= self._video_start_sequence
                     and bool(self._packets)
                     and self._packets[0].sequence <= after_sequence + 1
                 )
+                if not valid or maximum_age is None:
+                    return valid
+                next_video = next(
+                    (
+                        packet for packet in self._packets
+                        if packet.sequence > after_sequence
+                        and packet.stream is MediaStreamKind.VIDEO
+                    ),
+                    None,
+                )
+                return next_video is None or self._clock() - next_video.received_at <= maximum_age
 
             def available() -> bool:
                 if not self._packets:
                     return False
                 if contiguous():
                     return self._packets[-1].sequence > after_sequence
-                boundary = self._first_retained_boundary_locked()
-                return boundary is not None and (
-                    after_sequence is None or boundary > after_sequence
+                start = boundary()
+                return start is not None and (
+                    after_sequence is None or start > after_sequence
                 )
 
             if not self._condition.wait_for(available, timeout=timeout):
-                return BufferRead((), False, self._capture_epoch)
+                resynchronized = maximum_age is not None and not contiguous()
+                return BufferRead((), resynchronized, self._capture_epoch)
             if contiguous():
                 return BufferRead(
                     tuple(packet for packet in self._packets if packet.sequence > after_sequence),
                     False,
                     self._capture_epoch,
                 )
-            boundary = self._first_retained_boundary_locked()
+            start = boundary()
+            if start is None:
+                return BufferRead((), maximum_age is not None, self._capture_epoch)
             return BufferRead(
-                self._initial_packets_locked(boundary),
+                self._initial_packets_locked(start),
                 after_sequence is not None,
                 self._capture_epoch,
             )

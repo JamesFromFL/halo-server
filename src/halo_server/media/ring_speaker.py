@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from functools import cache
 from importlib import metadata as importlib_metadata
 
 RING_DOORBELL_SPEAKER_VERSIONS = frozenset({"0.9.14"})
@@ -111,7 +112,11 @@ async def activate_ring_camera_speaker(
     return True
 
 
+@cache
 def _ring_doorbell_version() -> str:
+    # Dependency metadata is immutable for this process. Re-reading and parsing
+    # it for every camera inventory blocks media work on the shared interpreter.
+    # Device capability and stream-contract checks above remain per-call.
     try:
         return importlib_metadata.version("ring-doorbell")
     except importlib_metadata.PackageNotFoundError:

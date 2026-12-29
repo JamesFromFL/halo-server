@@ -7,6 +7,9 @@ import {
   type AudioConfiguration, type AudioSettings, type RecordingConfiguration,
 } from "./protocol.js";
 
+/** An ordinary source/permission refresh cannot revoke unrelated accessories. */
+export class PolicyUnavailableError extends ProtocolError {}
+export const POLICY_REFRESH_TIMEOUT_MS = 5_000;
 export const MAX_SESSION_REQUESTS = 16;
 export const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_SNAPSHOT_REQUESTS = 2;
@@ -314,6 +317,21 @@ export class AdapterSession {
     return entry;
   }
   cameraInfo(cameraId: string, identity: string): NativeCamera { return structuredClone(this.entry(cameraId, identity).camera); }
+  async currentCameraInfo(cameraId: string, identity: string): Promise<NativeCamera> {
+    // A reset suspends acquisition while its authoritative inventory is fetched.
+    // Join that fetch without requesting another page or reviving a replaced source.
+    if (!this.complete) await this.settleInventory(this.refreshing ?? this.refresh());
+    return this.cameraInfo(cameraId, identity);
+  }
+  private async settleInventory(operation: Promise<void>): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([operation, new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new PolicyUnavailableError("inventory-unavailable")),
+          Math.min(this.timeout, POLICY_REFRESH_TIMEOUT_MS));
+      })]);
+    } finally { if (timer) clearTimeout(timer); }
+  }
   cameraReady(cameraId: string, identity: string): boolean {
     try { return this.entry(cameraId, identity).synchronized; } catch { return false; }
   }
@@ -340,8 +358,14 @@ export class AdapterSession {
     this.retireCamera(scope);
     try {
       const reply = await this.request("policy_update", {scope, policy});
-      if (reply.payload.accepted !== true || reply.payload.code !== "ok") throw new ProtocolError("policy-rejected");
-      await this.refresh();
+      if (reply.payload.accepted !== true || reply.payload.code !== "ok") {
+        if (reply.payload.accepted === false && reply.payload.code === "stale-scope")
+          throw new ProtocolError("policy-scope-changed");
+        if (reply.payload.accepted === false && ["policy-denied", "not-ready", "busy", "unsupported"].includes(reply.payload.code as string))
+          throw new PolicyUnavailableError("policy-rejected");
+        throw new ProtocolError("policy-rejected");
+      }
+      await this.settleInventory(this.refresh());
       const current = this.entry(cameraId, identity);
       current.policy = structuredClone(policy); current.synchronized = policy.synchronized;
     } finally { this.policyChanges.delete(identity); }
@@ -353,24 +377,43 @@ export class AdapterSession {
       const pending = this.policySynchronization.get(identity);
       // A preceding waiter may have installed the next update while this one settled.
       if (pending) { await pending; continue; }
-      const entry = this.entry(cameraId, identity);
-      if (entry.synchronized && entry.policy && Object.keys(policy).every(name =>
-        entry.policy![name as keyof CameraPolicy] === policy[name as keyof CameraPolicy])) return;
-      const operation = this.updatePolicy(cameraId, identity, policy);
+      const operation = this.synchronizeCurrentPolicy(cameraId, identity, policy).catch(error => {
+        if (error instanceof ProtocolError && ["stale-camera", "inventory-unavailable", "policy-scope-changed", "request-timeout", "request-capacity"].includes(error.code))
+          throw new PolicyUnavailableError(error.code);
+        throw error;
+      });
       this.policySynchronization.set(identity, operation);
       try { await operation; return; }
       finally { if (this.policySynchronization.get(identity) === operation) this.policySynchronization.delete(identity); }
     }
   }
 
+  private async synchronizeCurrentPolicy(cameraId: string, identity: string, policy: CameraPolicy): Promise<void> {
+    for (let retry = 0; ; retry++) {
+      await this.currentCameraInfo(cameraId, identity);
+      const entry = this.entry(cameraId, identity);
+      if (entry.synchronized && entry.policy && Object.keys(policy).every(name =>
+        entry.policy![name as keyof CameraPolicy] === policy[name as keyof CameraPolicy])) return;
+      try { await this.updatePolicy(cameraId, identity, policy); return; }
+      catch (error) {
+        // A concurrent settings save may advance only this camera's privacy epoch.
+        // Retry only that explicit rejection; cleanup, transport and policy denials
+        // retain their failure semantics. Three retries bound a changing source.
+        if (!(error instanceof ProtocolError) || error.code !== "policy-scope-changed" || retry >= 3) throw error;
+        await this.settleInventory(this.refresh());
+      }
+    }
+  }
+
   async updateAudioSettings(cameraId: string, identity: string, expectedRevision: number, settings: AudioSettings): Promise<number> {
-    const entry = this.entry(cameraId, identity), scope = {...entry.camera.scope};
     settings = structuredClone(settings);
+    const scope = (await this.currentCameraInfo(cameraId, identity)).scope;
+    const entry = this.entry(cameraId, identity);
     validateDirection({v: 1, kind: "audio_settings_update", boot_id: this.bootId, request_id: randomUUID(),
       payload: {scope, expected_revision: expectedRevision, settings}}, "hap");
     entry.synchronized = false; entry.policy = null; this.retireCamera(scope);
     const reply = await this.request("audio_settings_update", {scope, expected_revision: expectedRevision, settings});
-    await this.refresh(); this.entry(cameraId, identity);
+    await this.settleInventory(this.refresh()); this.entry(cameraId, identity);
     if (reply.payload.accepted !== true || reply.payload.code !== "ok") throw new ProtocolError("audio-settings-rejected");
     return reply.payload.revision as number;
   }
@@ -387,7 +430,7 @@ export class AdapterSession {
         (!active || configuration === null || !audioActive && job.configuration.audio !== null))
         void this.stopRecording(id).catch(() => { });
     const reply = await this.request("recording_settings_update", payload);
-    await this.refresh();
+    await this.settleInventory(this.refresh());
     this.entry(scope.camera_id, sourceKey(scope));
     if (reply.payload.accepted !== true || reply.payload.code !== "ok")
       throw new ProtocolError("recording-settings-rejected");
@@ -911,7 +954,9 @@ export class CameraDelegate {
     return this.session.updateAudioSettings(this.cameraId, this.identity, expectedRevision, settings);
   }
   async updateRecordingSettings(expectedRevision: number, active: boolean, audioActive: boolean, configuration: RecordingConfiguration | null): Promise<number> {
-    return (await this.session.updateRecordingSettings(this.info.scope, expectedRevision, active, audioActive, configuration)).revision as number;
+    configuration = structuredClone(configuration);
+    const current = await this.session.currentCameraInfo(this.cameraId, this.identity);
+    return (await this.session.updateRecordingSettings(current.scope, expectedRevision, active, audioActive, configuration)).revision as number;
   }
   openRecording(configuration: RecordingConfiguration, signal?: AbortSignal): Promise<NativeRecording> {
     return this.session.openRecording(this.info.scope, configuration, signal);

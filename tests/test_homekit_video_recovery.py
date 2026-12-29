@@ -399,13 +399,14 @@ async def test_multioutput_feed_after_stale_reference_cannot_send_later_p(monkey
             for unit in units:
                 unit.capture_epoch = _kwargs["capture_epoch"]
                 unit.configuration_generation = 1
-                unit.received_at = _kwargs["received_at"]
+                # A fresh triggering input can release an older decoded picture.
+                unit.received_at = _kwargs["received_at"] - (0.6 if len(calls) == 1 else 0)
             return units
 
         async def read(**_kwargs):
             if len(calls) >= 3:
                 raise asyncio.CancelledError
-            receipt = clock() - 0.6 if not calls else clock()
+            receipt = clock()
             packet = NS(
                 stream=MediaStreamKind.VIDEO,
                 payload=source[0][0],

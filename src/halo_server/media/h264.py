@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -14,6 +15,7 @@ MAX_SOURCE_PIXELS = 8 * 1024 * 1024
 MAX_OUTPUT_PIXELS = 1920 * 1080
 _PROFILES = {66: "baseline", 77: "main", 100: "high"}
 _LEVELS = {"3.1": (31, 3600, 108000), "3.2": (32, 5120, 216000), "4.0": (40, 8192, 245760)}
+_INVALID_EMULATION_PREVENTION = re.compile(rb"\x00\x00\x03(?:[\x04-\xff]|\Z)")
 
 
 class H264Error(RuntimeError):
@@ -150,18 +152,16 @@ def annexb(nals) -> bytes:
     return value
 
 
-def _rbsp(data):
-    output = bytearray()
-    zeros = 0
-    for index, value in enumerate(data):
-        if zeros >= 2 and value == 3:
-            if index + 1 == len(data) or data[index + 1] > 3:
-                raise H264Error("Invalid H.264 emulation prevention")
-            zeros = 0
-            continue
-        output.append(value)
-        zeros = zeros + 1 if value == 0 else 0
-    return bytes(output)
+def _rbsp(data: bytes) -> bytes:
+    first = data.find(b"\x00\x00\x03")
+    if first < 0:
+        return data
+    # Validate the complete original payload, including bytes beyond the header.
+    # Removal is nonrecursive: a literal 03 following an escape must survive,
+    # even when removing the preceding escape exposes another 00 00 03 sequence.
+    if _INVALID_EMULATION_PREVENTION.search(data, first):
+        raise H264Error("Invalid H.264 emulation prevention")
+    return data.replace(b"\x00\x00\x03", b"\x00\x00")
 
 
 def _scaling(bits, size):

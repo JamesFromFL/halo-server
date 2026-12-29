@@ -279,10 +279,10 @@ class RecordingHistory:
         discontinuity = False
         if previous:
             delta = packet.rtp_timestamp - previous[-1].rtp_timestamp
-            discontinuity = (
-                packet.received_at < previous[-1].received_at
-                or packet.received_at - previous[-1].received_at > MAX_GAP
-            )
+            # Delivery can pause and catch up without losing source media.
+            # Keep continuity on the RTP timeline; snapshot freshness separately
+            # prevents an absent/stalled source from granting recording readiness.
+            discontinuity = packet.received_at < previous[-1].received_at
             if kind == "audio":
                 discontinuity |= delta != parse_opus(previous[-1].payload).duration_samples
             else:
@@ -301,7 +301,7 @@ class RecordingHistory:
                         or high - packet.rtp_timestamp > self._reorder * self._frame_ticks
                     )
         if discontinuity:
-            # Never bridge a same-epoch source stall with old samples.
+            # Never bridge a same-epoch source discontinuity with old samples.
             sps, pps, epoch, generation = (
                 self.sps,
                 self.pps,
@@ -364,30 +364,51 @@ class RecordingHistory:
 
     def snapshot(self, *, event_at, after_sequence=None):
         self._prune(self._clock())
+        video = tuple(self._video)
+        audio = tuple(self._audio) if self.audio else ()
         boundary = None
-        idrs = [sample for sample in self._video if sample.sequence in self._keyframes]
-        earlier = [sample for sample in idrs if sample.received_at <= event_at - PREBUFFER_SECONDS]
-        if earlier:
-            boundary = earlier[-1]
-        elif idrs:
-            boundary = idrs[0]
-        video = tuple(
-            s for s in self._video if boundary is not None and s.sequence >= boundary.sequence
-        )
-        start = boundary.received_at if boundary is not None else event_at
-        audio = tuple(s for s in self._audio if s.received_at >= start) if self.audio else ()
-        video_seconds = max(0.0, min(event_at, video[-1].received_at) - start) if video else 0.0
-        audio_seconds = (
-            max(0.0, min(event_at, audio[-1].received_at) - audio[0].received_at) if audio else 0.0
-        )
-        # Both receipt and advancing encoded media clocks must span history.
-        video_pts = (
-            (max(s.rtp_timestamp for s in video) - min(s.rtp_timestamp for s in video)) / 90000
-            if video
-            else 0.0
-        )
-        audio_pts = (audio[-1].rtp_timestamp - audio[0].rtp_timestamp) / 48000 if audio else 0.0
-        video_seconds, audio_seconds = min(video_seconds, video_pts), min(audio_seconds, audio_pts)
+        audio_start = len(audio)
+        video_seconds = audio_seconds = 0.0
+        low_pts = high_pts = video[-1].rtp_timestamp if video else 0
+        # Choose the newest retained IDR with actual receipt AND media-clock
+        # coverage. The last received sample can trail event_at, and source
+        # clocks can drift; an event_at-minus-four boundary alone can be short.
+        # Walk both lanes backwards once, without copying each candidate window.
+        for index in range(len(video) - 1, -1, -1):
+            sample = video[index]
+            low_pts = min(low_pts, sample.rtp_timestamp)
+            high_pts = max(high_pts, sample.rtp_timestamp)
+            if sample.sequence not in self._keyframes:
+                continue
+            boundary = index
+            while audio_start > 0 and audio[audio_start - 1].received_at >= sample.received_at:
+                audio_start -= 1
+            video_seconds = min(
+                max(0.0, min(event_at, video[-1].received_at) - sample.received_at),
+                (high_pts - low_pts) / 90000,
+            )
+            if audio_start < len(audio):
+                first = audio[audio_start]
+                audio_seconds = min(
+                    max(0.0, min(event_at, audio[-1].received_at) - first.received_at),
+                    (audio[-1].rtp_timestamp - first.rtp_timestamp) / 48000,
+                )
+            if video_seconds >= PREBUFFER_SECONDS and (
+                not self.audio or audio_seconds >= PREBUFFER_SECONDS
+            ):
+                break
+        video = video[boundary:] if boundary is not None else ()
+        if boundary is None:
+            # Preserve cold audio observations even before the first video IDR.
+            while audio_start > 0 and audio[audio_start - 1].received_at >= event_at:
+                audio_start -= 1
+            if audio_start < len(audio):
+                first = audio[audio_start]
+                audio_seconds = min(
+                    max(0.0, min(event_at, audio[-1].received_at) - first.received_at),
+                    (audio[-1].rtp_timestamp - first.rtp_timestamp) / 48000,
+                )
+        audio = audio[audio_start:]
         recent = bool(video) and 0 <= self._clock() - video[-1].received_at <= MAX_GAP
         ready = (
             video_seconds >= PREBUFFER_SECONDS

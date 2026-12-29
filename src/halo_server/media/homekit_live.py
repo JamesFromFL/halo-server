@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from uuid import UUID
 
+from halo_server.homekit.controller import LIVE_VIDEO_MAX_AGE
 from halo_server.homekit.models import HomeKitOperationError, MediaScope
 from halo_server.media.buffer import MediaStreamKind
 from halo_server.media.h264 import H264Error, SpsInfo, parse_sps, pps_sequence_id
@@ -48,7 +49,7 @@ MAX_RETRANSMIT_PACKETS = 512
 RETRANSMIT_SECONDS = 1.0
 MAX_STOP_TOMBSTONES = 512
 STOP_TOMBSTONE_SECONDS = 60.0
-MAX_FRAME_AGE = 0.5
+MAX_FRAME_AGE = LIVE_VIDEO_MAX_AGE
 MAX_ACCESS_UNIT_SECONDS = 1.0
 RECOVERY_SECONDS = 6.0
 MAX_RECOVERY_IDRS = 3
@@ -171,6 +172,7 @@ def _video_metrics():
             "adapted_units",
             "output_nonincreasing_pts",
             "stale_output_units",
+            "stale_input_batches",
             "dependency_skips",
             "epoch_changes",
             "reconfigurations",
@@ -334,6 +336,7 @@ class _Session:
     repair_sends: RepairRate = field(default_factory=RepairRate)
     last_pli: float = 0
     upstream_keyframe_pending: bool = False
+    source_rejoin_pending: bool = False
     last_upstream_keyframe: float = 0
     timeline: LiveTimeline | None = None
     timing_mode: str = "receiver_estimated"
@@ -1043,7 +1046,7 @@ class HomeKitLiveManager:
         # Run between completed batches, before the next source read. Never
         # age an already-read fresh AU while waiting for source feedback.
         # Audio may keep the other bounded controller work token.
-        if getattr(session.adapter, "mode", None) == "adapt":
+        if getattr(session.adapter, "mode", None) == "adapt" and not session.source_rejoin_pending:
             session.upstream_keyframe_pending = False
             return
         callback = getattr(session.handle, "request_keyframe", None)
@@ -1262,6 +1265,7 @@ class HomeKitLiveManager:
                     session.capture_epoch = batch.capture_epoch
                 elif batch.resynchronized:
                     self._need_idr(session)
+                    session.source_rejoin_pending = True
                 self._check_recovery(session)
                 for packet in batch.packets:
                     if packet.stream is not MediaStreamKind.VIDEO:
@@ -1272,6 +1276,20 @@ class HomeKitLiveManager:
                         self._current(session)
                         if session.handle.capture_epoch != packet.capture_epoch:
                             break
+                        if self._clock() - packet.received_at > MAX_FRAME_AGE:
+                            # A warm shared source may retain twelve seconds. Never
+                            # spend codec time catching up with expired live input.
+                            _measure(session, "count", "stale_input_batches")
+                            reset = getattr(session.handle, "reset_video_reader", None)
+                            if callable(reset):
+                                reset()
+                            session.source_rejoin_pending = True
+                            self._need_idr(session)
+                            break
+                        if session.source_rejoin_pending:
+                            if 5 not in packet.h264_nal_types:
+                                continue  # Skipped deltas cannot seed a decoder.
+                            session.source_rejoin_pending = False
                         session.timeline.observe_input(
                             "video",
                             capture_epoch=packet.capture_epoch,

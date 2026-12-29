@@ -1248,10 +1248,14 @@ class HomeKitBridge:
         }
 
     async def _run(self) -> None:
+        stage = "resources"
         try:
             resources = self._resources or development_resources()
+            stage = "live_qualification"
             await self._live.qualify()
+            stage = "snapshot_qualification"
             await self._snapshots.qualify()
+            stage = "recording_qualification"
             await self._recording.qualify()
             self._runtime = self._runtime_factory(
                 resources.node,
@@ -1267,6 +1271,7 @@ class HomeKitBridge:
                 else None,
             )
             self._broker.runtime = self._runtime
+            stage = "runtime_start"
             await self._runtime.start()
             self.state, self.reason = "control_ready", None
             while not self._stopping:
@@ -1275,23 +1280,40 @@ class HomeKitBridge:
                 if self._broker.cleanup_failed:
                     await self._runtime.stop()
                     self.state, self.reason = "degraded", "native_cleanup_failed"
+                    _LOGGER.error("HomeKit adapter stopped reason=native_cleanup_failed")
                     return
                 async with self._inventory_apply_lock:
                     if self._runtime.state == "ready":
+                        stage = "registry_refresh"
                         await self._load_registry()
+                        stage = "media_refresh"
                         await self._live.refresh()
                         self._snapshots.refresh()
                         await self._recording.refresh()
                         await self._broker.refresh()
+                        stage = "recording_policy_refresh"
                         await self._recording_policy.refresh(self._broker.boot_id)
+                        stage = "accessory_configuration"
                         await self._configure()
                         self.notify_event()
         except asyncio.CancelledError:
             raise
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
             self.state, self.reason = "degraded", "adapter_resources_unavailable"
-        except Exception:
+            _LOGGER.error(
+                "HomeKit adapter stopped reason=%s stage=%s error_class=%s",
+                self.reason,
+                stage,
+                type(exc).__name__,
+            )
+        except Exception as exc:
             self.state, self.reason = "degraded", "adapter_control_failed"
+            _LOGGER.error(
+                "HomeKit adapter stopped reason=%s stage=%s error_class=%s",
+                self.reason,
+                stage,
+                type(exc).__name__,
+            )
         finally:
             if self._runtime is not None and self.state == "degraded":
                 if self._broker.controller.boot_id == self._runtime.boot_id:

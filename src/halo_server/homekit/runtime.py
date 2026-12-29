@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import socket
 import uuid
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from halo_server.homekit.ipc import (
+    KINDS,
     REPLY_KINDS,
     HomeKitProtocolError,
     read_frame,
@@ -25,8 +27,43 @@ from halo_server.homekit.storage_owner import PairingDirectoryOwner
 from halo_server.media.manager import settle_owned
 from halo_server.release_guard import inherited_guard_environment, inherited_guard_fds
 
+LOGGER = logging.getLogger(__name__)
+# Never forward arbitrary HAP stderr (which may contain pairing or peer data).
+# The packaged entrypoint emits these exact, fixed fatal diagnostics.
+_ADAPTER_FATAL_CODES = frozenset({
+    "handshake-timeout", "parent-retired", "parent-idle", "bulk-failed",
+    "session-failed", "accessory-reconciliation-failed", "control-failed",
+    "bulk-io", "bulk-retired", "bootstrap-failed", "storage_recovery_required",
+    "hello-required", "stale-boot", "duplicate-hello", "session-not-ready",
+})
+_ADAPTER_FATAL_LINES = {
+    f"Halo HAP adapter: {code}".encode("ascii"): code for code in _ADAPTER_FATAL_CODES
+}
+_MAX_STDERR_LINE_BYTES = 256
+_PROTOCOL_REASONS = {
+    "too many HomeKit adapter requests": "child_capacity",
+    "duplicate HomeKit adapter request": "duplicate_request",
+    "HomeKit adapter is stopping": "adapter_stopping",
+    "retired adapter boot identity": "retired_boot",
+    "HomeKit adapter handshake is incomplete": "handshake_incomplete",
+    "unowned bulk transfer metadata": "unowned_transfer",
+    "invalid control reply correlation": "reply_correlation",
+    "invalid audio settings revision correlation": "audio_revision_correlation",
+    "invalid recording sequence correlation": "recording_sequence_correlation",
+    "invalid control reply ownership": "reply_ownership",
+    "invalid inventory reply revision": "inventory_revision",
+    "invalid control payload": "control_payload",
+    "invalid control envelope": "control_envelope",
+    "invalid control direction": "control_direction",
+    "invalid control correlation identity": "control_identity",
+    "invalid control frame length": "control_frame_length",
+    "invalid control JSON": "control_json",
+}
 MAX_PENDING_REQUESTS = 32
 MAX_CHILD_REQUESTS = 16
+# These notices are replaceable observations, not requests that acquire media.
+# One consumer owns at most one in-flight callback plus the latest of each kind.
+_PASSIVE_NOTICE_KINDS = frozenset({"status", "error", "accessory_status"})
 if TYPE_CHECKING:
     from halo_server.homekit.bulk import BulkChannel
 
@@ -103,8 +140,12 @@ class HomeKitRuntime:
         self._writer: asyncio.StreamWriter | None = None
         self._bulk: BulkChannel | None = None
         self._reader_task: asyncio.Task | None = None
+        self._stderr_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._child_tasks: set[asyncio.Task] = set()
+        self._notice_task: asyncio.Task | None = None
+        self._notice_kind = "unknown"
+        self._notice_queue: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._cancelling_tasks: set[asyncio.Task] = set()
         self._failure_tasks: set[asyncio.Task] = set()
         self._pending: dict[str, _PendingRequest] = {}
@@ -314,17 +355,27 @@ class HomeKitRuntime:
                     if self._first_ready is not None and not self._first_ready.done():
                         self._first_ready.set_result(None)
                     assert self._process is not None
-                    await self._process.wait()
+                    exit_code = await self._process.wait()
+                    if not self._stopping.is_set():
+                        LOGGER.error("HomeKit adapter process exited exit_code=%s", exit_code)
                     self.reason = "adapter_exited"
                 except _AdapterArtifactsUnavailable:
                     self.state, self.reason = "failed", "adapter_artifacts_unavailable"
                     break
-                except Exception:
+                except Exception as error:
+                    LOGGER.error(
+                        "HomeKit adapter startup failed error_class=%s reason=%s",
+                        _error_class(error), _failure_reason(error),
+                    )
                     self.reason = "adapter_start_or_transport_failed"
                 finally:
                     try:
                         await self._cleanup()
-                    except Exception:
+                    except Exception as error:
+                        LOGGER.error(
+                            "HomeKit adapter retirement failed error_class=%s reason=%s",
+                            _error_class(error), _failure_reason(error),
+                        )
                         self.state, self.reason = "failed", "adapter_retirement_failed"
                         retirement_failed = True
                 if retirement_failed or self._stopping.is_set():
@@ -389,7 +440,8 @@ class HomeKitRuntime:
                 env=env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                limit=4096,
             )
         )
         try:
@@ -397,7 +449,9 @@ class HomeKitRuntime:
                 self._process = await asyncio.shield(spawn)
             except asyncio.CancelledError:
                 self._process = await settle_owned(spawn)
+                self._start_stderr_reader()
                 raise
+            self._start_stderr_reader()
             if self._stopping.is_set():
                 raise HomeKitRuntimeError("HomeKit adapter startup was retired")
             reader, self._writer = await asyncio.open_connection(sock=parent, limit=65540)
@@ -436,14 +490,51 @@ class HomeKitRuntime:
                 await self._on_ready(self._boot_id)
         self._heartbeat_task = asyncio.create_task(self._heartbeat(), name="homekit-heartbeat")
 
+    def _start_stderr_reader(self) -> None:
+        assert self._process is not None and self._process.stderr is not None
+        self._stderr_task = asyncio.create_task(
+            self._read_stderr(self._process.stderr), name="homekit-stderr"
+        )
+
+    async def _read_stderr(self, reader: asyncio.StreamReader) -> None:
+        line = bytearray()
+        dropping = False
+        reported: set[str] = set()
+        try:
+            while chunk := await reader.read(1024):
+                for byte in chunk:
+                    if byte == 10:
+                        if not dropping:
+                            code = _ADAPTER_FATAL_LINES.get(bytes(line))
+                            if code is not None and code not in reported:
+                                reported.add(code)
+                                LOGGER.error("HomeKit adapter fatal code=%s", code)
+                        line.clear()
+                        dropping = False
+                    elif not dropping:
+                        if len(line) >= _MAX_STDERR_LINE_BYTES:
+                            line.clear()
+                            dropping = True
+                        else:
+                            line.append(byte)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            LOGGER.warning(
+                "HomeKit adapter diagnostic channel closed error_class=%s", _error_class(error)
+            )
+
     async def _read(self, reader: asyncio.StreamReader) -> None:
+        kind = "frame"
         try:
             while True:
+                kind = "frame"
                 # Heartbeat bounds total idle time; a partial frame has its own
                 # complete-read deadline inside read_frame.
                 first = await reader.readexactly(1)
                 message = await read_frame(reader, first_byte=first)
                 validate_direction(message, "hap")
+                kind = message["kind"]
                 if message["boot_id"] != self._boot_id:
                     raise HomeKitProtocolError("retired adapter boot identity")
                 request_id = message["request_id"]
@@ -464,6 +555,7 @@ class HomeKitRuntime:
                 if message["kind"].startswith("transfer_"):
                     if message["kind"] == "transfer_open":
                         self._start_child_task(message, self._dispatch_transfer_open(message))
+                        await asyncio.sleep(0)
                     elif self._bulk is None or not await self._bulk.handle_control(message):
                         raise HomeKitProtocolError("unowned bulk transfer metadata")
                     continue
@@ -471,13 +563,70 @@ class HomeKitRuntime:
                     # A result outside both bounded ownership maps cannot grant
                     # any authority. It may be a very late timed-out reply.
                     continue
-                self._start_child_task(message, self._dispatch(message))
+                if message["kind"] in _PASSIVE_NOTICE_KINDS:
+                    self._start_notice(message)
+                else:
+                    self._start_child_task(message, self._dispatch(message))
+                # StreamReader can return every buffered frame synchronously.
+                # Give admitted handlers and their retirement callbacks a turn
+                # before interpreting a buffered burst as concurrent overload.
+                await asyncio.sleep(0)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
+            if not self._stopping.is_set():
+                LOGGER.error(
+                    "HomeKit control reader stopped kind=%s error_class=%s reason=%s "
+                    "child_requests=%s child_limit=%s",
+                    kind, _error_class(error), _failure_reason(error),
+                    len(self._child_tasks), MAX_CHILD_REQUESTS,
+                )
             self._fail_pending("HomeKit control channel closed")
             if not self._stopping.is_set():
                 await self._terminate()
+
+    def _remember_child_request(self, request_id: str) -> None:
+        if request_id in self._child_history or request_id in self._active_child_ids:
+            raise HomeKitProtocolError("duplicate HomeKit adapter request")
+        self._child_history[request_id] = None
+        while len(self._child_history) > MAX_REQUEST_HISTORY:
+            self._child_history.popitem(last=False)
+        self._active_child_ids.add(request_id)
+
+    def _start_notice(self, message: dict[str, Any]) -> None:
+        if self._stopping.is_set():
+            raise HomeKitProtocolError("HomeKit adapter is stopping")
+        self._remember_child_request(message["request_id"])
+        kind = message["kind"]
+        previous = self._notice_queue.pop(kind, None)
+        if previous is not None:
+            self._active_child_ids.discard(previous["request_id"])
+        self._notice_queue[kind] = message
+        if self._notice_task is None:
+            self._run_notice_consumer()
+
+    def _run_notice_consumer(self) -> None:
+        self._notice_task = asyncio.create_task(self._drain_notices(), name="homekit-notices")
+        self._notice_task.add_done_callback(self._notice_done)
+
+    async def _drain_notices(self) -> None:
+        while self._notice_queue:
+            kind, message = self._notice_queue.popitem(last=False)
+            self._notice_kind = kind
+            try:
+                await self._dispatch(message)
+            finally:
+                self._active_child_ids.discard(message["request_id"])
+
+    def _notice_done(self, task: asyncio.Task) -> None:
+        self._notice_task = None
+        self._child_done(task, "", self._notice_kind)
+        if (
+            not task.cancelled() and task.exception() is None
+            and self._handshake_complete and not self._stopping.is_set()
+            and self._notice_queue
+        ):
+            self._run_notice_consumer()
 
     def _start_child_task(self, message: dict[str, Any], operation: Awaitable[None]) -> None:
         request_id = message["request_id"]
@@ -499,11 +648,8 @@ class HomeKitRuntime:
             # exhausting a daemon through ordinary polling, renewals or audio.
             # Resource/actuator operation IDs retain their separate broker-owned
             # lifetime barriers; this cache never grants operation authority.
-            self._child_history[request_id] = None
-            while len(self._child_history) > MAX_REQUEST_HISTORY:
-                self._child_history.popitem(last=False)
+            self._remember_child_request(request_id)
             task = asyncio.create_task(operation, name="homekit-request")
-            self._active_child_ids.add(request_id)
         except BaseException:
             # The caller constructed this coroutine before admission. Do not
             # leak an unawaited object if a duplicate or capacity check fails.
@@ -511,7 +657,9 @@ class HomeKitRuntime:
                 operation.close()
             raise
         self._child_tasks.add(task)
-        task.add_done_callback(lambda completed: self._child_done(completed, request_id))
+        task.add_done_callback(
+            lambda completed: self._child_done(completed, request_id, message["kind"])
+        )
 
     async def _dispatch_transfer_open(self, message: dict[str, Any]) -> None:
         async with asyncio.timeout(REQUEST_SECONDS):
@@ -569,13 +717,19 @@ class HomeKitRuntime:
             if self._on_replied is not None:
                 await self._on_replied(message, reply)
 
-    def _child_done(self, task: asyncio.Task, request_id: str) -> None:
+    def _child_done(self, task: asyncio.Task, request_id: str, kind: str) -> None:
         self._active_child_ids.discard(request_id)
         self._child_tasks.discard(task)
         self._cancelling_tasks.discard(task)
         if task.cancelled():
             return
-        if task.exception() is not None:
+        error = task.exception()
+        if error is not None:
+            LOGGER.error(
+                "HomeKit child request failed kind=%s error_class=%s reason=%s child_requests=%s",
+                kind if kind in KINDS else "unknown", _error_class(error),
+                _failure_reason(error), len(self._child_tasks),
+            )
             # Do not block control reads behind an operation, including its
             # failure path. The supervisor owns teardown and compensation.
             self._handshake_complete = False
@@ -587,9 +741,13 @@ class HomeKitRuntime:
         self._failure_tasks.discard(task)
         _retrieve_future_error(task)
 
-    async def _bulk_failed(self, _error: Exception) -> None:
+    async def _bulk_failed(self, error: Exception) -> None:
         if self._stopping.is_set():
             return  # A retiring peer may close bulk before its control shutdown ACK.
+        LOGGER.error(
+            "HomeKit binary channel failed error_class=%s reason=%s",
+            _error_class(error), _failure_reason(error),
+        )
         self._fail_pending("HomeKit binary channel closed")
         await self._terminate()
 
@@ -600,7 +758,11 @@ class HomeKitRuntime:
                 await self.request("ping", {}, expected="pong")
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
+            LOGGER.error(
+                "HomeKit heartbeat failed error_class=%s reason=%s",
+                _error_class(error), _failure_reason(error),
+            )
             await self._terminate()
 
     async def _terminate(self) -> None:
@@ -623,6 +785,16 @@ class HomeKitRuntime:
 
     async def _cleanup(self) -> None:
         await self._terminate()
+        if self._stderr_task is not None:
+            # Drain the terminal fixed code before releasing this process owner.
+            # A descendant must not hold retirement open through an inherited pipe.
+            try:
+                await asyncio.wait_for(asyncio.shield(self._stderr_task), 1.0)
+            except TimeoutError:
+                self._stderr_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._stderr_task
+            self._stderr_task = None
         for task in (self._reader_task, self._heartbeat_task):
             if task is not None:
                 task.cancel()
@@ -640,6 +812,8 @@ class HomeKitRuntime:
         # handler may still own a thread/late acquisition; keep this boot barrier
         # until that task's compensation has actually joined.
         children = tuple(self._child_tasks)
+        if self._notice_task is not None:
+            children += (self._notice_task,)
         for task in children:
             if task not in self._cancelling_tasks:
                 self._cancelling_tasks.add(task)
@@ -663,6 +837,7 @@ class HomeKitRuntime:
         self._boot_id = None
         self._retired_requests.clear()
         self._child_history.clear()
+        self._notice_queue.clear()
         self._active_child_ids.clear()
         self._process = None
 
@@ -670,3 +845,24 @@ class HomeKitRuntime:
 def _retrieve_future_error(future: asyncio.Future) -> None:
     if not future.cancelled():
         future.exception()
+
+
+def _error_class(error: BaseException) -> str:
+    name = type(error).__name__
+    return name if name.isascii() and name.isidentifier() and len(name) <= 64 else "Exception"
+
+
+def _failure_reason(error: BaseException) -> str:
+    if isinstance(error, HomeKitProtocolError):
+        # Only exact local constants are admitted; never stringify unknown errors.
+        message = error.args[0] if len(error.args) == 1 else None
+        if isinstance(message, str):
+            return _PROTOCOL_REASONS.get(message, "protocol_rejected")
+        return "protocol_rejected"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, asyncio.IncompleteReadError):
+        return "control_eof"
+    if isinstance(error, ConnectionError):
+        return "connection_closed"
+    return "operation_failed"

@@ -82,6 +82,222 @@ def test_history_requires_real_receipt_and_source_pts_coverage_not_configured_du
     assert full.event_at == 5.2
 
 
+@pytest.mark.parametrize(
+    ("video_end", "audio_end", "pts_rate", "event_at"),
+    [
+        (9.9, None, 1.0, 10.02),  # Last frame is slightly behind the event clock.
+        (10.0, None, 0.999, 10.0),  # Source and receipt clocks need not match exactly.
+        (10.0, 9.98, 1.0, 10.02),  # Audio can arrive just behind current video.
+    ],
+)
+def test_history_uses_older_retained_idr_when_latest_candidate_has_short_coverage(
+    video_end, audio_end, pts_rate, event_at
+):
+    now = [0.0]
+    history = RecordingHistory(audio=audio_end is not None, clock=lambda: now[0])
+    history.configure((1, 1, SPS, PPS))
+    for index in range(501):
+        now[0] = index / 50
+        if index % 5 == 0 and now[0] <= video_end:
+            history.append(
+                packet(
+                    "video",
+                    index // 5 + 1,
+                    round(index * 1800 * pts_rate),
+                    now[0],
+                    key=index % 100 == 0,
+                )
+            )
+        if audio_end is not None and now[0] <= audio_end:
+            history.append(packet("audio", index + 1, index * 960, now[0]))
+    now[0] = event_at
+    result = history.snapshot(event_at=event_at)
+    assert result.ready and result.reduced_reason is None
+    assert result.samples[0].kind == "video" and result.samples[0].payload == KEY
+    assert result.samples[0].received_at == 4.0  # Newest complete candidate, not oldest IDR.
+    assert result.available_video_seconds >= 4
+    assert audio_end is None or result.available_audio_seconds >= 4
+    assert result.config_epoch == history.config_epoch == 1
+    assert all(sample.capture_epoch == 1 for sample in result.samples)
+    assert history.snapshot(event_at=event_at, after_sequence=result.cursor).samples == ()
+
+
+def test_history_keeps_newest_idr_when_it_already_has_full_coverage():
+    now = [0.0]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    fill(history, now, duration=10.2)
+    result = history.snapshot(event_at=now[0])
+    assert result.ready and result.samples[0].received_at == 6.0
+    assert result.available_video_seconds == pytest.approx(4.2)
+    assert result.available_audio_seconds == pytest.approx(4.2)
+
+
+@pytest.mark.parametrize("kind", ["video", "audio"])
+def test_history_older_idr_never_bridges_a_real_source_gap(kind):
+    now = [0.0]
+    history = RecordingHistory(audio=kind == "audio", clock=lambda: now[0])
+    fill(history, now, duration=10.2, audio=kind == "audio")
+    assert history.snapshot(event_at=now[0]).ready
+    epoch = history.config_epoch
+    now[0] += 0.574
+    history.append(
+        packet(
+            kind,
+            1000,
+            round(now[0] * (90000 if kind == "video" else 48000)),
+            now[0],
+            key=kind == "video",
+        )
+    )
+    result = history.snapshot(event_at=now[0])
+    assert not result.ready and history.reason == "source_discontinuity"
+    assert result.config_epoch > epoch
+    assert all(sample.received_at == now[0] for sample in result.samples)
+    assert result.available_video_seconds == result.available_audio_seconds == 0
+
+
+@pytest.mark.parametrize("audio", [False, True])
+def test_history_continuous_media_survives_repeated_delayed_delivery_bursts(audio):
+    now = [0.0]
+    history = RecordingHistory(audio=audio, clock=lambda: now[0])
+    history.configure((1, 1, SPS, PPS))
+    epoch = history.config_epoch
+    for index in range(311):
+        # Two seconds of complete media arrive over 1.2 seconds, followed by
+        # an 800 ms delivery pause. RTP timestamps retain their real cadence.
+        cycle, phase = divmod(index, 100)
+        now[0] = cycle * 2 + 0.8 + phase * 0.012
+        if index % 5 == 0:
+            history.append(packet("video", index // 5 + 1, index * 1800, now[0], key=phase == 0))
+        if audio:
+            history.append(packet("audio", index + 1, index * 960, now[0]))
+    result = history.snapshot(event_at=now[0])
+    assert result.ready and result.reduced_reason is None
+    assert result.available_video_seconds >= 4
+    assert not audio or result.available_audio_seconds >= 4
+    assert history.config_epoch == epoch
+    assert len(history._video) == 63  # No earlier burst was discarded.
+    assert len(history._audio) == (311 if audio else 0)
+    assert result.cursor == 63 + (311 if audio else 0)
+    assert len(history.raw_since(0)) == result.cursor
+
+
+def test_history_stale_during_delivery_pause_recovers_without_clearing_continuous_media():
+    now = [0.0]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    fill(history, now)
+    before = history.snapshot(event_at=now[0])
+    assert before.ready
+    now[0] = 5.9
+    stalled = history.snapshot(event_at=now[0])
+    assert not stalled.ready and stalled.reduced_reason == "source_stalled"
+    assert stalled.config_epoch == before.config_epoch and stalled.cursor == before.cursor
+    assert stalled.available_video_seconds >= 4 and stalled.available_audio_seconds >= 4
+    history.append(packet("video", 54, 5_300 * 90, now[0]))
+    # Video recovery alone cannot authorize a recording with stale audio.
+    assert not history.snapshot(event_at=now[0]).ready
+    history.append(packet("audio", 262, 5_220 * 48, now[0]))
+    resumed = history.snapshot(event_at=now[0])
+    assert resumed.ready and resumed.config_epoch == before.config_epoch
+    assert resumed.cursor == before.cursor + 2
+    retained = history.raw_since(before.cursor)
+    assert [sample.kind for sample in retained] == ["video", "audio"]
+    assert all(sample.received_at == 5.9 for sample in retained)
+    assert len(history._video) == 54 and len(history._audio) == 262
+
+
+@pytest.mark.parametrize("kind", ["video", "audio"])
+def test_history_true_media_gap_still_clears_both_lanes_with_fresh_receipts(kind):
+    now = [0.0]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    fill(history, now)
+    before = history.snapshot(event_at=now[0])
+    now[0] = 5.22
+    # Missing one 20 ms Opus packet is already a true audio discontinuity;
+    # video retains its existing bounded presentation-timeline gap check.
+    stamp = 6 * 90000 if kind == "video" else 5_240 * 48
+    history.append(packet(kind, 1000, stamp, now[0], key=kind == "video"))
+    after = history.snapshot(event_at=now[0])
+    assert not after.ready and history.reason == "source_discontinuity"
+    assert after.config_epoch > before.config_epoch
+    assert len(history._video) + len(history._audio) == 1
+    assert not (history._audio if kind == "video" else history._video)
+    with pytest.raises(HomeKitOperationError) as lost:
+        history.raw_since(before.cursor - 1)
+    assert lost.value.code == "history_lost"
+
+
+@pytest.mark.parametrize("kind", ["video", "audio"])
+def test_history_backwards_receipt_still_clears_both_lanes_despite_continuous_rtp(kind):
+    now = [0.0]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    fill(history, now)
+    before = history.snapshot(event_at=now[0])
+    now[0] = 5.3
+    stamp = 5_300 * 90 if kind == "video" else 5_220 * 48
+    history.append(packet(kind, 1000, stamp, 5.19, key=kind == "video"))
+    after = history.snapshot(event_at=now[0])
+    assert not after.ready and history.reason == "source_discontinuity"
+    assert after.config_epoch > before.config_epoch
+    assert len(history._video) + len(history._audio) == 1
+    assert not (history._audio if kind == "video" else history._video)
+
+
+def test_history_catch_up_after_retention_expiry_cannot_resurrect_old_idr():
+    now = [0.0]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    fill(history, now)
+    before = history.snapshot(event_at=now[0])
+    assert before.ready
+    now[0] = 18.0
+    history.append(packet("video", 54, 5_300 * 90, now[0]))
+    history.append(packet("audio", 262, 5_220 * 48, now[0]))
+    after = history.snapshot(event_at=now[0])
+    assert not after.ready and after.reduced_reason == "missing_keyframe"
+    assert after.config_epoch == before.config_epoch
+    assert len(history._video) == len(history._audio) == 1
+    assert not history._keyframes
+    with pytest.raises(HomeKitOperationError) as lost:
+        history.raw_since(before.cursor - 1)
+    assert lost.value.code == "history_lost"
+
+
+def test_history_without_complete_candidate_returns_oldest_partial_window():
+    now = [0.0]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    fill(history, now, duration=3.2)
+    result = history.snapshot(event_at=now[0])
+    assert not result.ready and result.samples[0].received_at == 0
+    assert result.available_video_seconds == pytest.approx(3.2)
+    assert result.available_audio_seconds == pytest.approx(3.2)
+
+
+def test_history_older_idr_cannot_replace_missing_required_audio():
+    now = [0.0]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    fill(history, now, duration=10.2, audio=False)
+    result = history.snapshot(event_at=now[0])
+    assert not result.ready and result.reduced_reason == "audio_history_short"
+    assert result.available_video_seconds >= 4 and result.available_audio_seconds == 0
+    assert all(sample.kind == "video" for sample in result.samples)
+
+
+@pytest.mark.parametrize("kind", ["video", "audio"])
+def test_history_older_idr_does_not_make_a_stale_lane_ready(kind):
+    now = [0.0]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    fill(history, now, duration=10.2)
+    if kind == "audio":
+        # Keep video current without manufacturing more audio observations.
+        for index in range(103, 109):
+            now[0] = index / 10
+            history.append(packet("video", index + 1, index * 9000, now[0]))
+    now[0] = 10.8
+    result = history.snapshot(event_at=now[0])
+    assert result.available_video_seconds >= 4 and result.available_audio_seconds >= 4
+    assert not result.ready and result.config_epoch == 1
+
+
 @pytest.mark.parametrize("kind", ["video", "audio"])
 def test_fresh_receipts_with_flat_rtp_cannot_claim_history(kind):
     now = [0.0]

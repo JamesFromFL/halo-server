@@ -29,6 +29,19 @@ review and the resulting acceptance requirements.
 separates current US restrictions, regional/legacy eligibility and an independent
 local Z-Wave alarm alternative.
 
+## Media-first server reassessment
+
+[Media-first reassessment and repair plan](media-first-reassessment-2026-11-16.md)
+reviews the former continuous prebuffer, reproduced admission failures and
+regression criteria. See the [current recording policy](../server-guide.md#recording-and-privacy)
+for event-only recording and its limits.
+
+## Recording activation recovery
+
+[Recording activation and host update recovery](recording-activation-recovery-2026-11-16.md)
+documents the historical inventory race, recording configuration comparison,
+live join, host update recovery and performance checks.
+
 ## HomeKit stream engineering
 
 The [repair plan](halo-server-live-stream-repair-plan-2026-10-28.md) records the

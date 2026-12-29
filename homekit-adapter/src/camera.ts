@@ -4,7 +4,7 @@ import {
   type CameraRecordingDelegate, type CameraStreamingDelegate,
 } from "@homebridge/hap-nodejs";
 import { ProtocolError, type AccessoryAudio, type AccessoryRecording, type CameraPolicy, type MediaScope } from "./protocol.js";
-import type { NativeCamera, CameraDelegate } from "./session.js";
+import { PolicyUnavailableError, type NativeCamera, type CameraDelegate } from "./session.js";
 import { HapVideoDelegate } from "./video.js";
 import { AudioControls } from "./audio.js";
 import { HapRecordingDelegate } from "./recording.js";
@@ -109,19 +109,25 @@ export class CameraAccessory {
         synchronize: () => this.streamingDelegate?.synchronizePolicy() ?? Promise.resolve(),
       });
     }
+    const policyFailure = (error: unknown): void => {
+      // Parent inventory updates temporarily suspend this camera. Its next
+      // reconciliation retries the current intent; actual cleanup failures
+      // still reach the delegates' independent fatal failure hooks.
+      if (!(error instanceof PolicyUnavailableError)) options.failure?.();
+    };
     for (const service of this.accessory.services.filter(service => service.UUID === Service.CameraRTPStreamManagement.UUID)) {
       service.getCharacteristic(Characteristic.Active).on("change", () => {
-        void this.streamingDelegate?.activeChanged().catch(() => options.failure?.());
+        void this.streamingDelegate?.activeChanged().catch(policyFailure);
       });
     }
     const operating = this.controller.recordingManagement?.operatingModeService;
     operating?.getCharacteristic(Characteristic.HomeKitCameraActive).on("change", () => {
       this.applyState(this.lastState);
-      void Promise.all([this.streamingDelegate?.activeChanged(), this.recordingDelegate?.activeChanged()]).catch(() => options.failure?.());
+      void Promise.all([this.streamingDelegate?.activeChanged(), this.recordingDelegate?.activeChanged()]).catch(policyFailure);
     });
     for (const type of [Characteristic.EventSnapshotsActive, Characteristic.PeriodicSnapshotsActive]) {
       operating?.getCharacteristic(type).on("change", () => {
-        void this.streamingDelegate?.snapshotPolicyChanged().catch(() => options.failure?.());
+        void this.streamingDelegate?.snapshotPolicyChanged().catch(policyFailure);
       });
     }
     this.applyState({motion: null, synchronized: false, source_state: "connecting"});

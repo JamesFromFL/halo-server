@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   AudioBitrate, AudioRecordingCodecType, AudioRecordingSamplerate, Characteristic, H264Level, H264Profile,
   HAPStatus, MediaContainerType, VideoCodecType, type CameraController, type CameraRecordingConfiguration,
@@ -6,7 +7,7 @@ import {
 import {
   ProtocolError, recordingConfiguration, type AccessoryRecording, type CameraPolicy, type RecordingConfiguration,
 } from "./protocol.js";
-import type { CameraDelegate, NativeRecording } from "./session.js";
+import { PolicyUnavailableError, type CameraDelegate, type NativeRecording } from "./session.js";
 
 export const RECORDING_SETTINGS_TIMEOUT_MS = 7_000;
 export const RECORDING_STREAM_TIMEOUT_MS = 180_000;
@@ -23,7 +24,10 @@ export interface RecordingDelegateOptions {
 }
 const preferences = (value: Preferences): Preferences => ({active: value.active,
   audio_active: value.audio_active, configuration: structuredClone(value.configuration)});
-const equal = (left: Preferences, right: Preferences): boolean => JSON.stringify(preferences(left)) === JSON.stringify(preferences(right));
+// Python's canonical JSON and HAP's selected format use different object-key
+// orders. Compare the validated values so a no-op restore cannot become a CAS conflict.
+const equal = (left: Preferences, right: Preferences): boolean => left.active === right.active &&
+  left.audio_active === right.audio_active && isDeepStrictEqual(left.configuration, right.configuration);
 const revokes = (left: Preferences, right: Preferences): boolean => left.active && !right.active ||
   left.configuration !== null && right.configuration === null || left.audio_active && !right.audio_active;
 async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -192,8 +196,8 @@ export class HapRecordingDelegate implements CameraRecordingDelegate {
     this.blocked = true; this.settingsFailure = reason;
     // A selection/CAS error belongs to this camera. Fence recording and send
     // the aggregate deny policy without disrupting unrelated accessories.
-    void this.fence().then(() => this.synchronizePolicy()).catch(() => {
-      if (!this.retired) this.fail();
+    void this.fence().then(() => this.synchronizePolicy()).catch(error => {
+      if (!this.retired && !(error instanceof PolicyUnavailableError)) this.fail();
     });
   }
 

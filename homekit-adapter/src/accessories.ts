@@ -3,7 +3,7 @@ import { CameraAccessory, type AccessoryIdentity, type MotionState } from "./cam
 import { ProtocolError, type AccountScope, type AccessoryPublicationStatus, type JsonObject, type MediaScope, type PairingIdentity, type PairingStatus, type PairingReveal, type PairingReset } from "./protocol.js";
 import { pairingSnapshot } from "./pairing.js";
 import { pairingRevision } from "./storage.js";
-import type { AdapterSession } from "./session.js";
+import { PolicyUnavailableError, type AdapterSession } from "./session.js";
 import type { PairingStore } from "./storage.js";
 
 export interface AccessoryConfigurationPage {
@@ -286,12 +286,21 @@ export class AccessoryManager {
     }
     for (const identity of config.entries) {
       if (this.closed || config !== this.configuration || config.generation !== this.generation) return;
-      const camera = cameras.get(identity.camera_id);
-      if (!camera || !sameAccount(camera.scope, config.scope)) continue;
+      // A preceding camera's policy/retirement await may have replaced the
+      // inventory. Native delegates must be born from the current complete view.
+      if (!session.inventoryComplete) return;
+      let camera = session.cameras().find(value => value.scope.camera_id === identity.camera_id);
       let managed = this.managed.get(identity.camera_id);
+      if (!camera || !sameAccount(camera.scope, config.scope)) {
+        if (managed) await this.retire(identity.camera_id, managed);
+        continue;
+      }
       if (managed && (managed.camera.scope.device_generation !== camera.scope.device_generation ||
           !sameAccount(managed.camera.scope, camera.scope))) {
         await this.retire(identity.camera_id, managed); managed = undefined;
+        if (this.closed || config !== this.configuration || config.generation !== this.generation || !session.inventoryComplete) return;
+        camera = session.cameras().find(value => value.scope.camera_id === identity.camera_id);
+        if (!camera || !sameAccount(camera.scope, config.scope)) continue;
       }
       if (managed && key(managed.camera.scope) !== key(camera.scope)) {
         this.invalidate();
@@ -311,7 +320,15 @@ export class AccessoryManager {
         await managed.camera.updateAudio(identity.audio ?? null);
         await managed.camera.updateRecording(identity.recording ?? null);
       }
-      await managed.camera.synchronizePolicy();
+      try { await managed.camera.synchronizePolicy(); }
+      catch (error) {
+        if (!(error instanceof PolicyUnavailableError)) throw error;
+        // A reset may land after the inventory snapshot or a preceding camera's
+        // await. Leave only this camera unavailable until the next inventory
+        // callback; do not retire the entire accessory manager.
+        managed.camera.applyState(unknownState);
+        continue;
+      }
       if (this.closed || config !== this.configuration || config.generation !== this.generation) return;
       const refreshed = this.options.session.cameras().find(value => value.scope.camera_id === identity.camera_id);
       if (refreshed && refreshed.scope.device_generation === managed.camera.scope.device_generation &&
