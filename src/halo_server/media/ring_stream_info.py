@@ -9,6 +9,8 @@ import math
 import time
 from importlib import metadata
 
+from halo_server.ring import webrtc
+
 MAX_MESSAGE = 4096
 MAX_COUNTER = 2**53 - 1
 POLL_SECONDS = 0.01
@@ -30,20 +32,7 @@ def _unique_pairs(pairs):
 
 
 def _stream_type():
-    from ring_doorbell.webrtcstream import RingWebRtcStream
-
-    method = RingWebRtcStream.handle_message
-    code = getattr(method, "__code__", None)
-    if (
-        metadata.version("ring-doorbell") != "0.9.14"
-        or not inspect.iscoroutinefunction(method)
-        or getattr(code, "co_varnames", ())[:2] != ("self", "message_str")
-        or not {"json_loads", "handle_answer_message", "handle_ice_message"}.issubset(
-            set(getattr(code, "co_names", ()))
-        )
-    ):
-        return None
-    return RingWebRtcStream
+    return webrtc.reader_type(metadata.version("ring-doorbell"))
 
 
 class RingStreamInfo:
@@ -73,7 +62,7 @@ class RingStreamInfo:
         try:
             return (
                 self._admitted()
-                and getattr(self._device, "_webrtc_streams", None) is self._registry
+                and webrtc.stream_registry(self._device) is self._registry
                 and self._registry.get(self._session_id) is self._stream
                 and self._stream.is_alive is True
                 and self._stream.__dict__.get("handle_message") is self._wrapper
@@ -89,13 +78,13 @@ class RingStreamInfo:
         self._attempted = True
         try:
             stream_type = _stream_type()
-            registry = getattr(self._device, "_webrtc_streams", None)
+            registry = webrtc.stream_registry(self._device)
             if stream_type is None or type(registry) is not dict:
                 self._state = "unavailable"
                 return False
             async with asyncio.timeout(timeout):
                 while self._admitted():
-                    if getattr(self._device, "_webrtc_streams", None) is not registry:
+                    if webrtc.stream_registry(self._device) is not registry:
                         self._state = "unavailable"
                         return False
                     stream = registry.get(self._session_id)

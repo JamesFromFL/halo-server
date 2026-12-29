@@ -23,6 +23,7 @@ from halo_server.devices.keypad_policy import (
 )
 from halo_server.devices.models import valid_generation
 from halo_server.media.manager import owned_thread, settle_owned
+from halo_server.operation_history import SeenIds, reserve_receipt
 
 POLICY_FIELDS = frozenset(
     {"profile_id", "account_generation", "device_id", "expected_revision", "enabled", "locked"}
@@ -65,6 +66,7 @@ class KeypadCoordinator:
         self._binding = None
         self._pending = {}
         self._operations = OrderedDict()
+        self._retired_operations = SeenIds()
         self._uncertain = {}
         self._nonzero = {}
 
@@ -133,6 +135,9 @@ class KeypadCoordinator:
         ):
             self._lease.clear()
         if self._binding is not binding:
+            self._retired_operations.update(
+                key for key, (_, task) in self._operations.items() if task.done()
+            )
             self._operations = OrderedDict(
                 (key, value) for key, value in self._operations.items() if not value[1].done()
             )
@@ -185,6 +190,7 @@ class KeypadCoordinator:
             ):
                 # Provider state tokens never repeat within a binding. An old
                 # request still fails CAS after its completed receipt is evicted.
+                self._retired_operations.add(identifier)
                 self._operations.pop(identifier, None)
 
     def allows(self, profile_id, device_id):
@@ -491,8 +497,7 @@ class KeypadCoordinator:
                 )
             return await asyncio.shield(old[1])
         self._prune_operations()
-        if len(self._operations) >= 256:
-            raise AdminProtocolError("busy", "Keypad operation history is full for this session")
+        reserve_receipt(self._operations, self._retired_operations, operation_id)
         binding = self.monitor._binding
         row = self._row(device_id)
         view = self.view(row) if row else None

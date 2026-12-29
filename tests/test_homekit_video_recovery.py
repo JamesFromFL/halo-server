@@ -124,6 +124,7 @@ async def test_predictable_whole_au_miss_rejects_before_any_wire_or_crypto_index
         assert not sink.sent and not protects
         assert session.packetizer.sequence == sequence
         assert session.awaiting_idr and session.recovery_attempts == 1
+        assert session.recovery_since is None
         assert not session.retired
 
 
@@ -256,6 +257,8 @@ async def test_fresh_recovery_idr_is_checked_after_every_wait(monkeypatch):
             )
         assert session.awaiting_idr and not session.retransmit
         assert len(sink.sent) == 1
+        # A partial first picture is still startup when the capture changes.
+        assert not session.trace_first_frame and session.recovery_since is None
 
 
 @pytest.mark.asyncio
@@ -298,7 +301,7 @@ async def test_recovery_elapsed_bound_and_startup_no_source_are_distinct(monkeyp
         clock.now += 0.002
         with pytest.raises(HomeKitOperationError) as failure:
             manager._check_recovery(session)
-        assert failure.value.code == "media_saturated"
+        assert failure.value.code == "no_keyframe"
 
 
 @pytest.mark.asyncio

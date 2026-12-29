@@ -1,4 +1,4 @@
-"""REST lighting groups with observed state and one account lighting owner.
+"""REST lighting groups with observed state and per-target lighting ownership.
 
 Reports describe the group aggregate. They never overwrite member/camera state.
 No retries, local expiry switch-off, rollback, membership edits or brightness.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections import deque
 from dataclasses import dataclass
 
 from halo_server.devices.groups import (
@@ -29,9 +30,15 @@ from halo_server.devices.models import (
     valid_generation,
 )
 from halo_server.ring.json_transport import RingJsonError
-from halo_server.ring.lighting import LightingReservation
+from halo_server.ring.lighting import LightingReservation, LightingScope
 
 REPORT_MAX_AGE = 120.0
+REPORT_INTERVAL = 30.0
+# Per-account background requests, including invalidations from overlapping
+# writes. Reserve one polling interval of freshness for delays or backoff.
+REPORTS_PER_MINUTE = 20
+REPORT_BATCH = int(REPORTS_PER_MINUTE * REPORT_INTERVAL / 60)
+REPORT_CAPACITY = int(REPORTS_PER_MINUTE * (REPORT_MAX_AGE - REPORT_INTERVAL) / 60)
 INVENTORY_MAX_AGE = 600.0
 DISCOVERY_TIMEOUT_SECONDS = 30.0
 READ_TIMEOUT_SECONDS = 10.0
@@ -44,11 +51,13 @@ class _Group:
     epoch: int
     revision: int
     inventory_at: float
+    scope: LightingScope
     inventory_valid: bool = True
     authorization: str = "unknown"
     report: GroupReport | None = None
     reported_at: float | None = None
     report_clock: float | None = None
+    last_attempt: float | None = None
     readback_revision: int = 0
     error: str | None = None
     pending: bool = False
@@ -75,7 +84,8 @@ class GroupCommands:
         self._reads = {}
         self._tasks = set()
         self._closed = False
-        self._poll_cursor = 0
+        self._report_requests = deque()
+        self._report_retry_at = 0.0
         self._refresh_cursor = 0
         self._list_retry = {}
         self._context_revision = 0
@@ -109,6 +119,18 @@ class GroupCommands:
             and 0 <= self.provider._monotonic() - row.inventory_at <= INVENTORY_MAX_AGE
         )
 
+    def _inventory_scope(self, inventory):
+        cameras = getattr(self.provider, "_group_camera_members", ())
+        return LightingScope.group(
+            inventory.location_id,
+            self.identity(inventory).key,
+            (member.api_id for member in inventory.members),
+            unresolved=any(
+                (inventory.location_id, member.api_id, member.kind) not in cameras
+                for member in inventory.members
+            ),
+        )
+
     def _observed(self, row):
         return (
             row.report.on
@@ -120,9 +142,9 @@ class GroupCommands:
             and row.report_clock is not None
             and 0 <= self.provider._monotonic() - row.report_clock <= REPORT_MAX_AGE
             and (
-                row.report_lighting_revision == self.reservation.revision
+                self.reservation.current(row.report_lighting_revision, row.scope)
                 or row.pending
-                and row.own_lighting_revision == self.reservation.revision
+                and self.reservation.current(row.own_lighting_revision, row.scope)
             )
             else None
         )
@@ -199,7 +221,7 @@ class GroupCommands:
             return "outcome-unknown"
         return None
 
-    async def refresh(self, locations, ownership, *, report_limit=4):
+    async def refresh(self, locations, ownership, *, report_limit=REPORT_BATCH):
         """Only complete validated location/member ownership input is authoritative.
 
         Ownership keys are (raw location ID, canonical decimal REST ID, exact
@@ -316,6 +338,16 @@ class GroupCommands:
             self._tasks.discard(current)
 
     def _authorize(self, row, ownership):
+        scope = self._inventory_scope(row.inventory)
+        if row.scope != scope:
+            # A previously unresolved member can switch between a hub and a
+            # camera even when the REST ID and claimed owner are unchanged.
+            # Neither old reports nor their in-flight GETs retain authority.
+            row.scope = scope
+            row.revision += 1
+            row.serial += 1
+            row.report_lighting_revision = -1
+            row.own_lighting_revision = None
         allowed = bool(row.inventory.members) and all(
             ownership.get((row.inventory.location_id, member.api_id, member.kind)) is True
             for member in row.inventory.members
@@ -335,7 +367,14 @@ class GroupCommands:
             row = self._groups.get(key)
             if row is None or row.inventory.membership != inventory.membership:
                 self._next_epoch += 1
-                row = _Group(inventory, name, self._next_epoch, 1, self.provider._monotonic())
+                row = _Group(
+                    inventory,
+                    name,
+                    self._next_epoch,
+                    1,
+                    self.provider._monotonic(),
+                    self._inventory_scope(inventory),
+                )
                 self._groups[key] = row
             else:
                 if (
@@ -354,36 +393,93 @@ class GroupCommands:
                 row.inventory_valid = False
                 row.revision += 1
 
-    async def refresh_reports(self, *, limit=4):
+    def polling_status(self):
+        total = len(self._groups)
+        fresh = sum(self._observed(row) is not None for row in self._groups.values())
+        return {
+            "total": total,
+            "fresh": fresh,
+            "reports_per_minute": REPORTS_PER_MINUTE,
+            "capacity": REPORT_CAPACITY,
+            "degraded": total > REPORT_CAPACITY or fresh < total or not self.complete,
+        }
+
+    def _reserve_report(self):
+        now = self.provider._monotonic()
+        while self._report_requests and self._report_requests[0] <= now - 60:
+            self._report_requests.popleft()
+        if now < self._report_retry_at or len(self._report_requests) >= REPORTS_PER_MINUTE:
+            return False
+        self._report_requests.append(now)
+        return True
+
+    async def refresh_reports(self, *, limit=REPORT_BATCH):
         if type(limit) is not int or not 0 <= limit <= 16:
             raise ValueError("Invalid group report budget")
-        keys = sorted(self._groups)
-        if not keys or not self._active():
-            return
-        candidates = [
-            keys[(self._poll_cursor + index) % len(keys)] for index in range(min(limit, len(keys)))
-        ]
-        self._poll_cursor = (self._poll_cursor + len(candidates)) % len(keys)
-        for key in candidates:
-            row = self._groups.get(key)
+
+        # Visit unpolled groups first, then the earliest expiring reports.
+        # Charge failed attempts too, so a bad endpoint cannot starve peers.
+        def priority(item):
+            key, row = item
+            last = row.report_clock if row.error is None else row.last_attempt
+            return (last is not None, last, key)
+
+        for key, row in sorted(self._groups.items(), key=priority):
+            if not limit or not self._active():
+                break
             if (
-                row is not None
+                self._groups.get(key) is row
                 and self._fresh_inventory(row)
                 and not row.pending
+                and key not in self._reads
                 and self.provider._monotonic() >= row.retry_at
             ):
+                if not self._reserve_report():
+                    break
+                limit -= 1
                 await self.read_report(key)
 
-    async def read_report(self, key):
+    def affected_reports(self, scope):
+        for key, row in self._groups.items():
+            if row.report is None or row.pending or not self._fresh_inventory(row):
+                continue
+            target = row.scope
+            if scope is not None and (
+                ("group", key) in scope.writes or not target.conflicts(scope)
+            ):
+                continue
+            if not self.reservation.current(row.report_lighting_revision, target):
+                yield key
+
+    async def refresh_affected(self, key):
+        # A read begun before the write must retire before a new GET can
+        # attest to the post-write state. Never retry the command itself.
+        previous = self._reads.get(key)
+        if previous is not None:
+            await asyncio.shield(previous)
+        row = self._groups.get(key)
+        if (
+            row is not None
+            and not row.pending
+            and self._fresh_inventory(row)
+            and self.provider._monotonic() >= row.retry_at
+            and not self.reservation.current(row.report_lighting_revision, row.scope)
+            and self._reserve_report()
+        ):
+            await self.read_report(key)
+
+    async def read_report(self, key, *, owner=None):
         existing = self._reads.get(key)
         if existing is not None:
             return await asyncio.shield(existing)
         row = self._groups.get(key)
         if row is None or not self._active():
             return False
-        task = asyncio.create_task(
-            self._read_report(key, row, row.serial, self.reservation.revision)
-        )
+        revision = self.reservation.read_revision(row.scope, owner=owner)
+        if revision is None:
+            return False
+        row.last_attempt = self.provider._monotonic()
+        task = asyncio.create_task(self._read_report(key, row, row.serial, revision))
         self._reads[key] = task
 
         def retire(done):
@@ -407,7 +503,7 @@ class GroupCommands:
                 not self._active()
                 or self._groups.get(key) is not row
                 or row.serial != serial
-                or self.reservation.revision != lighting_revision
+                or not self.reservation.current(lighting_revision, row.scope)
             ):
                 return False
             if row.report != report or row.error is not None:
@@ -420,10 +516,16 @@ class GroupCommands:
                 row.uncertain = False
             return True
         except (GroupSchemaError, RingJsonError, TimeoutError) as error:
-            if self._groups.get(key) is row and row.serial == serial:
+            if (
+                self._groups.get(key) is row
+                and row.serial == serial
+                and self.reservation.current(lighting_revision, row.scope)
+            ):
                 row.error = "group-report-unavailable"
                 row.revision += 1
                 row.retry_at = self.provider._monotonic() + _backoff(error)
+                if getattr(error, "code", None) == "rate-limited":
+                    self._report_retry_at = max(self._report_retry_at, row.retry_at)
             return False
 
     def records(self):
@@ -514,7 +616,8 @@ class GroupCommands:
                 "code": code,
                 "possibly_sent": sent,
                 "on": self._observed(current)
-                if current and current.report_lighting_revision == self.reservation.revision
+                if current
+                and self.reservation.current(current.report_lighting_revision, current.scope)
                 else None,
             }
 
@@ -545,7 +648,8 @@ class GroupCommands:
         reason = self._reason(row)
         if reason or row.revision != expected_revision or row.epoch != expected_epoch:
             return result("rejected", reason or "state-changed")
-        token = self.reservation.try_acquire()
+        scope = row.scope
+        token = self.reservation.try_acquire(scope=scope)
         if token is None:
             return result("busy", "lighting-busy")
         sent = False
@@ -559,6 +663,7 @@ class GroupCommands:
                 not allowed()
                 or self._groups.get(device_id) is not row
                 or row.epoch != expected_epoch
+                or row.scope != scope
                 or not self.reservation.valid(token)
                 or self._reason(row, pending=False) is not None
             ):
@@ -572,7 +677,7 @@ class GroupCommands:
             check()
             if not self.reservation.mark_sent(token):
                 raise RingJsonError("policy-denied")
-            row.own_lighting_revision = self.reservation.revision
+            row.own_lighting_revision = token.sent_revision
             sent = True
 
         try:
@@ -587,6 +692,8 @@ class GroupCommands:
                     on_admitted=admitted,
                     timeout=self.timeout,
                 )
+                # Reports begun during the POST cannot confirm its outcome.
+                row.own_lighting_revision = self.reservation.acknowledge(token)
                 if not receipt.accepted:
                     if receipt.code == "permission-denied":
                         row.denied = True
@@ -609,7 +716,7 @@ class GroupCommands:
                 for _ in range(2):
                     check()
                     before = row.readback_revision
-                    await self.read_report(device_id)
+                    await self.read_report(device_id, owner=token)
                     if (
                         allowed()
                         and self._groups.get(device_id) is row
@@ -632,6 +739,10 @@ class GroupCommands:
                 sent=sent,
             )
         finally:
+            # An ambiguous handoff can also cross an unrelated socket
+            # inventory. Invalidate those reports before scheduling readback.
+            if sent and token.acknowledged_revision is None:
+                self.reservation.acknowledge(token)
             row.pending, row.target = False, None
             row.own_lighting_revision = None
             self.reservation.release(token)

@@ -77,7 +77,7 @@ export function validBridge(value: unknown): value is BridgeState {
     ['ready', 'loading', 'error', 'offline'].includes(bridge.status) &&
     typeof bridge.truncated === 'boolean' &&
     Array.isArray(bridge.devices) &&
-    bridge.devices.length <= 256 &&
+    bridge.devices.length <= 2048 &&
     new Set(bridge.devices.map((device) => device?.id)).size === bridge.devices.length &&
     bridge.devices.every(
       (device) =>

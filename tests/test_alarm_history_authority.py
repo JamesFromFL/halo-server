@@ -134,7 +134,7 @@ async def test_readback_and_other_location_history_do_not_revoke_pending_normal_
         await asyncio.wait_for(entered.wait(), 2)
         observe(monitor, rows, triggered=(False, True))
         observe(monitor, rows, modes=("home", "disarmed"), triggered=(False, True))
-        assert len(publisher._alarm_events) == 2
+        assert publisher.snapshot()["alarm_events_pending"] == 2
         await publisher._step()
 
         assert [child(snapshot, rows[0])["alarm"]["mode"] for snapshot in transport.snapshots] == [
@@ -187,9 +187,15 @@ async def test_queued_history_cannot_restore_a_revoked_owner_grant(tmp_path):
         transport.publish = publish
         observe(monitor, rows, triggered=(True, False))
         observe(monitor, rows)
-        assert len(publisher._alarm_events) == 2
-        for _fences, _expiry, observations in publisher._alarm_events:
-            assert all(set(value) == {"mode", "triggered"} for value in observations.values())
+        assert publisher.snapshot()["alarm_events_pending"] == 2
+        # The history buffer captures only observed mode and trigger values.
+        # Owner grants must always come from the live publication.
+        assert [
+            reading.value
+            for event in publisher._events
+            for reading in event.readings
+            if reading.key == (rows[0].key, "alarm")
+        ] == [("disarmed", True), ("disarmed", False)]
         await grant(monitor, rows[0], False)
         await publisher._step()
 

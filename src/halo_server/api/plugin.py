@@ -7,6 +7,7 @@ import ipaddress
 import json
 import logging
 import ssl
+import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
@@ -22,6 +23,7 @@ from halo_server.api.tokens import (
     PluginTokenStoreError,
 )
 from halo_server.media.leases import maximum_session_seconds
+from halo_server.media.manager import owned_thread
 from halo_server.ring.snapshots import validated_snapshot_bytes
 
 _log = logging.getLogger(__name__)
@@ -45,6 +47,8 @@ SNAPSHOT_TIMEOUT_SECONDS = 8.0
 CAMERA_CONTROL_TIMEOUT_SECONDS = 8.0
 PLUGIN_IDENTITY_KEY = web.RequestKey("plugin_identity", PluginIdentity)
 PLUGIN_TOKEN_KEY = web.RequestKey("plugin_token", str)
+PLUGIN_REVOKED_KEY = web.RequestKey("plugin_revoked", threading.Event)
+PLUGIN_CLOSED_KEY = web.RequestKey("plugin_closed", threading.Event)
 
 
 class PluginIntercomStream(Protocol):
@@ -117,6 +121,7 @@ class PluginApiServer:
         self._event_connections: dict[str, int] = {}
         self._event_connection_total = 0
         self._active_requests: dict[str, set[asyncio.Task]] = {}
+        self._authenticating = 0
         self._live_sockets: dict[asyncio.Task, web.WebSocketResponse] = {}
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -200,17 +205,25 @@ class PluginApiServer:
             # middleware finally runs. Revocation cannot undo admitted writes.
             await asyncio.wait(tasks, timeout=1.0)
 
-    def _authenticated(self, request: web.Request) -> bool:
-        try:
-            current = self._token_store.verify(request.get(PLUGIN_TOKEN_KEY, ""))
-        except PluginTokenStoreError:
+    async def _authenticated(self, request: web.Request) -> bool:
+        revoked = request[PLUGIN_REVOKED_KEY]
+        if revoked.is_set():
             return False
-        original = request.get(PLUGIN_IDENTITY_KEY)
-        return current is not None and original is not None and current.id == original.id
+        try:
+            current = await owned_thread(self._token_store.verify, request[PLUGIN_TOKEN_KEY])
+        except PluginTokenStoreError:
+            revoked.set()
+            return False
+        if current != request[PLUGIN_IDENTITY_KEY]:
+            revoked.set()
+        return not revoked.is_set()
 
     def _admission_kwargs(self, request: web.Request) -> dict:
         if self._provider_admission:
-            return {"admission": lambda: self._authenticated(request)}
+            # This callback runs on the service loop and again on the Ring
+            # microphone thread. Hold no credentials or file-store lock there.
+            revoked, closed = request[PLUGIN_REVOKED_KEY], request[PLUGIN_CLOSED_KEY]
+            return {"admission": lambda: not revoked.is_set() and not closed.is_set()}
         return {}
 
     @web.middleware
@@ -259,8 +272,13 @@ class PluginApiServer:
                 _error_response("unauthorized", "Plugin authentication is required", status=401)
             )
         token = authorization[7:]
+        if self._authenticating >= MAX_ACTIVE_REQUESTS:
+            return _secure_response(
+                _error_response("connection_limit", "Plugin request limit reached", status=429)
+            )
+        self._authenticating += 1
         try:
-            identity = self._token_store.verify(token)
+            grant = await owned_thread(self._token_store.authorize, token)
         except PluginTokenStoreError:
             return _secure_response(
                 _error_response(
@@ -269,16 +287,21 @@ class PluginApiServer:
                     status=503,
                 )
             )
-        if identity is None:
+        finally:
+            self._authenticating -= 1
+        if grant is None or grant[1].is_set():
             return _secure_response(
                 _error_response("unauthorized", "Plugin authentication failed", status=401)
             )
+        identity, revoked = grant
         if not self._allow_request(identity.id):
             return _secure_response(
                 _error_response("rate_limited", "Plugin request rate exceeded", status=429)
             )
         request[PLUGIN_IDENTITY_KEY] = identity
         request[PLUGIN_TOKEN_KEY] = token
+        request[PLUGIN_REVOKED_KEY] = revoked
+        request[PLUGIN_CLOSED_KEY] = threading.Event()
         tasks = self._active_requests.get(identity.id)
         if (
             sum(len(active) for active in self._active_requests.values()) >= MAX_ACTIVE_REQUESTS
@@ -291,10 +314,11 @@ class PluginApiServer:
         self._active_requests.setdefault(identity.id, set()).add(task)
         try:
             response = await handler(request)
-            if not response.prepared and not self._authenticated(request):
+            if not response.prepared and not await self._authenticated(request):
                 response = _unauthorized()
             return response if response.prepared else _secure_response(response)
         finally:
+            request[PLUGIN_CLOSED_KEY].set()
             self._live_sockets.pop(task, None)
             active = self._active_requests.get(identity.id)
             if active is not None:
@@ -440,7 +464,7 @@ class PluginApiServer:
                 status=400,
             )
         try:
-            if not self._authenticated(request):
+            if not await self._authenticated(request):
                 return _unauthorized()
             async with asyncio.timeout(SNAPSHOT_TIMEOUT_SECONDS):
                 image = await provider(
@@ -454,7 +478,7 @@ class PluginApiServer:
             )
         except PluginCameraOperationError as exc:
             return _error_response(exc.code, str(exc), status=exc.status)
-        if not self._authenticated(request):
+        if not await self._authenticated(request):
             return _unauthorized()
         if (image := validated_snapshot_bytes(image)) is None:
             return _error_response(
@@ -514,7 +538,7 @@ class PluginApiServer:
                 status=400,
             )
         try:
-            if not self._authenticated(request):
+            if not await self._authenticated(request):
                 return _unauthorized()
             async with asyncio.timeout_at(deadline):
                 await provider(camera_id, control, body["on"], **self._admission_kwargs(request))
@@ -526,7 +550,7 @@ class PluginApiServer:
             )
         except PluginCameraOperationError as exc:
             return _error_response(exc.code, str(exc), status=exc.status)
-        if not self._authenticated(request):
+        if not await self._authenticated(request):
             return _unauthorized()
         return web.Response(status=204)
 
@@ -637,7 +661,7 @@ class PluginApiServer:
     ) -> web.StreamResponse:
         socket = web.WebSocketResponse(heartbeat=30, max_msg_size=MAX_REQUEST_BYTES)
         _secure_response(socket)
-        if not self._authenticated(request):
+        if not await self._authenticated(request):
             return _unauthorized()
         await socket.prepare(request)
         self._live_sockets[asyncio.current_task()] = socket
@@ -697,7 +721,7 @@ class PluginApiServer:
                 try:
                     events = event_task.result()
                 except EventJournalError:
-                    if not self._authenticated(request):
+                    if not await self._authenticated(request):
                         await socket.close(code=4003, message=b"plugin credential revoked")
                         break
                     await socket.send_json({"type": "resync_required"})
@@ -723,7 +747,7 @@ class PluginApiServer:
         return socket
 
     async def _event_delivery_allowed(self, request, socket, epoch: str) -> bool:
-        if not self._authenticated(request):
+        if not await self._authenticated(request):
             await socket.close(code=4003, message=b"plugin credential revoked")
             return False
         sync = getattr(self._events, "sync_authority", None)
@@ -776,7 +800,7 @@ class PluginApiServer:
             )
         _log.info("Halo intercom WebSocket requested camera_id=%s", camera_id)
         try:
-            if not self._authenticated(request):
+            if not await self._authenticated(request):
                 return _unauthorized()
             async with asyncio.timeout(INTERCOM_ACTIVATION_TIMEOUT):
                 stream = await provider(camera_id, **self._admission_kwargs(request))
@@ -800,12 +824,12 @@ class PluginApiServer:
         frame_count = 0
         close_reason = "client_closed"
         try:
-            if not self._authenticated(request):
+            if not await self._authenticated(request):
                 return _unauthorized()
             await socket.prepare(request)
             prepared = True
             self._live_sockets[asyncio.current_task()] = socket
-            if not self._authenticated(request):
+            if not await self._authenticated(request):
                 await socket.close(code=4003, message=b"plugin credential revoked")
                 return socket
             await socket.send_json(
@@ -841,7 +865,7 @@ class PluginApiServer:
                     close_reason = "invalid_frame_size"
                     await socket.close(code=1007, message=b"invalid PCM frame size")
                     break
-                if not self._authenticated(request):
+                if not await self._authenticated(request):
                     close_reason = "credential_revoked"
                     await socket.close(code=4003, message=b"plugin credential revoked")
                     break
@@ -861,7 +885,7 @@ class PluginApiServer:
                             message=b"camera speaker activation failed",
                         )
                         break
-                    if not self._authenticated(request):
+                    if not await self._authenticated(request):
                         close_reason = "credential_revoked"
                         await socket.close(code=4003, message=b"plugin credential revoked")
                         break
@@ -872,7 +896,7 @@ class PluginApiServer:
                 now = time.monotonic()
                 if now < next_renewal:
                     continue
-                if not self._authenticated(request):
+                if not await self._authenticated(request):
                     close_reason = "credential_revoked"
                     await socket.close(code=4003, message=b"plugin credential revoked")
                     break

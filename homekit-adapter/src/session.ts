@@ -10,6 +10,7 @@ import {
 /** An ordinary source/permission refresh cannot revoke unrelated accessories. */
 export class PolicyUnavailableError extends ProtocolError {}
 export const POLICY_REFRESH_TIMEOUT_MS = 5_000;
+type RecordingTiming = {requested_at_ms: number; motion_at_ms: number | null};
 export const MAX_SESSION_REQUESTS = 16;
 export const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_SNAPSHOT_REQUESTS = 2;
@@ -21,6 +22,11 @@ const SNAPSHOT_REJECTION_CODES = new Set([
   "stale-scope", "policy-denied", "conflict", "not-ready", "invalid-request", "source-failed",
 ]);
 const MAX_LIVE_SESSIONS = 8;
+// Leave room in the 32-write channel for notices and transfer fences during
+// mass retirement. The queue is bounded by one stop per owned resource.
+const MAX_CLEANUP_REQUESTS = 8;
+const MAX_QUEUED_STOPS = MAX_INVENTORY_DEVICES + MAX_LIVE_SESSIONS + 1;
+const MAX_LATE_REPLIES = MAX_INVENTORY_DEVICES + MAX_SESSION_REQUESTS;
 const RECORDING_CLEANUP_MS = 60_000;
 export const RECORDING_LIFETIME_MS = 180_000;
 
@@ -105,6 +111,9 @@ const sameScope = (left: MediaScope, right: MediaScope): boolean =>
 /** Private camera delegates only. No HAP accessory, storage or network publication is created. */
 export class AdapterSession {
   private readonly pending = new Map<string, Pending>();
+  private readonly cleanup = new Map<string, Pending>();
+  private readonly queuedStops = new Map<string, Pending>();
+  private readonly late = new Map<string, Pick<Pending, "request" | "timer" | "observe">>();
   private readonly entries = new Map<string, CameraEntry>();
   private readonly live = new Map<string, Resource>();
   private readonly speakers = new Map<string, Resource>();
@@ -138,7 +147,8 @@ export class AdapterSession {
   }
 
   get isClosed(): boolean { return this.closed; }
-  get pendingRequests(): number { return this.pending.size; }
+  get pendingRequests(): number { return this.pending.size + this.cleanup.size + this.queuedStops.size; }
+  get lateReplies(): number { return this.late.size; }
   get activeRecordings(): number {return [...this.recordings.values()].filter(job=>!job.finished&&(!job.retired||!job.cleanupProven)).length;}
   get inventoryComplete(): boolean { return this.complete; }
   get inventoryRevision(): number { return this.revision; }
@@ -157,7 +167,8 @@ export class AdapterSession {
   async receive(value: Envelope): Promise<boolean> {
     if (this.closed) return false;
     const message = validateDirection(value, "python");
-    const pending = this.pending.get(message.request_id);
+    const active = this.pending.get(message.request_id) ?? this.cleanup.get(message.request_id);
+    const pending = active ?? this.late.get(message.request_id);
     if (message.boot_id !== this.bootId) {
       if (pending) this.fail(new ProtocolError("invalid-reply-correlation"));
       return false;
@@ -199,7 +210,7 @@ export class AdapterSession {
       // A correlated negative inventory reply carries no authority or arbitrary error text.
       if (pending.request.kind !== "inventory_request") throw this.fail(new ProtocolError("unexpected-error-reply"));
       this.retirePending(message.request_id);
-      pending.reject(new ProtocolError("inventory-unavailable"));
+      active?.reject(new ProtocolError("inventory-unavailable"));
       return true;
     }
     try {
@@ -209,7 +220,7 @@ export class AdapterSession {
       throw this.fail(error instanceof ProtocolError ? error : new ProtocolError("invalid-reply"));
     }
     this.retirePending(message.request_id);
-    pending.resolve(message);
+    active?.resolve(message);
     return true;
   }
 
@@ -225,6 +236,7 @@ export class AdapterSession {
         catch (error) {
           if (epoch !== this.noticeEpoch && this.account !== null) { this.refreshAgain = true; continue; }
           this.complete = false;
+          for (const entry of this.entries.values()) this.retireCamera(entry.camera.scope);
           throw error;
         }
       }
@@ -263,14 +275,12 @@ export class AdapterSession {
             policy: unchanged ? old.policy : null});
         }
         this.revision = revision; this.complete = complete === true;
-        if (this.complete) for (const [id, video] of this.videos) {
-          const current = this.entries.get(video.scope.camera_id);
-          if (!current || !sameScope(current.camera.scope, video.scope)) this.retireVideo(id, video);
+        for (const [id, old] of previous) {
+          const current = this.entries.get(id);
+          if (!this.complete || !current || !sameScope(current.camera.scope, old.camera.scope))
+            this.retireCamera(old.camera.scope);
         }
-        if (this.complete) for(const [id,job] of this.recordings) {
-          const current=this.entries.get(job.scope.camera_id);
-          if(!current||!sameScope(current.camera.scope,job.scope))void this.stopRecording(id).catch(()=>{});
-        }
+        this.dispatchSnapshots();
         this.options.onInventory?.();
         return;
       }
@@ -285,36 +295,68 @@ export class AdapterSession {
   private request(kind: Kind, payload: JsonObject, observe?: Pending["observe"], timeout = this.timeout): Promise<Envelope> {
     if (this.closed) return Promise.reject(new ProtocolError("session-closed"));
     if (!REPLY_KINDS[kind]) return Promise.reject(new ProtocolError("request-not-supported"));
-    if (this.pending.size >= this.maximumPending) return Promise.reject(new ProtocolError("request-capacity"));
+    const stop = kind === "video_stop" || kind === "lease_stop" || kind === "recording_stop" ||
+      (kind === "talkback_request" && payload.action === "stop");
+    const retain = kind === "snapshot_request" || kind === "recording_next" || kind === "recording_open";
+    if (stop ? this.queuedStops.size >= MAX_QUEUED_STOPS :
+      this.pending.size + this.queuedStops.size >= this.maximumPending ||
+      (retain && this.late.size + this.pending.size >= MAX_LATE_REPLIES))
+      return Promise.reject(new ProtocolError("request-capacity"));
     const message = structuredClone(validateDirection({v: 1, kind, boot_id: this.bootId, request_id: randomUUID(), payload}, "hap"));
     return new Promise<Envelope>((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (kind === "snapshot_request" || kind === "recording_next" || kind === "recording_open") {
-          // A cancelled image can still have a READY already queued by the
-          // parent. Keep only this bounded correlation for cleanup admission.
-          item.timer = setTimeout(() => this.retirePending(message.request_id), 60_000); item.timer.unref();
-        } else this.retirePending(message.request_id);
+        if (retain) this.retainLate(message.request_id, item);
+        else this.retirePending(message.request_id);
         reject(new ProtocolError("request-timeout"));
       }, timeout);
       const item: Pending = {request: message, timer, resolve, reject};
       if (observe) item.observe = observe;
-      this.pending.set(message.request_id, item);
-      void this.options.send(structuredClone(message)).catch(() => {
-        if (this.pending.get(message.request_id) !== item) return;
-        this.retirePending(message.request_id); reject(new ProtocolError("control-send-failed"));
-      });
+      if (stop && this.cleanup.size >= MAX_CLEANUP_REQUESTS) this.queuedStops.set(message.request_id, item);
+      else this.dispatchRequest(stop ? this.cleanup : this.pending, item);
     });
   }
+  private dispatchRequest(lane: Map<string, Pending>, item: Pending): void {
+    const id = item.request.request_id;
+    lane.set(id, item);
+    void this.options.send(structuredClone(item.request)).catch(() => {
+      if (lane.get(id) !== item) return;
+      this.retirePending(id); item.reject(new ProtocolError("control-send-failed"));
+    });
+  }
+  private retainLate(id: string, item: Pending): void {
+    // A retired pull may still receive an exact late READY/OPEN. Retain no
+    // promise or resolver, and never charge that receipt to active work.
+    if (!this.pending.delete(id)) return;
+    clearTimeout(item.timer);
+    const timer = setTimeout(() => this.retirePending(id), RECORDING_CLEANUP_MS);
+    timer.unref();
+    this.late.set(id, {request: item.request, timer, ...(item.observe ? {observe: item.observe} : {})});
+  }
   private retirePending(id: string): void {
-    const item = this.pending.get(id);
+    const item = this.pending.get(id) ?? this.cleanup.get(id) ?? this.queuedStops.get(id) ?? this.late.get(id);
     if (item) clearTimeout(item.timer);
-    this.pending.delete(id);
+    this.pending.delete(id); this.late.delete(id); this.queuedStops.delete(id);
+    if (this.cleanup.delete(id) && !this.closed) {
+      const next = this.queuedStops.values().next().value;
+      if (next) {
+        this.queuedStops.delete(next.request.request_id);
+        this.dispatchRequest(this.cleanup, next);
+      }
+    }
   }
   private entry(cameraId: string, identity: string, permission?: keyof CameraPolicy): CameraEntry {
     const entry = this.entries.get(cameraId);
     if (this.closed || this.quiesced || !this.complete || !entry || sourceKey(entry.camera.scope) !== identity) throw new ProtocolError("stale-camera");
     if (permission && (!entry.synchronized || !entry.policy?.synchronized || !entry.policy[permission])) throw new ProtocolError("policy-denied");
     return entry;
+  }
+  // Only already admitted transfers may buffer bytes during a same-account
+  // refresh. Admission and delivery still require a complete, matching view.
+  private canBuffer(scope: MediaScope, permission: keyof CameraPolicy): boolean {
+    const entry = this.entries.get(scope.camera_id);
+    return !this.closed && !this.quiesced && (this.complete || this.refreshing !== null) &&
+      sameAccount(scope, this.account) && !!entry?.synchronized && sameScope(entry.camera.scope, scope) &&
+      !!entry.policy?.synchronized && entry.policy[permission];
   }
   cameraInfo(cameraId: string, identity: string): NativeCamera { return structuredClone(this.entry(cameraId, identity).camera); }
   async currentCameraInfo(cameraId: string, identity: string): Promise<NativeCamera> {
@@ -411,7 +453,10 @@ export class AdapterSession {
     const entry = this.entry(cameraId, identity);
     validateDirection({v: 1, kind: "audio_settings_update", boot_id: this.bootId, request_id: randomUUID(),
       payload: {scope, expected_revision: expectedRevision, settings}}, "hap");
-    entry.synchronized = false; entry.policy = null; this.retireCamera(scope);
+    if ((entry.policy?.live_audio && (settings.microphone_muted || settings.microphone_volume === 0)) ||
+        (entry.policy?.talkback && (settings.speaker_muted || settings.speaker_volume === 0))) {
+      entry.synchronized = false; entry.policy = null; this.retireCamera(scope);
+    }
     const reply = await this.request("audio_settings_update", {scope, expected_revision: expectedRevision, settings});
     await this.settleInventory(this.refresh()); this.entry(cameraId, identity);
     if (reply.payload.accepted !== true || reply.payload.code !== "ok") throw new ProtocolError("audio-settings-rejected");
@@ -437,7 +482,8 @@ export class AdapterSession {
     return reply.payload;
   }
 
-  async openRecording(scope: MediaScope, configuration: RecordingConfiguration, signal?: AbortSignal): Promise<NativeRecording> {
+  async openRecording(scope: MediaScope, configuration: RecordingConfiguration, signal?: AbortSignal,
+    timing?: RecordingTiming): Promise<NativeRecording> {
     const current = this.entry(scope.camera_id, sourceKey(scope), "recording");
     if (!sameScope(current.camera.scope, scope))
       throw new ProtocolError("recording-retired");
@@ -450,7 +496,8 @@ export class AdapterSession {
     if (this.recordings.size >= MAX_INVENTORY_DEVICES ||
       [...this.recordings.values()].some(job => !job.finished && (!job.retired || !job.cleanupProven) && sameScope(job.scope, scope)))
       throw new ProtocolError("recording-capacity");
-    const jobId = randomUUID(), payload = { scope: { ...scope }, job_id: jobId, configuration: structuredClone(configuration) };
+    const jobId = randomUUID(), payload = { scope: { ...scope }, job_id: jobId, configuration: structuredClone(configuration),
+      ...(timing === undefined ? {} : {timing: {...timing}}) };
     validateDirection({ v: 1, kind: "recording_open", boot_id: this.bootId, request_id: randomUUID(), payload }, "hap");
     let reject!: (error: Error) => void;
     const failure = new Promise<never>((_, no) => { reject = no; });
@@ -465,6 +512,7 @@ export class AdapterSession {
     }
     try {
       const reply = await Promise.race([this.request("recording_open", payload), failure]);
+      if (!this.complete && this.refreshing) await Promise.race([this.settleInventory(this.refreshing), failure]);
       this.recording(jobId);
       if (reply.payload.status !== "accepted" || reply.payload.code !== "ok")
         throw new ProtocolError("recording-open-rejected");
@@ -495,6 +543,9 @@ export class AdapterSession {
     }
   }
   async nextRecording(id: string, signal?: AbortSignal): Promise<NativeRecordingPacket | null> {
+    const existing = this.recordings.get(id);
+    if (!this.complete && this.refreshing && existing && !existing.retired)
+      await Promise.race([this.settleInventory(this.refreshing), existing.failure]);
     const job = this.recording(id);
     if (signal?.aborted) {
       await this.stopRecording(id);
@@ -525,6 +576,7 @@ export class AdapterSession {
     }).catch(error => pull.reject(error as Error));
     try {
       const packet = await result;
+      if (!this.complete && this.refreshing) await Promise.race([this.settleInventory(this.refreshing), job.failure]);
       this.recording(id);
       if (signal?.aborted)
         throw new ProtocolError("recording-cancelled");
@@ -551,7 +603,8 @@ export class AdapterSession {
     if (typeof payload.is_last === "boolean") pull.isLast = payload.is_last;
     pull.totalBytes = payload.total_bytes as number;
     pull.durationMs = payload.duration_ms as number;
-    const valid = (): boolean => !job.retired && job.pull === pull && this.recordingCurrent(id);
+    const valid = (): boolean => !job.retired && job.pull === pull && this.recordings.get(id) === job &&
+      this.canBuffer(job.scope, "recording") && (job.configuration.audio === null || this.canBuffer(job.scope, "recording_audio"));
     if (!valid() && !job.retired)
       this.retireRecording(id, job, new ProtocolError("recording-retired"));
     const receiver = this.options.bulk.authorizeReceive({ scope: job.scope, operationId: id, transferId: pull.transferId,
@@ -591,10 +644,8 @@ export class AdapterSession {
     for (const [requestId, pending] of this.pending)
       if (pending.request.payload.job_id === id &&
         (pending.request.kind === "recording_open" || pending.request.kind === "recording_next")) {
-        clearTimeout(pending.timer);
+        this.retainLate(requestId, pending);
         pending.reject(error);
-        pending.timer = setTimeout(() => this.retirePending(requestId), RECORDING_CLEANUP_MS);
-        pending.timer.unref();
       }
     if (job.signal && job.abort)
       job.signal.removeEventListener("abort", job.abort);
@@ -657,6 +708,7 @@ export class AdapterSession {
     this.videos.set(sessionId, resource);
     try {
       const reply = await this.request("video_prepare", {scope, session_id: sessionId, ...options});
+      if (!this.complete && this.refreshing) await this.settleInventory(this.refreshing);
       this.video(sessionId);
       if (reply.payload.status !== "accepted" || reply.payload.code !== "ok") throw new ProtocolError("video-prepare-rejected");
       const endpoint = structuredClone(reply.payload.endpoint as VideoEndpoint);
@@ -678,9 +730,11 @@ export class AdapterSession {
     return resource;
   }
   async startVideo(sessionId: string, config: VideoConfiguration, reconfigure = false, audio: AudioConfiguration | null = null): Promise<void> {
+    if (!this.complete && this.refreshing) await this.settleInventory(this.refreshing);
     const resource = this.video(sessionId);
     const reply = await this.request(reconfigure ? "video_reconfigure" : "video_start", {scope: resource.scope, session_id: sessionId, config,
       ...(reconfigure ? {} : {audio_config: audio})});
+    if (!this.complete && this.refreshing) await this.settleInventory(this.refreshing);
     this.video(sessionId);
     if (reply.payload.status !== "accepted" || reply.payload.code !== "ok") throw new ProtocolError("video-configuration-rejected");
   }
@@ -775,7 +829,9 @@ export class AdapterSession {
     this.dispatchSnapshots();
     try {
       const bytes = await result;
-      if (signal?.aborted || job.cancelled || !sameScope(this.entry(cameraId, identity, "snapshots").camera.scope, scope)) throw new ProtocolError("resource-retired");
+      if (!this.complete && this.refreshing) await this.settleInventory(this.refreshing);
+      if (signal?.aborted || job.cancelled || performance.now() >= deadline ||
+          !sameScope(this.entry(cameraId, identity, "snapshots").camera.scope, scope)) throw new ProtocolError("resource-retired");
       return bytes;
     } catch (error) {this.cancelSnapshot(jobId, "snapshot-cancelled"); throw error;}
     finally {
@@ -801,11 +857,12 @@ export class AdapterSession {
           job.reject(error as Error); this.finishSnapshot(id, job); continue;
         }
         job.dispatched = true; active++;
-        // Keep the owned RPC correlation and active slot after cancellation.
+        // Keep the owned RPC correlation and snapshot slot after cancellation.
         // Its exact late READY/OPEN may drain, but never deliver to the caller.
         const request = this.request("snapshot_request", {scope: job.scope, job_id: id,
           width: job.width, height: job.height, reason: job.reason}, message => {
           if (message.payload.status === "ready" && message.payload.code === "ok") job.transferId = message.payload.transfer_id as string;
+          else if (job.cancelled) this.finishSnapshot(id, job);
         }, Math.min(remaining, SNAPSHOT_REPLY_TIMEOUT_MS));
         void request.then(reply => {
           if (reply.payload.status !== "ready" || reply.payload.code !== "ok") {
@@ -835,11 +892,7 @@ export class AdapterSession {
         !sameScope(job.scope, payload.scope as MediaScope) || !this.options.bulk ||
         (payload.total_bytes as number) > BULK_LIMITS.snapshot) throw this.fail(new ProtocolError("unsolicited-transfer"));
     const chunks: Buffer[] = []; let length = 0;
-    const valid = (): boolean => {
-      try {return !job.cancelled && this.snapshots.get(id) === job &&
-        sameScope(this.entry(job.scope.camera_id, sourceKey(job.scope), "snapshots").camera.scope, job.scope);}
-      catch {return false;}
-    };
+    const valid = (): boolean => !job.cancelled && this.snapshots.get(id) === job && this.canBuffer(job.scope, "snapshots");
     if (!valid() && !job.cancelled) this.cancelSnapshot(id, "resource-retired");
     // A cancelled late OPEN is admitted only as the exact previously owned
     // READY transfer, immediately fenced before OPEN handling grants credits.
@@ -863,6 +916,12 @@ export class AdapterSession {
     if (!job || job.cancelled) return;
     job.cancelled = true; clearTimeout(job.timer); job.reject(new ProtocolError(code));
     if (!job.dispatched) {this.finishSnapshot(id, job); return;}
+    for (const [requestId, item] of this.pending) {
+      if (item.request.kind === "snapshot_request" && item.request.payload.job_id === id) {
+        this.retainLate(requestId, item);
+        item.reject(new ProtocolError(code));
+      }
+    }
     if (job.receiver) void job.receiver.cancel(code === "snapshot-timeout" ? "timeout" : "invalidated").catch(() => {});
     // A finite deny-only owner is retained for a ready reply/OPEN already in
     // flight. It cannot grant credits or accept a different transfer identity.
@@ -907,22 +966,26 @@ export class AdapterSession {
     if (this.closed) return;
     await this.options.send(validateDirection({v: 1, kind, boot_id: this.bootId, request_id: randomUUID(), payload}, "hap"));
   }
-  private retireCamera(scope: MediaScope, includeVideos = true): void {
-    if (includeVideos) for (const [id, video] of this.videos) if (sourceKey(video.scope) === sourceKey(scope)) this.retireVideo(id, video);
+  private retireCamera(scope: MediaScope, leasesOnly = false): void {
     for (const [id, resource] of this.live) if (sourceKey(resource.scope) === sourceKey(scope)) {
       this.live.delete(id); void this.request("lease_stop", {scope: resource.scope, session_id: id}).catch(() => {});
     }
     for (const [id, resource] of this.speakers) if (sourceKey(resource.scope) === sourceKey(scope)) {
       this.speakers.delete(id); void this.request("talkback_request", {scope: resource.scope, session_id: id, action: "stop"}).catch(() => {});
     }
+    if (leasesOnly) return;
+    for (const [id, video] of this.videos) if (!video.retired && sourceKey(video.scope) === sourceKey(scope)) this.retireVideo(id, video);
     for (const [id, job] of this.snapshots) if (sourceKey(job.scope) === sourceKey(scope)) this.cancelSnapshot(id, "resource-retired");
     for(const [id,job] of this.recordings)if(sourceKey(job.scope)===sourceKey(scope))void this.stopRecording(id).catch(()=>{});
   }
   private invalidate(): void {
     this.complete = false;
     this.options.onInvalidate?.();
-    for (const [id, video] of this.videos) if (!sameAccount(video.scope, this.account)) this.retireVideo(id, video);
-    for (const entry of this.entries.values()) this.retireCamera(entry.camera.scope, false);
+    for (const [id, entry] of this.entries) {
+      const same = sameAccount(entry.camera.scope, this.account);
+      this.retireCamera(entry.camera.scope, same);
+      if (!same) this.entries.delete(id);
+    }
   }
   private fail(error: ProtocolError): ProtocolError {
     if (!this.closed) { this.close(); this.options.onFailure?.(error); }
@@ -932,8 +995,12 @@ export class AdapterSession {
     if (this.closed) return;
     this.closed = true; this.complete = false; this.noticeEpoch += 1;
     this.options.onInvalidate?.();
-    for (const item of this.pending.values()) { clearTimeout(item.timer); item.reject(new ProtocolError("session-closed")); }
-    this.pending.clear();
+    for (const lane of [this.pending, this.cleanup, this.queuedStops]) {
+      for (const item of lane.values()) { clearTimeout(item.timer); item.reject(new ProtocolError("session-closed")); }
+      lane.clear();
+    }
+    for (const item of this.late.values()) clearTimeout(item.timer);
+    this.late.clear();
     for (const video of this.videos.values()) { video.retired = true; video.ended(); }
     this.videos.clear(); this.policySynchronization.clear();
     for (const [id] of this.snapshots) this.cancelSnapshot(id, "session-closed");
@@ -958,8 +1025,8 @@ export class CameraDelegate {
     const current = await this.session.currentCameraInfo(this.cameraId, this.identity);
     return (await this.session.updateRecordingSettings(current.scope, expectedRevision, active, audioActive, configuration)).revision as number;
   }
-  openRecording(configuration: RecordingConfiguration, signal?: AbortSignal): Promise<NativeRecording> {
-    return this.session.openRecording(this.info.scope, configuration, signal);
+  openRecording(configuration: RecordingConfiguration, signal?: AbortSignal, timing?: RecordingTiming): Promise<NativeRecording> {
+    return this.session.openRecording(this.info.scope, configuration, signal, timing);
   }
   prepareVideo(sessionId: string, options: VideoPrepare, ended: () => void): Promise<VideoDelegate> {
     return this.session.prepareVideo(this.cameraId, this.identity, sessionId, options, ended);

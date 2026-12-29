@@ -29,11 +29,15 @@ def test_managed_cli_and_service_refuse_before_gi_or_saved_configuration(tmp_pat
 
     monkeypatch.setattr(release_execution, "managed_context", lambda: object())
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
-    arguments = build_parser().parse_args(["daemon"])
+    arguments = build_parser().parse_args(["daemon", "--mode", "compatibility"])
     with pytest.raises(ConfigurationError, match="Managed releases support"):
         _configuration_from_args(paths, arguments)
     with pytest.raises(ConfigurationError, match="Managed releases support"):
-        HaloService(paths, rtsp_host="127.0.0.1")
+        HaloService(
+            paths,
+            configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
+            rtsp_host="127.0.0.1",
+        )
     assert not paths.configuration_file.exists() and not paths.runtime_directory.exists()
 
 

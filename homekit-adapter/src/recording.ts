@@ -18,6 +18,7 @@ interface OwnedRecording {
 }
 export interface RecordingDelegateOptions {
   active: () => boolean;
+  motionAppliedAtMs?: () => number | null;
   policy: () => CameraPolicy;
   closeTransport: () => Promise<void>;
   failure: () => void;
@@ -227,6 +228,10 @@ export class HapRecordingDelegate implements CameraRecordingDelegate {
         job.native !== null && !job.native.isCurrent()) throw new ProtocolError("recording-retired");
   }
   async *handleRecordingStreamRequest(streamId: number, signal?: AbortSignal): AsyncGenerator<RecordingPacket> {
+    // Freeze both times before waiting for policy synchronization. Python and
+    // this process use the same Linux monotonic clock for event lifetimes.
+    const timing = {requested_at_ms: Number(process.hrtime.bigint() / 1_000_000n),
+      motion_at_ms: this.options.motionAppliedAtMs?.() ?? null};
     // A numerical stream ID has meaning only on its HDS connection. The approved
     // transport supplies the unique signal which owns all local cancellation.
     if (!Number.isSafeInteger(streamId) || streamId < 0 || !(signal instanceof AbortSignal) || signal.aborted || this.job) {
@@ -246,7 +251,7 @@ export class HapRecordingDelegate implements CameraRecordingDelegate {
     if (signal.aborted) closed();
     try {
       await this.synchronizePolicy(abort.signal); this.assertCurrent(job);
-      job.opening = this.native.openRecording(configuration, abort.signal);
+      job.opening = this.native.openRecording(configuration, abort.signal, timing);
       job.native = await job.opening; this.assertCurrent(job);
       const receipt = this.receipt = {id: streamId, source: job.native, signal, terminal: false as boolean};
       let packet = await job.native.next(abort.signal); this.assertCurrent(job);

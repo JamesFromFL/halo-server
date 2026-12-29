@@ -18,7 +18,13 @@ from ring_doorbell import AuthenticationError, Requires2FAError
 
 from halo_server import __version__
 from halo_server.account_scope import AccountScope, valid_profile_id
-from halo_server.api.admin import AdminProtocolError, AdminServer
+from halo_server.api.admin import (
+    MAX_CONNECTIONS,
+    SIREN_STOP_RESERVE,
+    AdminProtocolError,
+    AdminServer,
+    is_siren_stop,
+)
 from halo_server.api.events import EventJournal, EventJournalError
 from halo_server.api.plugin import (
     CAMERA_CONTROL_TIMEOUT_SECONDS,
@@ -38,7 +44,10 @@ from halo_server.camera_privacy import (
 from halo_server.configuration import ServerConfiguration
 from halo_server.homekit.bridge import HomeKitBridge
 from halo_server.homekit.controller import HomeKitController
-from halo_server.homekit.controls import CONTROL_STATE_TTL, observed_controls
+from halo_server.homekit.controls import (
+    CONTROL_STATE_TTL,
+    observed_control_values,
+)
 from halo_server.homekit.models import HomeKitOperationError
 from halo_server.homekit.power import mains_confirmed, recording_supported
 from halo_server.homekit.recording_settings import (
@@ -77,6 +86,7 @@ from halo_server.ring.events import (
     NormalizedRingEvent,
     RingEventType,
 )
+from halo_server.ring.inventory import unique_device
 from halo_server.ring.lighting import LightingRetiredError, client_lighting
 
 _log = logging.getLogger(__name__)
@@ -94,6 +104,17 @@ SIREN_ON_DURATION_SECONDS = 30
 RING_CONTROL_TIMEOUT_SECONDS = CAMERA_CONTROL_TIMEOUT_SECONDS - 1.0
 CONTROL_CONFIRMATION_TIMEOUT_SECONDS = 3.0
 CAMERA_LIGHT_PENDING_LIMIT = 64
+
+
+class _CameraSiren:
+    """Stop invalidates queued starts. An admitted SDK write still runs in order."""
+
+    def __init__(self, epoch):
+        self.epoch = epoch
+        self.lock = asyncio.Lock()
+        self.setter_lock = asyncio.Lock()
+        self.read_after = 0.0
+        self.generation = 0
 
 
 class _CameraLightHandoff:
@@ -248,7 +269,12 @@ class HaloService:
         self._media_session_factory = media_session_factory
         # Shared across camera replacement, viewer churn and adapter restarts.
         self._source_budget = SourceBudget()
-        self._plugin_tokens = plugin_token_store or PluginTokenStore(paths.integration_directory)
+        self._plugin_tokens = plugin_token_store
+        if self._plugin_tokens is None and plugin_host is not None:
+            self._plugin_tokens = PluginTokenStore(paths.integration_directory)
+        self._plugin_store_lock = asyncio.Lock()
+        self._plugin_clients = ()
+        self._plugin_error = None
         self._plugin_events = event_journal or EventJournal()
         if rtsp_host is not None and rtsp_gateway_factory is None:
             from halo_server.media.rtsp import RtspMediaGateway
@@ -281,11 +307,12 @@ class HaloService:
             if plugin_host is not None
             else None
         )
-        self._admin = AdminServer(paths.admin_socket, self.handle_admin)
+        self._admin = AdminServer(paths.admin_socket, self.handle_admin, reserve_siren_stops=True)
         self._session_change_lock = asyncio.Lock()
         self._camera_media_locks: dict[str, asyncio.Lock] = {}
         self._camera_control_locks: dict[str, asyncio.Lock] = {}
         self._camera_light_pending = 0
+        self._camera_sirens: dict[str, _CameraSiren] = {}
         self._media_epoch = 0
         self._control_observations = None
         self._control_lighting_revision = None
@@ -727,13 +754,18 @@ class HaloService:
             raise AdminProtocolError("service_stopping", "Halo Server is stopping")
         if method not in OWNER_ACTIONS:
             return await self._dispatch_admin(method, params)
-        if len(self._owner_tasks) >= 16:
+        stop = method == "camera_control" and is_siren_stop(params)
+        if len(self._owner_tasks) >= MAX_CONNECTIONS + (SIREN_STOP_RESERVE if stop else 0):
             raise AdminProtocolError("busy", "Owner operations are at capacity")
         scope = self._current_account_scope()
         target = params.get("camera_id")
-        inventory = self._owner_admin.control_backend.inventory()
+        device_id = None
+        if method.startswith("devices_"):
+            device_id = self._device_monitor.activity_target(params)
+            target = None
         if not isinstance(target, str) or not any(
-            camera.scope.camera_id == target for camera in inventory.cameras
+            camera.scope.camera_id == target
+            for camera in self._owner_admin.control_backend.inventory().cameras
         ):
             target = None
 
@@ -776,6 +808,7 @@ class HaloService:
                     method,
                     outcome,
                     camera_id=target,
+                    device_id=device_id,
                     expected_scope=self._current_account_scope()
                     if method in {"login", "logout"}
                     else scope,
@@ -799,6 +832,8 @@ class HaloService:
             return await self._owner_admin.handle(method, params)
         if method == "status":
             _require_only(params, set())
+            if self._plugin_tokens is not None:
+                await self._refresh_plugin_clients()
             return self.status()
         if method == "login":
             _require_only(params, {"email", "password", "otp_code", "expected_epoch"})
@@ -825,6 +860,7 @@ class HaloService:
             return await self._revoke_plugin(_required_string(params, "client_id", max_length=32))
         if method == "plugin_list":
             _require_only(params, set())
+            await self._refresh_plugin_clients()
             return self._plugin_status()
         if method in {
             "homekit_recording_list",
@@ -1156,14 +1192,26 @@ class HaloService:
             "recent_actions": list(self._recent_actions)[-25:] if authority_current else [],
         }
 
+    async def _plugin_store(self):
+        # Direct HomeKit start and status do not depend on the optional
+        # integration store. Explicit plugin administration can still open it.
+        async with self._plugin_store_lock:
+            if self._plugin_tokens is None:
+                self._plugin_tokens = await owned_thread(
+                    PluginTokenStore, self.paths.integration_directory
+                )
+            return self._plugin_tokens
+
     async def _pair_plugin(self, label: str) -> dict[str, Any]:
         try:
-            issued = await asyncio.to_thread(self._plugin_tokens.create, label)
+            tokens = await self._plugin_store()
+            issued = await asyncio.to_thread(tokens.create, label)
         except (PluginTokenStoreError, ValueError) as exc:
             raise AdminProtocolError(
                 "plugin_pairing_failed",
                 "Plugin credentials could not be created safely",
             ) from exc
+        await self._refresh_plugin_clients()
         return {
             "client": issued.identity.as_dict(),
             "token": issued.token,
@@ -1171,7 +1219,8 @@ class HaloService:
 
     async def _revoke_plugin(self, client_id: str) -> dict[str, Any]:
         try:
-            revoked = await asyncio.to_thread(self._plugin_tokens.revoke, client_id)
+            tokens = await self._plugin_store()
+            revoked = await asyncio.to_thread(tokens.revoke, client_id)
         except (PluginTokenStoreError, ValueError) as exc:
             raise AdminProtocolError(
                 "plugin_revocation_failed",
@@ -1190,24 +1239,30 @@ class HaloService:
                     "Plugin media credentials could not be revoked safely; "
                     "the media gateway was stopped",
                 ) from exc
+        await self._refresh_plugin_clients()
         return {
             "client_id": client_id,
             "revoked": revoked,
         }
 
-    def _plugin_status(self) -> dict[str, Any]:
+    async def _refresh_plugin_clients(self):
         try:
-            clients = [identity.as_dict() for identity in self._plugin_tokens.list_identities()]
-            error = None
+            tokens = await self._plugin_store()
+            self._plugin_clients = tuple(await owned_thread(tokens.list_identities))
+            self._plugin_error = None
         except PluginTokenStoreError:
-            clients = []
-            error = "Plugin credentials could not be read safely"
+            self._plugin_clients = ()
+            self._plugin_error = "Plugin credentials could not be read safely"
+
+    def _plugin_status(self) -> dict[str, Any]:
+        # Device and intercom requests use status() on the event loop. Client
+        # summaries are for display only, never for admission or revocation.
         return {
             "protocol_version": PLUGIN_PROTOCOL_VERSION,
             "event_epoch": self._plugin_events.epoch,
             "latest_event_sequence": self._plugin_events.latest_sequence,
-            "clients": clients,
-            "error": error,
+            "clients": [identity.as_dict() for identity in self._plugin_clients],
+            "error": self._plugin_error,
             "api": {
                 "enabled": self._plugin_api is not None,
                 "host": self._plugin_api.host if self._plugin_api is not None else None,
@@ -1538,14 +1593,6 @@ class HaloService:
         if eligible and not remaining:
             self._expired_events += 1
             return
-        if eligible and not event.is_update:
-            self._owner_activity.record(
-                "event",
-                str(event.type),
-                "received",
-                camera_id=event.camera_id,
-                expected_scope=self._current_account_scope(),
-            )
         self._recent_events.append(
             {
                 "event_id": event.event_id,
@@ -1588,6 +1635,15 @@ class HaloService:
             self._event_counts["update" if event.is_update else "duplicate"] += 1
             return
         self._event_counts["distinct"] += 1
+        # Recording grants ignore older triggers. Activity still represents
+        # every distinct physical event accepted by the coordinator.
+        self._owner_activity.record(
+            "event",
+            str(event.type),
+            "received",
+            camera_id=event.camera_id,
+            expected_scope=self._current_account_scope(),
+        )
         if self._homekit_bridge is not None and self._account_authority_current():
             if not actions:
                 # A retrigger extends the source expiry even without a new edge.
@@ -1599,12 +1655,17 @@ class HaloService:
                 self._event_counts["recording_too_late" if expires <= now else "out_of_order"] += 1
             elif expires > now:
                 offered = self._homekit_bridge.offer_recording(
-                    event.camera_id, started_at=trigger_at, expires=expires
+                    event.camera_id,
+                    started_at=trigger_at,
+                    expires=expires,
+                    received_at=event.received_at,
                 )
                 self._event_counts["recording_offered" if offered else "recording_not_armed"] += 1
             else:
                 self._event_counts["recording_too_late"] += 1
-                self._homekit_bridge.expired_trigger(event.camera_id)
+                self._homekit_bridge.expired_trigger(
+                    event.camera_id, started_at=trigger_at, received_at=event.received_at
+                )
 
     def _timer_stopped(self, task: asyncio.Task) -> None:
         if task is self._tick_task and not self._stop_requested.is_set():
@@ -2057,14 +2118,7 @@ class HaloService:
         client = self._media_client
         if client is None or not self._account_authority_current():
             return None
-        return next(
-            (
-                candidate
-                for candidate in client.all_devices
-                if str(getattr(candidate, "id", "")) == camera_id
-            ),
-            None,
-        )
+        return unique_device(client, camera_id)
 
     async def _drain_media_tasks(self) -> None:
         while self._media_tasks:
@@ -2426,11 +2480,13 @@ class HaloService:
                 rows,
             )
             self._control_lighting_revision = lighting_revision
+            window = getattr(client, "_last_device_read_window", None)
+            self._control_read_started = window[0] if window and window[1] == refreshed_at else None
         except Exception:
             self._control_observations = None
 
-    async def _refresh_light_control_observation(
-        self, camera_id, client, device, epoch, acknowledgement, deadline, admission
+    async def _refresh_control_observation(
+        self, camera_id, client, device, epoch, acknowledgement, deadline, admission, siren=None
     ):
         """Confirm an acknowledged write using one later GET, never another write.
 
@@ -2451,8 +2507,12 @@ class HaloService:
                 and self._account_authority_current()
                 and self._account_integrations_ready
                 and self._find_media_device(camera_id) is device
-                and has_ring_camera_capability(device, "light")
-                and reservation.observation_current(acknowledged_revision, camera_id)
+                and has_ring_camera_capability(device, "siren" if siren else "light")
+                and (
+                    siren.read_after == acknowledged_at
+                    if siren
+                    else reservation.observation_current(acknowledged_revision, camera_id)
+                )
                 and (admission is None or admission())
             )
 
@@ -2472,8 +2532,8 @@ class HaloService:
                 or not math.isfinite(receipt[0])
                 or not acknowledged_at <= began <= receipt[0] <= time.monotonic()
                 or type(receipt[1]) is not int
-                or receipt[1] < acknowledged_revision
-                or not reservation.observation_current(receipt[1], camera_id)
+                or (siren is None and receipt[1] < acknowledged_revision)
+                or (siren is None and not reservation.observation_current(receipt[1], camera_id))
             ):
                 return None
             return receipt, _camera_control_observations(tuple(devices))
@@ -2542,7 +2602,15 @@ class HaloService:
             )
             else None
         )
-        return light, row[2]
+        countdown = row[2]
+        siren = self._camera_sirens.get(camera_id)
+        if siren and siren.epoch == self._media_epoch and siren.read_after:
+            started = self._control_read_started
+            if started is None or started < siren.read_after:
+                return light, None
+        if countdown is None or (countdown > 0 and time.monotonic() - received_at >= countdown):
+            return light, None
+        return light, countdown > 0
 
     async def _set_plugin_camera_control(
         self,
@@ -2617,7 +2685,7 @@ class HaloService:
                             break
                         try:
                             available = await reservation.wait_available(
-                                deadline - time.monotonic()
+                                deadline - time.monotonic(), camera_id=camera_id
                             )
                         except LightingRetiredError as exc:
                             raise PluginCameraOperationError(
@@ -2667,16 +2735,39 @@ class HaloService:
     async def _set_camera_control_owned(
         self, camera_id, control, on, *, admission=None, lighting=None
     ) -> None:
-        async with (
-            contextlib.nullcontext()
-            if lighting is not None
-            else self._camera_control_lock(camera_id)
-        ):
+        siren = None
+        if control == "siren":
+            # Capture the target before queueing. A stale caller must not
+            # cancel an authorized start on a replacement camera.
+            _require_plugin_admission(admission)
+            owner, target = self._active_ring_camera(camera_id)
+            siren = self._camera_sirens.get(camera_id)
+            if siren is None or siren.epoch != self._media_epoch:
+                siren = self._camera_sirens[camera_id] = _CameraSiren(self._media_epoch)
+            if not on:
+                siren.generation += 1
+            generation = siren.generation
+
+        def superseded():
+            return siren is not None and on and generation != siren.generation
+
+        # Light requests already hold their own lock, including readback.
+        # Only an earlier siren write may delay the corresponding Stop.
+        async with siren.lock if siren is not None else contextlib.nullcontext():
             async with self._session_change_lock:
                 if lighting is not None:
                     _require_plugin_admission(lighting.current)
                 client, device = self._active_ring_camera(camera_id)
                 epoch = self._media_epoch
+                if siren is not None and (
+                    superseded()
+                    or owner is not client
+                    or target is not device
+                    or siren.epoch != epoch
+                ):
+                    raise PluginCameraOperationError(
+                        "control_superseded", "Siren request superseded before sending", status=409
+                    )
                 if control not in {"light", "siren"} or not has_ring_camera_capability(
                     device, control
                 ):
@@ -2697,6 +2788,15 @@ class HaloService:
                 _require_plugin_admission(admission)
 
                 async def guarded_control():
+                    if siren is None:
+                        return await send()
+                    # Cancelling a cross-thread future can release the daemon
+                    # lock before the SDK coroutine has finished unwinding.
+                    # Serialize actual setters on the Ring loop as well.
+                    async with siren.setter_lock:
+                        return await send()
+
+                async def send():
                     if lighting is not None:
                         lighting.started.set()
                     try:
@@ -2714,7 +2814,17 @@ class HaloService:
                                 )
                             )
                         )
-                        await setter(value)
+                        if superseded():
+                            raise PluginCameraOperationError(
+                                "control_superseded", "Siren start superseded by Stop", status=409
+                            )
+                        if siren is not None:
+                            siren.read_after = math.inf
+                        try:
+                            await setter(value)
+                        finally:
+                            if siren is not None:
+                                siren.read_after = time.monotonic()
                         # A GET begun during the setter must remain invalid
                         # even if it publishes after this acknowledgement.
                         acknowledged_revision = (
@@ -2722,12 +2832,19 @@ class HaloService:
                             if lighting is not None
                             else None
                         )
-                        return acknowledged_revision, time.monotonic()
+                        return (
+                            acknowledged_revision,
+                            siren.read_after if siren else time.monotonic(),
+                        )
                     finally:
                         if lighting is not None:
                             lighting.reservation.release(lighting.token)
 
                 try:
+                    if siren is not None:
+                        # Invalidate before submission, including a failed submission.
+                        # The actual SDK call fences all overlapping reads as well.
+                        siren.read_after = time.monotonic()
                     future = _submit_ring_coroutine(client, guarded_control())
                 except Exception as exc:
                     _log.exception(
@@ -2758,6 +2875,8 @@ class HaloService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if isinstance(exc, PluginCameraOperationError) and exc.code == "control_superseded":
+                    raise
                 _log.exception(
                     "Ring camera control failed camera_id=%s control=%s",
                     camera_id,
@@ -2770,22 +2889,22 @@ class HaloService:
                     "Ring camera control could not be completed",
                     status=502,
                 ) from exc
-            if control == "light":
-                await self._refresh_light_control_observation(
-                    camera_id, client, device, epoch, acknowledgement, deadline, admission
+        # A slow confirmation must never hold the setter lane against Stop.
+        await self._refresh_control_observation(
+            camera_id, client, device, epoch, acknowledgement, deadline, admission, siren
+        )
+        async with self._session_change_lock:
+            if (
+                epoch != self._media_epoch
+                or self._sessions.active_client is not client
+                or self._media_client is not client
+                or not self._account_integrations_ready
+            ):
+                raise PluginCameraOperationError(
+                    "ring_unavailable",
+                    "Ring camera operations are temporarily unavailable",
+                    status=503,
                 )
-            async with self._session_change_lock:
-                if (
-                    epoch != self._media_epoch
-                    or self._sessions.active_client is not client
-                    or self._media_client is not client
-                    or not self._account_integrations_ready
-                ):
-                    raise PluginCameraOperationError(
-                        "ring_unavailable",
-                        "Ring camera operations are temporarily unavailable",
-                        status=503,
-                    )
 
     async def _get_plugin_snapshot(
         self,
@@ -2886,14 +3005,7 @@ class HaloService:
                 "Ring camera operations are temporarily unavailable",
                 status=503,
             )
-        device = next(
-            (
-                candidate
-                for candidate in client.all_devices
-                if str(getattr(candidate, "id", "")) == camera_id
-            ),
-            None,
-        )
+        device = unique_device(client, camera_id)
         if device is None:
             raise PluginCameraOperationError(
                 "camera_unavailable",
@@ -2969,7 +3081,7 @@ def _camera_control_observations(devices):
         identifier = str(identifier).strip()
         if identifier in rows:
             duplicates.add(identifier)
-        rows[identifier] = (device, *observed_controls(device))
+        rows[identifier] = (device, *observed_control_values(device))
     return {key: row for key, row in rows.items() if key not in duplicates}
 
 

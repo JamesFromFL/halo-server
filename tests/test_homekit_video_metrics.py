@@ -300,6 +300,54 @@ async def test_failed_cleanup_stays_visible_until_retry_proves_retirement():
 
 
 @pytest.mark.asyncio
+async def test_automatic_retirement_releases_capture_before_retrying_only_failed_codec():
+    manager, controller, identity, _, receiver = await prepared()
+    session = manager._sessions[identity]
+    manager._reaper.cancel()
+    await asyncio.gather(manager._reaper, return_exceptions=True)
+    now = [manager._clock()]
+    manager._clock = lambda: now[0]
+    attempts = []
+
+    async def codec_close():
+        attempts.append("adapter")
+        if attempts.count("adapter") < 3:
+            raise RuntimeError("private codec details")
+
+    async def release_handle():
+        attempts.append("handle")
+        controller.handle.closed = True
+
+    session.adapter = SimpleNamespace(close=codec_close)
+    session.handle = controller.handle
+    controller.handle.close = release_handle
+    try:
+        manager._end(session, "receiver_timeout")
+        await asyncio.gather(*manager._ending, return_exceptions=True)
+        assert controller.handle.closed and attempts.count("handle") == 1
+        pending = manager.diagnostics()["active"][0]
+        assert pending["cleanup_stages"] == ["adapter"]
+        assert "private" not in str(pending)
+        for delay in (0.25, 0.5):
+            previous = session.cleanup
+            now[0] += delay / 2
+            await manager.refresh()
+            assert session.cleanup is previous
+            now[0] += delay / 2
+            await manager.refresh()
+            assert session.cleanup is not previous
+            await asyncio.gather(session.cleanup, return_exceptions=True)
+        assert not manager.pending_resources and not manager.cleanup_failures
+        assert attempts.count("handle") == 1 and attempts.count("adapter") == 3
+        recent = manager.diagnostics()["recent"][0]
+        assert recent["cleanup_attempts"] == 3 and not recent["cleanup_stages"]
+        assert recent["cleanup_ms"] == 750 and recent["terminal"]["reason"] == "receiver_timeout"
+    finally:
+        receiver.close()
+        await manager.close()
+
+
+@pytest.mark.asyncio
 async def test_recent_retention_is_bounded_across_real_socket_owner_replacements():
     manager, controller, identity, _, receiver = await prepared()
     try:

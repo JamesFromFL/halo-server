@@ -183,7 +183,7 @@ def test_mutation_during_observation_copy_cannot_relabel_old_light_state(
     reservation = client_lighting(client)
     read_revision = reservation.revision
     client._last_device_update_receipt = (time.monotonic(), read_revision)
-    original = service_module.observed_controls
+    original = service_module.observed_control_values
 
     def crossed_copy(device):
         result = original(device)
@@ -192,7 +192,7 @@ def test_mutation_during_observation_copy_cannot_relabel_old_light_state(
         reservation.release(token)
         return result
 
-    monkeypatch.setattr(service_module, "observed_controls", crossed_copy)
+    monkeypatch.setattr(service_module, "observed_control_values", crossed_copy)
     kwargs = {"lighting_revision": read_revision} if explicit_read_revision else {}
     service._remember_control_observations(client, refreshed_at=time.monotonic(), **kwargs)
     assert reservation.revision == read_revision + 1

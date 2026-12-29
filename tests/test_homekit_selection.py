@@ -50,6 +50,52 @@ async def selected_bridge(tmp_path, *, count=1):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_before_reselect", [False, True])
+async def test_selection_and_metadata_changes_preserve_only_current_sources(
+    tmp_path, refresh_before_reselect
+):
+    bridge, boot, scope, service, client, _ = await selected_bridge(tmp_path, count=2)
+    controller = service.homekit
+
+    async def select(*ids):
+        await bridge.select(
+            scope.profile_id, scope.account_generation, list(ids), bridge._registry.revision
+        )
+
+    try:
+        other = await controller.update_policy(
+            boot,
+            controller.inventory().cameras[1].scope,
+            CameraPolicy(synchronized=True, streaming=True),
+        )
+        first = await controller.open_live(boot, scope)
+        second = await controller.open_live(boot, other)
+        before = controller.inventory()
+        client.all_devices[1].name = "New name"
+        client.all_devices[0].battery_life = 80
+        await bridge._broker.refresh()
+        after = controller.inventory()
+        assert after.revision > before.revision
+        assert after.cameras[1].name == "New name"
+        assert first.is_current() and second.is_current()
+
+        await select(scope.camera_id)
+        assert first.is_current() and not second.is_current()
+        if refresh_before_reselect:
+            await bridge._broker.refresh()
+            assert tuple(c.scope for c in controller.inventory().cameras) == (scope,)
+        await select(scope.camera_id, other.camera_id)
+        await bridge._broker.refresh()
+        retained, replacement = controller.inventory().cameras
+        assert retained.scope == scope and first.is_current() and await first.renew()
+        assert replacement.scope.privacy_generation > other.privacy_generation
+        assert not second.is_current()
+        assert controller.pending_resources == 1
+    finally:
+        await bridge._broker.retired(boot)
+
+
+@pytest.mark.asyncio
 async def test_cancelled_selection_joins_disk_commit_cache_update_and_authority_fence(
     tmp_path, monkeypatch
 ):

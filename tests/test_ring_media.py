@@ -11,7 +11,7 @@ import pytest
 from aiortc.mediastreams import MediaStreamError
 from ring_doorbell.webrtcstream import RingWebRtcStream
 
-from halo_server.media import ring_media
+from halo_server.media import aiortc_compat, ring_media
 
 
 class FakePeerConnection:
@@ -558,16 +558,11 @@ def test_media_compatibility_gate_rejects_unvalidated_aiortc(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_microphone_track_never_opens_a_server_local_capture_device(monkeypatch):
-    import gi
+    import sys
 
-    gi.require_version("Gst", "1.0")
-    from gi.repository import Gst
-
-    monkeypatch.setattr(
-        Gst,
-        "parse_launch",
-        lambda _description: (_ for _ in ()).throw(AssertionError("local capture opened")),
-    )
+    # The direct stack must work without any GStreamer installation.
+    monkeypatch.setitem(sys.modules, "gi", None)
+    monkeypatch.setitem(sys.modules, "gi.repository", None)
     track = ring_media.MicrophoneTrack()
 
     frame = await track.recv()
@@ -592,34 +587,24 @@ async def test_microphone_frame_pacing_uses_monotonic_clock(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_aiortc_connect_task_is_retained_for_matching_peer_only():
-    class Peer:
-        def __init__(self):
-            self.started = asyncio.Event()
-
-        async def __connect(self):
-            self.started.set()
-            await asyncio.Event().wait()
-
-        def start(self):
-            return asyncio.create_task(self.__connect())
-
-    peer = Peer()
-    other = Peer()
-    peer_task = peer.start()
-    other_task = other.start()
-    await peer.started.wait()
-    await other.started.wait()
     retained = []
-
-    ring_media.retain_aiortc_connect_tasks(
-        peer,
-        lambda task, label: retained.append((task, label)),
-    )
-
-    assert retained == [(peer_task, "aiortc connection")]
-    peer_task.cancel()
-    other_task.cancel()
-    await asyncio.gather(peer_task, other_task, return_exceptions=True)
+    peer = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=[]))
+    other = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=[]))
+    try:
+        aiortc_compat.install_connect_owner(
+            peer, lambda task, label: retained.append((task, label))
+        )
+        # No transceivers or ICE servers. Exercise the pinned SDK's own
+        # ensure_future calls without creating a network media connection.
+        await other.setLocalDescription(await other.createOffer())
+        assert not retained
+        await peer.setRemoteDescription(other.localDescription)
+        await peer.setLocalDescription(await peer.createAnswer())
+        assert [label for task, label in retained] == ["aiortc connection"] * 2
+        assert all(isinstance(task, asyncio.Task) for task, label in retained)
+        await asyncio.gather(*(task for task, label in retained))
+    finally:
+        await asyncio.gather(peer.close(), other.close())
 
 
 @pytest.mark.asyncio
@@ -1316,3 +1301,38 @@ async def test_receiver_retains_cleanup_barrier_when_ring_close_suppresses_cance
     release.set()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 0.5)
+
+
+def test_pinned_activation_and_connection_contracts_required_at_startup(monkeypatch):
+    monkeypatch.setattr(RingWebRtcStream, "_activate", None)
+    monkeypatch.setattr(aiortc.RTCPeerConnection, "_RTCPeerConnection__connect", None)
+    with pytest.raises(ring_media.MediaCompatibilityError) as rejected:
+        ring_media.validate_media_compatibility()
+    assert "activation contract changed" in str(rejected.value)
+    assert "connection task contract changed" in str(rejected.value)
+
+
+@pytest.mark.asyncio
+async def test_receiver_compatibility_uses_call_shapes_and_real_sender_reports(monkeypatch):
+    from datetime import UTC, datetime
+
+    from aiortc.rtcrtpreceiver import RTCRtpReceiver
+    from aiortc.rtp import RtcpSenderInfo, RtcpSrPacket
+
+    original = RTCRtpReceiver._handle_rtcp_packet
+
+    async def delegate(instance, report):
+        return await original(instance, report)
+
+    monkeypatch.setattr(RTCRtpReceiver, "_handle_rtcp_packet", delegate)
+    receiver = RTCRtpReceiver("audio", SimpleNamespace(state="new", _stats_id="synthetic"))
+    reports = []
+    observe = ring_media.install_source_clock_observer(receiver, "audio", reports.append)
+    receiver._RTCRtpReceiver__timestamp_mapper.map(0xFFFFFF00)
+    receiver._RTCRtpReceiver__remote_streams[77] = object()
+    receiver._RTCRtpReceiver__active_ssrc[77] = datetime.now(UTC)
+    await receiver._handle_rtcp_packet(
+        RtcpSrPacket(77, RtcpSenderInfo(3_900_000_000 << 32, 0x100, 1, 2))
+    )
+    observe(512)
+    assert [report.rtp_timestamp for report in reports] == [512]

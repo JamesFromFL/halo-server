@@ -9,17 +9,194 @@ from uuid import uuid4
 import av
 import pytest
 from test_homekit_controller import POLICY, Consumer, configured
-from test_homekit_live import CONFIG, KEY, SALT, native_crypto, reconstruct
+from test_homekit_live import CONFIG, KEY, SALT, encoded_picture, native_crypto, reconstruct
+from test_homekit_video_recovery import controlled
 from test_media_buffer import IDR, P_FRAME, PPS, SPS
 from test_media_h264 import encode_source
 
 from halo_server.homekit.models import HomeKitOperationError
 from halo_server.media.buffer import EncodedMediaBuffer
-from halo_server.media.homekit_live import HomeKitLiveManager
+from halo_server.media.homekit_live import RECOVERY_SECONDS, SOURCE_SECONDS, HomeKitLiveManager
+from halo_server.media.live_timeline import LiveTimeline
+from halo_server.media.transcode import AccessUnitAdapter
 
 
 def read_live(buffer, cursor=None):
     return buffer.read(after_sequence=cursor, timeout=0, maximum_age=0.5)
+
+
+def start_sender(session, clock):
+    """Use live buffer semantics and advance the test clock instead of sleeping on reads."""
+    session.state = "active"
+    session.active_started_at = clock()
+    session.capture_epoch = None
+    session.timeline = LiveTimeline(audio_rate=None, video_origin=session.output_base, clock=clock)
+    session.adapter = AccessUnitAdapter(session.config)
+    handle = session.handle
+    handle.buffer = EncodedMediaBuffer(clock=clock)
+
+    def poll(timeout):
+        clock.now += timeout
+        batch = read_live(handle.buffer, handle.cursor)
+        if batch.packets:
+            handle.cursor = batch.packets[-1].sequence
+        return batch
+
+    return poll
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [0.5, 6, 8, 15, 21])
+async def test_cold_sender_waits_for_first_decodable_frame(monkeypatch, delay):
+    async with controlled(monkeypatch) as (manager, _, session, clock, sink):
+        poll = start_sender(session, clock)
+        requests = []
+
+        async def request(*, capture_epoch):
+            requests.append(clock())
+            return True
+
+        async def read(*, timeout):
+            if session.handle.cursor is not None:
+                raise asyncio.CancelledError
+            if clock() + timeout >= session.active_started_at + delay:
+                session.handle.buffer.append_video(
+                    encoded_picture(), 0, received_at=clock() + timeout
+                )
+            return poll(timeout)
+
+        session.handle.read = read
+        session.handle.request_keyframe = request
+        with pytest.raises(asyncio.CancelledError):
+            await manager._send_video(session)
+        assert session.trace_first_frame and sink.sent and not session.retired
+        assert not session.awaiting_idr and session.recovery_since is None
+        assert requests == [session.active_started_at + i / 2 for i in range(int(delay * 2))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["silent", "no_output", "stale_output"])
+async def test_cold_sender_has_one_startup_budget_until_first_usable_frame(monkeypatch, source):
+    async with controlled(monkeypatch) as (manager, _, session, clock, sink):
+        poll = start_sender(session, clock)
+        clock.now += 0.1  # Leave less than one polling interval for the final read.
+        feed = session.adapter.feed
+
+        async def unusable_output(*args, **kwargs):
+            if source == "stale_output":
+                outputs = await feed(*args, **kwargs)
+                clock.now += 0.6
+                return outputs
+            return ()
+
+        async def read(*, timeout):
+            elapsed = clock() + timeout - session.active_started_at
+            if elapsed > SOURCE_SECONDS + 1:
+                raise asyncio.CancelledError
+            if source == "no_output" or (
+                source == "stale_output" and session.handle.cursor is None
+            ):
+                # Incoming video alone must not keep a viewer open indefinitely.
+                session.handle.buffer.append_video(encoded_picture(), round(elapsed * 90000))
+            return poll(timeout)
+
+        session.adapter.feed = unusable_output
+        session.handle.read = read
+        await manager._send_video(session)
+        assert session.terminal["error_code"] == (
+            "source_timeout" if source == "silent" else "no_keyframe"
+        )
+        assert session.terminal_at - session.active_started_at == SOURCE_SECONDS
+        assert session.recovery_since is None and not sink.sent
+        await asyncio.gather(*manager._ending)
+        assert session.handle.closed and manager.pending_resources == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False])
+async def test_cold_sender_can_be_stopped_or_expired_during_blocked_read(monkeypatch, stop):
+    async with controlled(monkeypatch) as (manager, _, session, clock, sink):
+        start_sender(session, clock)
+        entered = asyncio.Event()
+
+        async def read(*, timeout):
+            entered.set()
+            await asyncio.Event().wait()
+
+        session.handle.read = read
+        session.sender = asyncio.create_task(manager._send_video(session))
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        clock.now += SOURCE_SECONDS - 0.1
+        await manager.refresh()
+        assert not session.retired
+        if stop:
+            await manager.stop(session.boot, session.scope, session.identity)
+            assert session.terminal["reason"] == "stop_request"
+        else:
+            clock.now = session.active_started_at + SOURCE_SECONDS
+            await manager.refresh()
+            assert session.terminal["error_code"] == "source_timeout"
+            await asyncio.gather(*manager._ending)
+        assert session.sender.cancelled() and not sink.sent
+        assert session.handle.closed and manager.pending_resources == 0
+
+
+@pytest.mark.asyncio
+async def test_copy_cadence_transition_requests_idr_before_next_read(monkeypatch):
+    async with controlled(monkeypatch) as (manager, _, session, clock, sink):
+        poll = start_sender(session, clock)
+        source = encode_source(frames=12, force=(11,))
+        requests = []
+        first_picture = []
+        index = 0
+
+        async def request(*, capture_epoch):
+            requests.append((index, clock()))
+            return True
+
+        async def read(*, timeout):
+            nonlocal index
+            if index == len(source):
+                raise asyncio.CancelledError
+            if index == 1:
+                first_picture.append(clock())
+            # At picture 10, two samples fall in the same nominal phase.
+            # Picture 11 is the early IDR returned in response.
+            payload, stamp = source[index]
+            session.handle.buffer.append_video(payload, stamp - (4000 if index == 10 else 0))
+            index += 1
+            return poll(1 / 15)
+
+        session.handle.read = read
+        session.handle.request_keyframe = request
+        with pytest.raises(asyncio.CancelledError):
+            await manager._send_video(session)
+        assert sink.sent and first_picture
+        assert requests[-1][0] == 11 and requests[-1][1] - first_picture[0] < 1
+        assert session.adapter.mode == "adapt" and not session.awaiting_idr
+        assert session.recovery_since is None
+
+
+@pytest.mark.asyncio
+async def test_stale_backlog_after_first_picture_still_enters_bounded_recovery(monkeypatch):
+    async with controlled(monkeypatch) as (manager, _, session, clock, sink):
+        poll = start_sender(session, clock)
+        buffer = session.handle.buffer
+        buffer.append_video(encoded_picture(), 0)
+
+        async def read(*, timeout):
+            if session.handle.cursor is not None and session.recovery_since is None:
+                buffer.append_video(P_FRAME, 6000)
+                clock.now += 0.6  # The next dependent picture aged out before the next read.
+            return poll(timeout)
+
+        session.handle.read = read
+        await manager._send_video(session)
+        assert session.trace_first_frame and sink.sent
+        assert session.terminal["error_code"] == "no_keyframe"
+        assert session.terminal_at - session.recovery_since == pytest.approx(RECOVERY_SECONDS)
+        await asyncio.gather(*manager._ending)
+        assert session.handle.closed and manager.pending_resources == 0
 
 
 def test_live_join_selects_newest_fresh_idr_without_consuming_recording_history():
@@ -181,7 +358,6 @@ async def test_warm_native_source_delivers_first_frame_and_continues_over_real_s
 @pytest.mark.asyncio
 async def test_slow_conversion_skips_expired_batch_and_requests_source_idr_in_adapt(monkeypatch):
     from test_homekit_video_origin import Adapter, origin
-    from test_homekit_video_recovery import controlled
 
     from halo_server.media.buffer import BufferRead
 

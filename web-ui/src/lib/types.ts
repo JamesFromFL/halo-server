@@ -22,6 +22,9 @@ export interface Device {
   capabilities: string[];
   observed: {
     source_available: boolean | null;
+    privacy_revision?: number | null;
+    live_allowed?: boolean | null;
+    recording_allowed?: boolean | null;
     battery_percent: number | null;
     light: boolean | null;
     siren: boolean | null;
@@ -31,6 +34,9 @@ export interface Device {
     published: boolean | null;
     paired: boolean | null;
     owner_warm: boolean;
+    recording_eligible?: boolean | null;
+    latest_delivery?: { stage: string; outcome: string } | null;
+    delivery_failure?: string | null;
     recording_active: boolean | null;
     recording_audio_active: boolean | null;
   };
@@ -42,6 +48,7 @@ export interface Activity {
   action: string;
   outcome: string;
   camera_id: string | null;
+  device_id?: string;
 }
 export interface NoncameraDevice {
   id: string;
@@ -210,6 +217,14 @@ export interface BridgePairingSecret extends PairingSetup {
   [key: string]: unknown;
 }
 export interface NoncameraState {
+  source_complete?: boolean;
+  group_polling?: {
+    total: number;
+    fresh: number;
+    capacity: number;
+    degraded: boolean;
+    reports_per_minute: number;
+  } | null;
   schema: 1;
   revision: number;
   policy_revision: number;
@@ -227,7 +242,14 @@ export interface NoncameraState {
   bridge?: BridgeState;
   truncated?: boolean;
 }
+export type Resource = 'cameras' | 'noncamera' | 'bridge' | 'activity';
+export interface PageInfo {
+  version: string;
+  next: number | null;
+  total: number;
+}
 export interface OwnerState {
+  pages?: Record<Resource, PageInfo>;
   schema: 1;
   epoch: string;
   observed_at: number;
@@ -267,7 +289,18 @@ export interface OwnerState {
 }
 export interface StateEnvelope {
   schema: 1;
-  web: { boot_id: string; observed_at: number; draining?: boolean; pending_operations?: number };
+  web: {
+    boot_id: string;
+    observed_at: number;
+    observation_age_seconds?: number | null;
+    draining?: boolean;
+    pending_operations?: number;
+    read_available?: boolean;
+    accepting_operations?: boolean;
+    operation_capacity?: number;
+    write_blocked_reason?: string | null;
+    siren_stop_available?: boolean;
+  };
   daemon: { available: boolean; stale: boolean; observed_at: number | null; error: string | null };
   state: OwnerState | null;
   cursor: string | number;
@@ -375,6 +408,7 @@ export interface RingChallenge {
   status: 'connected' | 'mfa_required';
   challenge_id?: string;
   expires_at?: number;
+  remaining_seconds?: number;
 }
 export type Page =
   'overview' | 'devices' | 'integrations' | 'activity' | 'diagnostics' | 'settings';

@@ -1,4 +1,4 @@
-"""Durable audio preferences fence the camera before any disk await."""
+"""Durable gain changes keep media running. Revocations fence before disk I/O."""
 
 import asyncio
 import json
@@ -53,7 +53,7 @@ def save(store, current, preferences):
         row.camera_id,
         row.accessory_id,
         preferences,
-        expected_revision=current.revision,
+        expected_revision=row.preferences_revision,
     )
 
 
@@ -145,6 +145,81 @@ def test_parallel_audio_writes_have_one_durable_cas_winner(tmp_path):
         outcomes = list(pool.map(update, (11, 22)))
     assert sum(item is not None for item in outcomes) == 1
     assert store.load() == next(item for item in outcomes if item is not None)
+
+
+def test_legacy_audio_file_keeps_its_advertised_revision_and_mute(tmp_path):
+    store, initial, _ = enrolled(tmp_path)
+    legacy = initial.as_dict()
+    legacy.update(version=1, revision=47)
+    row = legacy["entries"][0]
+    del row["preferences_revision"]
+    row["preferences"]["microphone_muted"] = True
+    store.path.write_text(json.dumps(legacy))
+    restored = store.load()
+    assert restored.entries[0].wire()["revision"] == 47
+    assert restored.entries[0].preferences.microphone_muted
+    saved = save(store, restored, AudioPreferences(microphone_muted=True, speaker_volume=15))
+    assert saved.entries[0].preferences_revision == 48
+    assert saved == store.load() and json.loads(store.path.read_text())["version"] == 2
+
+
+@pytest.mark.asyncio
+async def test_gain_cas_is_independent_and_live_fanout_waits_for_durable_state(
+    tmp_path, monkeypatch
+):
+    bridge, boot, scope, service, _, _ = await selected_bridge(tmp_path, count=2)
+    other = service.homekit.inventory().cameras[1].scope
+    before = bridge._audio_settings
+    updates = []
+
+    def apply_gains(actual_boot, current, **gains):
+        assert actual_boot == boot
+        row = bridge._audio_store.load().camera(current.profile_id, current.camera_id)
+        assert row.preferences.microphone_volume == gains["microphone_volume"]
+        assert row.preferences.speaker_volume == gains["speaker_volume"]
+        updates.append((current, gains))
+
+    monkeypatch.setattr(bridge._live, "update_audio_gains", apply_gains)
+
+    async def change(target, speaker_volume):
+        envelope = request(
+            boot,
+            "audio_settings_update",
+            {
+                "scope": asdict(target),
+                "expected_revision": before.camera(
+                    target.profile_id, target.camera_id
+                ).preferences_revision,
+                "settings": asdict(
+                    AudioPreferences(microphone_volume=63, speaker_volume=speaker_volume)
+                ),
+            },
+        )
+        result = await bridge._request(envelope)
+        validate_reply(envelope, envelope | {"kind": "audio_settings_result", "payload": result})
+        return result
+
+    try:
+        viewers = [await service.homekit.open_live(boot, scope) for _ in range(2)]
+        first, second = await asyncio.gather(change(scope, 99), change(other, 40))
+        assert first["accepted"] and second["accepted"]
+        assert first["revision"] == second["revision"] == 2
+        assert bridge._audio_settings.revision == 3
+        assert bridge._audio_settings == bridge._audio_store.load()
+        stale = await change(scope, 88)
+        assert stale["code"] == "conflict" and stale["revision"] == 2
+        assert len(updates) == 2
+        assert {target: gain["speaker_volume"] for target, gain in updates} == {
+            scope: 99,
+            other: 40,
+        }
+        await bridge._broker.refresh()
+        assert all(viewer.is_current() for viewer in viewers)
+        await bridge.set_audio_settings(boot, scope, 2, AudioPreferences(microphone_volume=0))
+        assert not any(viewer.is_current() for viewer in viewers)
+        assert len(updates) == 2
+    finally:
+        await bridge._broker.retired(boot)
 
 
 @pytest.mark.parametrize("mutation", ["missing", "null", "volume", "mute", "graph", "identity"])

@@ -253,7 +253,7 @@ async def test_alarm_transitions_survive_inflight_publication_in_order(tmp_path,
         observe_alarm(monitor, row, phase="alarming", signal="fire")
         # Repeated status reports do not become repeated emergency alerts.
         observe_alarm(monitor, row, phase="alarming", signal="fire")
-        assert len(publisher._alarm_events) == 3
+        assert len(publisher._events) == 3
         release.set()
         await task
         runtime.snapshots.clear()
@@ -262,7 +262,7 @@ async def test_alarm_transitions_survive_inflight_publication_in_order(tmp_path,
         assert [state["triggered"] for state in states] == [True, False, True, True]
         assert not any(state["control_enabled"] for state in states[:3])
         assert publisher._last_snapshot is runtime.snapshots[-1]
-        assert not publisher._alarm_events
+        assert not publisher._events
     finally:
         release.set()
         await task
@@ -277,19 +277,18 @@ async def test_alarm_transition_history_cannot_cross_retirement(tmp_path, retire
     try:
         observe_alarm(monitor, row, phase="alarming", signal="burglar")
         observe_alarm(monitor, row)
-        assert len(publisher._alarm_events) == 2
+        assert len(publisher._events) == 2
         if retire == "epoch":
             observe_alarm(monitor, row, epoch=2)
         elif retire == "invalidate":
             publisher.invalidate()
         else:
             from collections import deque
+            from dataclasses import replace
 
-            publisher._alarm_events = deque(
-                (fence, 0, states) for fence, _expiry, states in publisher._alarm_events
-            )
+            publisher._events = deque(replace(event, expires=0) for event in publisher._events)
         await publisher._step()
-        assert not publisher._alarm_events
+        assert not publisher._events
         assert not any(state["triggered"] for state in delivered_alarm(publisher.runtime, row.key))
         if retire == "expiry":
             assert publisher.snapshot()["alarm_events_dropped"] == 2
@@ -311,7 +310,7 @@ async def test_alarm_transition_backlog_is_bounded_and_loss_is_visible(tmp_path)
                 phase="alarming" if index % 2 == 0 else "idle",
                 signal="burglar" if index % 2 == 0 else "none",
             )
-        assert len(publisher._alarm_events) == ALARM_EVENT_LIMIT
+        assert len(publisher._events) == ALARM_EVENT_LIMIT
         assert publisher.snapshot()["alarm_events_dropped"] == 2
         await publisher._step()
         assert publisher.snapshot()["alarm_events_pending"] == 0

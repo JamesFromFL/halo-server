@@ -10,7 +10,13 @@ CONTROL_STATE_TTL = 90.0
 
 
 def observed_controls(device):
-    light = siren = None
+    light, remaining = observed_control_values(device)
+    return light, remaining > 0 if remaining is not None else None
+
+
+def observed_control_values(device):
+    """Copy the raw countdown once so readers can expire it against GET receipt time."""
+    light = None
     if has_ring_camera_capability(device, "light"):
         try:
             value = device.lights
@@ -18,6 +24,7 @@ def observed_controls(device):
             value = None
         if type(value) is str and value in {"on", "off"}:
             light = value == "on"
+
     if has_ring_camera_capability(device, "siren"):
         # SDK 0.9.14's public siren property returns zero for absent source
         # fields. Only an explicitly observed countdown is evidence of off.
@@ -28,5 +35,5 @@ def observed_controls(device):
         except Exception:
             value = None
         if type(value) in {int, float} and math.isfinite(value) and 0 <= value <= 86400:
-            siren = value > 0
-    return light, siren
+            return light, value
+    return light, None

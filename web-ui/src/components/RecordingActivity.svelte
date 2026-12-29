@@ -33,6 +33,21 @@
     {:else if activity.ending}
       <Row title="Reason for stopping"><span>{activity.ending}</span></Row>
     {/if}
+    {#if activity.failure}<Row title="Recording failure"
+        ><span class="negative">{activity.failure}</span></Row
+      >{/if}
+    {#if activity.traceId}<Row title="Session reference"><span>{activity.traceId}</span></Row>{/if}
+    {#if activity.prebuffer}<Row title="Available video history"
+        ><span>{activity.prebuffer}</span></Row
+      >{/if}
+    {#if activity.timings.length}
+      <h4>Timing relative to the Ring event</h4>
+      <ol aria-label="Recording stage timings">
+        {#each activity.timings as point (point.title)}
+          <li><span>{point.title}</span><span>{point.time}</span></li>
+        {/each}
+      </ol>
+    {/if}
     {#if activity.elapsed}
       <Row title="Elapsed time"><span>{activity.elapsed}</span></Row>
     {/if}

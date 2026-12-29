@@ -7,6 +7,7 @@ import concurrent.futures
 import json
 import logging
 import math
+import random
 import threading
 import time
 from collections.abc import Callable
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from ring_doorbell import AuthenticationError, Requires2FAError
 from ring_doorbell.const import (
     KIND_DING,
     KIND_MOTION,
@@ -30,6 +32,8 @@ _log = logging.getLogger(__name__)
 RECONNECT_MIN = 1.0
 RECONNECT_MAX = 30.0
 MAX_RECONNECTS = 3
+PROBE_INTERVAL = 60.0
+PROBE_MAX = 300.0
 STABLE_CONNECTION = 300.0
 TRANSPORT_TIMEOUT = 45.0
 REGISTRATION_TIMEOUT = 30.0
@@ -300,6 +304,7 @@ class EventListener:
             config.abort_on_sequential_error_count = 3
             config.start_seconds_before_retry_connect = 1
             retries = 0
+            probe_interval = PROBE_INTERVAL
             while not self._stop.is_set() and self._client.ring is ring:
                 self._set_state(EventConnectionState.CONNECTING)
                 with self._lock:
@@ -344,11 +349,15 @@ class EventListener:
                     try:
                         async with asyncio.timeout(REGISTRATION_TIMEOUT):
                             started = await listener.start()
+                    except (AuthenticationError, Requires2FAError):
+                        self._health.halt("account-required")
+                        started = False
                     except Exception:
                         started = False
                     self._health.registered(started)
                     if started and await self._monitor(listener, ring):
                         retries = 0
+                        probe_interval = PROBE_INTERVAL
                 finally:
                     self._receiver_owner = None
                     try:
@@ -358,20 +367,32 @@ class EventListener:
                         cleanup_failed = True
                 if self._stop.is_set() or self._client.ring is not ring:
                     break
-                if cleanup_failed or retries >= MAX_RECONNECTS or self._health.exhausted:
-                    # Keep this owner dormant. Exiting would cause the service
-                    # account repair loop to start an unbounded fresh budget.
-                    self._health.exhaust()
+                if cleanup_failed:
+                    self._health.halt("cleanup-failed")
+                if self._health.halted:
+                    # No new receiver until an explicit owner replacement.
                     self._set_state(EventConnectionState.OFFLINE)
                     _log.warning("Ring event recovery halted; listener restart required")
                     while not self._stop.is_set() and self._client.ring is ring:
                         await self._sleep_until_stopped(MONITOR_INTERVAL)
                     break
-                self._set_state(EventConnectionState.CONNECTING)
-                delay = min(RECONNECT_MIN * (2**retries), RECONNECT_MAX)
+                probe = retries >= MAX_RECONNECTS or self._health.exhausted
+                if probe:
+                    # An exhausted fast budget cannot silence a cleaned up,
+                    # transiently disconnected receiver indefinitely.
+                    self._set_state(EventConnectionState.OFFLINE)
+                    delay = random.uniform(
+                        0.8 * probe_interval, min(1.2 * probe_interval, PROBE_MAX)
+                    )
+                    probe_interval = min(PROBE_MAX, 2 * probe_interval)
+                    retries = MAX_RECONNECTS
+                else:
+                    self._set_state(EventConnectionState.CONNECTING)
+                    delay = min(RECONNECT_MIN * (2**retries), RECONNECT_MAX)
+                    retries += 1
+                self._health.schedule(delay, probe=probe)
                 _log.warning("Ring event receiver stopped; retrying in %gs", delay)
                 await self._sleep_until_stopped(delay)
-                retries += 1
                 if not self._stop.is_set() and self._client.ring is ring:
                     self._health.count("reconnects")
         except BaseException as exc:
@@ -379,6 +400,7 @@ class EventListener:
             raise
         finally:
             self._signal_startup()
+            self._health.stopped()
             self._set_state(EventConnectionState.OFFLINE)
 
     async def _monitor(self, listener, ring) -> bool:

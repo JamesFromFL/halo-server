@@ -53,8 +53,14 @@ class AudioPeer {
       this.current.scope.privacy_generation++; this.inventoryRevision++;
       await reply("policy_ack", {scope: request.payload.scope, accepted: true, code: "ok"});
     } else if (request.kind === "audio_settings_update") {
-      this.current.scope.privacy_generation++; this.inventoryRevision++;
-      if (!this.rejectSettings) this.settings = {...this.settings, ...request.payload.settings as AudioSettings, revision: this.settings.revision + 1};
+      const next = request.payload.settings as AudioSettings;
+      if (!this.rejectSettings) {
+        if (this.settings.microphone_muted !== next.microphone_muted || this.settings.speaker_muted !== next.speaker_muted ||
+            !this.settings.microphone_volume !== !next.microphone_volume || !this.settings.speaker_volume !== !next.speaker_volume) {
+          this.current.scope.privacy_generation++; this.inventoryRevision++;
+        }
+        this.settings = {...this.settings, ...next, revision: this.settings.revision + 1};
+      }
       await reply("audio_settings_result", {scope: request.payload.scope, accepted: !this.rejectSettings,
         code: this.rejectSettings ? "conflict" : "ok", revision: this.settings.revision});
     } else if (request.kind === "video_prepare") {
@@ -175,13 +181,51 @@ test("a microphone mute fences immediately and its public write callback waits f
   await peer.close(accessory);
 });
 
-test("volume writes persist the full independent settings and retire existing views", async () => {
-  const peer = new AudioPeer(), accessory = await peer.ready(); await prepare(accessory);
+test("positive volume writes and durable reload preserve both active viewers", async () => {
+  const peer = new AudioPeer(), accessory = await peer.ready();
+  for (const id of ["one", "two"]) { await prepare(accessory, request(id)); await handle(accessory, start(id)); }
+  const generation = peer.current.scope.privacy_generation;
   await write(accessory, Service.Speaker, Characteristic.Volume, 37);
   const sent = peer.sent.find(message => message.kind === "audio_settings_update")!;
   assert.deepEqual(sent.payload.settings, {microphone_muted: false, speaker_muted: false, microphone_volume: 100, speaker_volume: 37});
   assert.equal(accessory.audio!.speaker_volume, 37); assert.equal(accessory.audio!.microphone_volume, 100);
+  await write(accessory, Service.Microphone, Characteristic.Volume, 50);
+  await accessory.updateAudio({...peer.settings, speaker_volume: 25, revision: peer.settings.revision + 1});
+  assert.equal(accessory.audio!.microphone_volume, 50); assert.equal(accessory.audio!.speaker_volume, 25);
+  assert.equal(accessory.streamingDelegate!.count, 2);
+  assert.equal(peer.current.scope.privacy_generation, generation);
+  assert.equal(peer.sent.filter(message => message.kind === "video_stop").length, 0);
+  assert.equal(peer.sent.filter(message => message.kind === "policy_update").length, 1);
+  await peer.close(accessory);
+});
+
+test("a revocation while saving positive volume fences the stream before the first reply", async () => {
+  const peer = new AudioPeer(), accessory = await peer.ready();
+  await prepare(accessory); await handle(accessory, start());
+  peer.holdSettings = true;
+  const first = write(accessory, Service.Speaker, Characteristic.Volume, 99);
+  await tick();
+  assert.equal(accessory.policy.streaming, true);
+  assert.equal(peer.sent.filter(message => message.kind === "video_stop").length, 0);
+  const second = write(accessory, Service.Microphone, Characteristic.Volume, 0);
+  assert.equal(accessory.policy.streaming, false);
+  await tick();
   assert.equal(peer.sent.filter(message => message.kind === "video_stop").length, 1);
+  await peer.answer(peer.held.shift()!); await tick();
+  await peer.answer(peer.held.shift()!); await Promise.all([first, second]);
+  assert.equal(accessory.policy.live_audio, false);
+  assert.equal(accessory.audio!.speaker_volume, 99);
+  await peer.close(accessory);
+});
+
+test("a rejected gain adjustment preserves the previous settings and stream", async () => {
+  const peer = new AudioPeer(), accessory = await peer.ready();
+  await prepare(accessory); await handle(accessory, start());
+  peer.rejectSettings = true;
+  await assert.rejects(write(accessory, Service.Speaker, Characteristic.Volume, 99));
+  assert.equal(accessory.policy.streaming, true);
+  assert.equal(accessory.audio!.speaker_volume, 100);
+  assert.equal(peer.sent.filter(message => message.kind === "video_stop").length, 0);
   await peer.close(accessory);
 });
 

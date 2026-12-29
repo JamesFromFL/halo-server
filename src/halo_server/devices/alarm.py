@@ -22,6 +22,7 @@ from halo_server.devices.alarm_policy import (
 )
 from halo_server.devices.models import valid_generation
 from halo_server.media.manager import owned_thread, settle_owned
+from halo_server.operation_history import SeenIds, reserve_receipt
 
 MODES = frozenset({"disarmed", "home", "away"})
 PHASES = frozenset({"idle", "entry-delay", "exit-delay", "alarming"})
@@ -85,6 +86,7 @@ class AlarmCoordinator:
         self._binding = None
         self._pending = {}
         self._operations = OrderedDict()
+        self._retired_operations = SeenIds()
         self._uncertain = {}
 
     async def load(self):
@@ -176,6 +178,9 @@ class AlarmCoordinator:
         ):
             self._lease.clear()
         if self._binding is not binding:
+            self._retired_operations.update(
+                key for key, (_, task) in self._operations.items() if task.done()
+            )
             self._operations = OrderedDict(
                 (key, value) for key, value in self._operations.items() if not value[1].done()
             )
@@ -216,6 +221,7 @@ class AlarmCoordinator:
             ):
                 # Provider state tokens never repeat within a binding. An old
                 # request still fails CAS after its completed receipt is evicted.
+                self._retired_operations.add(identifier)
                 self._operations.pop(identifier, None)
 
     def allows(self, profile_id, location_id):
@@ -444,8 +450,7 @@ class AlarmCoordinator:
                 )
             return await asyncio.shield(old[1])
         self._prune_operations()
-        if len(self._operations) >= 256:
-            raise AdminProtocolError("busy", "Alarm operation history is full for this session")
+        reserve_receipt(self._operations, self._retired_operations, operation_id)
         binding = self.monitor._binding
         row = self._row(device_id)
         view = self.view(row) if row else None
@@ -516,6 +521,32 @@ class AlarmCoordinator:
                         "possibly_sent": result.get("possibly_sent", True),
                         "mode": None,
                     }
+                if result.get("status") == "confirmed":
+                    # Newer panel snapshots can overtake the result between
+                    # event loops. The unchanged pre-send snapshot is not a
+                    # contradictory readback, even when marked pending.
+                    current = self._row(device_id)
+                    observed = self.view(current) if current else {}
+                    source = self._rows.get(device_id, {})
+                    available = (
+                        admitted()
+                        and observed.get("epoch") == expected_epoch
+                        and observed["authorization"] == "allowed"
+                        and not observed["outcome_unknown"]
+                        and all(observed[key] is not None for key in ("mode", "phase", "signal"))
+                        and (source["can_set_mode"] or source["pending"])
+                    )
+                    if (
+                        not available
+                        or result.get("mode") != target
+                        or observed["observed_revision"] != expected_revision
+                        and observed["mode"] != target
+                    ):
+                        return result | {
+                            "status": "uncertain",
+                            "code": "state-changed",
+                            "mode": observed["mode"] if available else None,
+                        }
                 return result
             except (Exception, asyncio.CancelledError):
                 # This owned task is shielded from its caller. Cancellation of

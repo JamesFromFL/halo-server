@@ -99,6 +99,34 @@ class Peer {
   }
 }
 
+test('same-account resets hold tile delivery, resume queued work and discard revoked images', async () => {
+  for (const revoked of [false, true]) {
+    const peer = new Peer(3); await peer.ready();
+    try {
+      const calls = peer.cameras.map((_, index) => peer.snapshot(index));
+      let settled = false;
+      void calls[0]!.then(() => { settled = true; }, () => { settled = true; });
+      const first = await peer.request('snapshot_request'), second = await peer.request('snapshot_request');
+      peer.cameras[1]!.name = 'Updated name';
+      if (revoked) peer.cameras[0]!.scope.privacy_generation++;
+      await peer.session.receive({v: 1, boot_id: peer.boot, request_id: randomUUID(), kind: 'inventory_reset',
+        payload: {scope: peer.account, revision: ++peer.revision}});
+      await peer.deliver(first); await tick();
+      assert.equal(settled, false);
+      assert.equal(peer.snapshotWrites.length, 2);
+      await peer.inventory();
+      if (revoked) await assert.rejects(calls[0]!, /policy-denied|resource-retired/);
+      else assert.deepEqual(await calls[0], image);
+      const third = await peer.request('snapshot_request');
+      await peer.deliver(second); await peer.deliver(third);
+      assert.deepEqual(await Promise.all(calls.slice(1)), [image, image]);
+      assert.deepEqual(peer.failures, []);
+    } finally {
+      await peer.close();
+    }
+  }
+});
+
 test('seven simultaneous camera tiles finish FIFO with at most two complete snapshot operations', async () => {
   const peer = new Peer(); await peer.ready();
   try {

@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
-"""Assemble an immutable, host-qualified Halo release entirely offline.
-
-Inputs are a qualified application wheel, the prepared hash-locked wheelhouse,
-a built adapter, the official pinned Node archive/signature/keyring, and an
-already-populated npm cache. No lifecycle script or compiler runs here.
-"""
+"""Build and seal all three components offline from one clean Git commit."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
@@ -18,6 +14,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 
@@ -58,7 +56,8 @@ raise SystemExit(main(arguments))
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def run(arguments, *, cwd=None, environment=None, timeout=180):
@@ -123,7 +122,8 @@ def node_inputs(source, work):
             if not member.isfile() or member.size > 256 * 1024 * 1024:
                 raise ValueError("Node archive member invalid")
             destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(package.extractfile(member).read())
+            with package.extractfile(member) as source_file, destination.open("xb") as output:
+                shutil.copyfileobj(source_file, output)
     node = work / "node/bin/node"
     node.chmod(0o755)
     if run([node, "--version"]).stdout.strip() != "v26.12.1":
@@ -243,8 +243,7 @@ def validate_adapter_entries(adapter):
             raise ValueError("adapter build is missing a required production entry")
 
 
-def install_adapter(adapter, npm_tool, npm_cache, work):
-    validate_adapter_entries(adapter)
+def verify_npm(npm_tool):
     npm_archive = npm_tool.parent / "npm-12.2.1.tgz"
     if digest(npm_archive) != NPM_ARCHIVE_SHA256:
         raise ValueError("npm archive differs from qualified registry input")
@@ -268,6 +267,11 @@ def install_adapter(adapter, npm_tool, npm_cache, work):
     }
     if actual_files != expected_files or any(path.is_symlink() for path in npm_tool.rglob("*")):
         raise ValueError("unlisted npm tool files")
+
+
+def install_adapter(adapter, npm_tool, npm_cache, work):
+    validate_adapter_entries(adapter)
+    verify_npm(npm_tool)
     target = work / "adapter"
     target.mkdir()
     for name in ("package.json", "package-lock.json"):
@@ -275,7 +279,10 @@ def install_adapter(adapter, npm_tool, npm_cache, work):
     copy_files(adapter / "vendor", target / "vendor")
     copy_files(adapter / "dist/src", target / "dist/src")
     node = work / ENTRIES["node"]
-    environment = clean_environment() | {"PATH": str(node.parent) + ":/usr/bin:/bin"}
+    environment = clean_environment() | {
+        "PATH": str(node.parent) + ":/usr/bin:/bin",
+        "HOME": str(work.parent),
+    }
     user_config, global_config = work.parent / "npm-userconfig", work.parent / "npm-globalconfig"
     user_config.write_text("")
     global_config.write_text("")
@@ -355,7 +362,8 @@ def external_libraries(executables, *, internal_root=None):
                 path = Path(os.path.realpath(match.group(1)))
                 if internal_root is not None and path.is_relative_to(internal_root):
                     continue
-                files[str(path)] = {"path": str(path), "sha256": digest(path)}
+                if str(path) not in files:
+                    files[str(path)] = {"path": str(path), "sha256": digest(path)}
     return [files[name] for name in sorted(files)]
 
 
@@ -467,6 +475,14 @@ def seal(work, destination, provenance):
     candidate = work.with_name(identity)
     os.rename(work, candidate)
     verified = verify_release(candidate, hashlib.sha256(manifest).hexdigest(), minimum_reader=14)
+    return publish(verified, destination)
+
+
+def publish(verified, destination):
+    candidate = verified.root
+    target = destination / verified.release_id
+    if target.exists():
+        raise FileExistsError("release already exists; immutable output never overwritten")
     # Linux requires write access to a moved directory when updating '..'. The
     # complete candidate has already verified; restore its readonly mode through
     # the held descriptor even if publication fails. No selection changes here.
@@ -513,43 +529,217 @@ def export_archive(release, directory):
     return receipt
 
 
+def smoke_launch(release, source):
+    """Exercise both verifiers and CLI import against a disposable selection."""
+    prefix = release.root.parent.parent
+    state = prefix / "test-state"
+    from halo_server.release_guard import ReleaseGuard
+
+    state.mkdir(mode=0o700)
+    ReleaseGuard.acquire(state, create=True).close()
+    selection = {
+        "version": 1,
+        "revision": 1,
+        "previous": None,
+        "active": {"release_id": release.release_id, "manifest_sha256": release.manifest_sha256},
+    }
+    policy = {"version": 1, "revision": 1, "minimum_reader": release.reader_version}
+    for path, record in (
+        (prefix / "selection.json", selection),
+        (state / "release-policy.json", policy),
+    ):
+        with path.open("xb") as stream:
+            stream.write(canonical(record))
+        path.chmod(0o600)
+    before = time.monotonic()
+    result = run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]);"
+            "from halo_server.release import launch_selected;"
+            "launch_selected(Path(sys.argv[2]),Path(sys.argv[3]),['--help'])",
+            source / "src",
+            prefix,
+            state,
+        ],
+        cwd=prefix,
+        environment=clean_environment() | {"HOME": str(prefix)},
+    )
+    if "usage:" not in result.stdout:
+        raise ValueError("Managed CLI launch did not reach argument parsing")
+    return round((time.monotonic() - before) * 1000)
+
+
+def clean_revision(root):
+    """Pin HEAD before checking tracked, staged and untracked source inputs."""
+
+    def git(*args):
+        return run(["git", *args], cwd=root, environment=clean_environment()).stdout.strip()
+
+    head = git("rev-parse", "--verify", "HEAD^{commit}")
+    if (
+        Path(git("rev-parse", "--show-toplevel")) != root
+        or git("status", "--porcelain=v1", "--untracked-files=all")
+        or git("rev-parse", "HEAD") != head
+    ):
+        raise ValueError("Release builds require a clean Git checkout")
+    return head
+
+
+def extract_commit(root, revision, destination):
+    archive = destination.with_suffix(".tar")
+    run(
+        ["git", "archive", "--format=tar", "--output", archive, revision],
+        cwd=root,
+        environment=clean_environment(),
+    )
+    with tarfile.open(archive) as tree:
+        if any(not (member.isfile() or member.isdir()) for member in tree):
+            raise ValueError("Unsupported source archive entry")
+        tree.extractall(destination, filter="data")
+
+
+def check_wheel_lock(lock, wheelhouse):
+    # Recompute the compatible wheel selection from the archived commit.
+    # The existing source-only exception still requires its reproduction receipt.
+    inputs = json.loads((wheelhouse / "wheel-inputs.json").read_text())
+    if inputs.get("uv_lock_sha256") != digest(lock):
+        raise ValueError("Wheelhouse does not match the source lock")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "halo_wheels", Path(__file__).with_name("prepare_release_wheels.py")
+    )
+    preparer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(preparer)
+    with tempfile.TemporaryDirectory() as directory:
+        built = Path(directory)
+        for row in inputs["wheels"]:
+            if "source_build" in row:
+                filename = row["filename"]
+                if (
+                    row["name"] != "http-ece"
+                    or Path(filename).name != filename
+                    or not filename.endswith(".whl")
+                ):
+                    raise ValueError("Unexpected source build")
+                shutil.copyfile(wheelhouse / filename, built / filename)
+                (built / "http_ece-1.1.0.build.json").write_bytes(canonical(row["source_build"]))
+        expected = preparer.select_wheels(tomllib.loads(lock.read_text()), built)
+        for row in expected:
+            row.pop("_path", None)
+        if expected != inputs["wheels"]:
+            raise ValueError("Wheel selection differs from source lock")
+
+
+def tree_digest(tree):
+    return hashlib.sha256(
+        canonical(
+            {
+                path.relative_to(tree).as_posix(): digest(path)
+                for path in tree.rglob("*")
+                if path.is_file()
+            }
+        )
+    ).hexdigest()
+
+
+def compile_components(source, work, npm_tool, cache):
+    verify_npm(npm_tool)
+    tools = {name: importlib.metadata.version(name) for name in ("hatchling", "pip", "packaging")}
+    if tools["hatchling"] != "1.33.0":
+        raise ValueError("Unexpected wheel build backend")
+    node = work / ENTRIES["node"]
+    npm = npm_tool / "bin/npm-cli.js"
+    env = clean_environment() | {
+        "PATH": str(node.parent) + ":/usr/bin:/bin",
+        "HOME": str(work.parent),
+        "NPM_CONFIG_CACHE": str(cache),
+        "NPM_CONFIG_OFFLINE": "true",
+        "NPM_CONFIG_IGNORE_SCRIPTS": "true",
+    }
+    adapter = source / "homekit-adapter"
+    web = source / "web-ui"
+    for directory in (web, adapter):
+        if (directory / "node_modules").exists() or (directory / "dist").exists():
+            raise ValueError("Prebuilt dependencies and adapter output are not source inputs")
+        run(
+            [node, npm, "ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund"],
+            cwd=directory,
+            environment=env,
+        )
+        run([node, npm, "run", "build"], cwd=directory, environment=env)
+    validate_adapter_entries(adapter)
+    run(
+        [sys.executable, "-I", "-B", "-m", "hatchling", "build", "-t", "wheel"],
+        cwd=source,
+        environment=env,
+    )
+    (wheel,) = (source / "dist").glob("*.whl")
+    return wheel, {
+        "build_tools": tools
+        | {"python": sys.version.split()[0], "node": "26.12.1", "npm": "12.2.1"},
+        "input_sha256": {
+            name: digest(source / name)
+            for name in (
+                "pyproject.toml",
+                "uv.lock",
+                "homekit-adapter/package-lock.json",
+                "web-ui/package-lock.json",
+            )
+        },
+        "adapter_dist_sha256": tree_digest(adapter / "dist/src"),
+        "web_static_sha256": tree_digest(source / "src/halo_server/web/static"),
+    }
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wheel", type=Path, required=True)
-    parser.add_argument("--wheel-sha256", required=True)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--wheelhouse", type=Path, required=True)
-    parser.add_argument("--adapter", type=Path, required=True)
     parser.add_argument("--node-inputs", type=Path, required=True)
     parser.add_argument("--npm-tool", type=Path, required=True)
     parser.add_argument("--npm-cache", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)
-    parser.add_argument("--source-revision", required=True)
     parser.add_argument("--archive-directory", type=Path)
     args = parser.parse_args()
-    if digest(args.wheel) != args.wheel_sha256:
-        raise ValueError("application wheel mismatch")
+    source = Path(__file__).resolve().parents[1]
+    revision = clean_revision(source)
     args.destination = Path(os.path.abspath(args.destination))
     args.destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".halo-build-", dir=args.destination.parent) as scratch:
         work = Path(scratch) / "release"
         work.mkdir()
-        provenance = {
-            "builder": 1,
-            "source_revision": args.source_revision,
-            "python_wheel": {"filename": args.wheel.name, "sha256": digest(args.wheel)},
-        }
-        provenance["node"] = node_inputs(args.node_inputs.absolute(), work)
-        install_python(args.wheel.absolute(), args.wheelhouse.absolute(), work)
-        provenance["adapter"] = install_adapter(
-            args.adapter.absolute(), args.npm_tool.absolute(), args.npm_cache.absolute(), work
+        checkout = Path(scratch) / "source"
+        extract_commit(source, revision, checkout)
+        wheelhouse = args.wheelhouse.resolve()
+        check_wheel_lock(checkout / "uv.lock", wheelhouse)
+        npm_tool = args.npm_tool.resolve()
+        cache = args.npm_cache.resolve()
+        node = node_inputs(args.node_inputs.resolve(), work)
+        wheel, provenance = compile_components(checkout, work, npm_tool, cache)
+        provenance.update(
+            builder=2,
+            source_revision=revision,
+            node=node,
+            python_wheel={"filename": wheel.name, "sha256": digest(wheel)},
+            wheel_inputs_sha256=digest(wheelhouse / "wheel-inputs.json"),
         )
-        result = seal(work, args.destination, provenance)
+        install_python(wheel, wheelhouse, work)
+        provenance["adapter"] = install_adapter(checkout / "homekit-adapter", npm_tool, cache, work)
+        sealed = seal(work, Path(scratch) / "releases", provenance)
+        launch_ms = smoke_launch(sealed, checkout)
+        result = publish(sealed, args.destination)
     if args.archive_directory is not None:
         export_archive(result, Path(os.path.abspath(args.archive_directory)))
     print(
         json.dumps(
             {
                 "release_id": result.release_id,
+                "verified_cli_launch_ms": launch_ms,
                 "manifest_sha256": result.manifest_sha256,
                 "root": str(result.root),
             },

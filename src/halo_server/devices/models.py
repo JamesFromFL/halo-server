@@ -186,12 +186,15 @@ class DeviceRecord:
     location_name: str = ""
     supported: bool = False
     unsupported_reason: str | None = None
+    source_epoch: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.identity, DeviceIdentity):
             raise ValueError("invalid device identity")
-        if not valid_generation(self.account_generation) or not valid_generation(
-            self.provider_generation
+        if (
+            not valid_generation(self.account_generation)
+            or not valid_generation(self.provider_generation)
+            or not valid_generation(self.source_epoch, zero=True)
         ):
             raise ValueError("invalid device generation")
         for field, limit in (

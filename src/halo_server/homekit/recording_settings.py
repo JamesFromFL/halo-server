@@ -287,7 +287,7 @@ class RecordingSettingsStore(PrivateJsonStore[RecordingSettings]):
 
     def _read_locked(self, directory):
         snapshot = super()._read_locked(directory)
-        if not snapshot.entries and self._enrollment.load().initialized:
+        if not snapshot.entries and not snapshot.revision and self._enrollment.load().initialized:
             raise RecordingSettingsError(
                 "Enrolled recording settings are missing; restore durable state"
             )

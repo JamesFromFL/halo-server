@@ -5,6 +5,7 @@ import io
 import json
 from array import array
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from uuid import uuid4
 
@@ -35,8 +36,27 @@ SCENARIO = Path(__file__).with_name("fixtures").joinpath("homekit-recording-s12.
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["video", "audio", "shutdown", "privacy", "delayed"])
-async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(tmp_path, mode):
+@pytest.mark.parametrize(
+    "mode,audio_offset_ms",
+    [
+        pytest.param("video", 0, id="video"),
+        pytest.param("audio", 0, id="audio"),
+        pytest.param("shutdown", 0, id="shutdown"),
+        pytest.param("privacy", 0, id="privacy"),
+        pytest.param("delayed", 0, id="delayed"),
+        pytest.param("audio", 1, id="audio-offset-1ms"),
+        pytest.param("delayed", 1, id="delayed-offset-1ms"),
+        pytest.param("audio-tail", 0, id="audio-ends-at-final-idr"),
+        pytest.param("audio-loss", 1, id="isolated-opus-loss"),
+    ],
+)
+async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(
+    tmp_path, mode, audio_offset_ms
+):
+    audio_ends_at_idr = mode == "audio-tail"
+    audio_loss = mode == "audio-loss"
+    if audio_ends_at_idr or audio_loss:
+        mode = "audio"
     delayed = mode == "delayed"
     audio = mode == "audio" or delayed
     broker, old_boot, _, service, client, _ = await setup_broker(tmp_path)
@@ -47,6 +67,12 @@ async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(t
         video, sps, pps = encoded_video(width=1920, height=1080, frames=145, gop=60)
         assert [i for i, packet in enumerate(video) if packet.is_keyframe] == [0, 60, 120]
         opus = encoded_audio(frames=490, audible=True)
+    elif audio_ends_at_idr:
+        # Finish the source before the broker's quiet deadline. Flush adds
+        # an extra Opus packet, so select exactly four seconds of audio.
+        video, sps, pps = encoded_video(frames=61)
+        assert video[-1].is_keyframe
+        opus = encoded_audio(frames=200, audible=True)[:200]
     else:
         video, sps, pps = encoded_video()
         opus = encoded_audio() if audio else []
@@ -216,6 +242,7 @@ async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(t
             while not resources:
                 await asyncio.sleep(0.001)
         base, audio_cursor = loop.time() + 0.01, 0
+        audio_start = base + audio_offset_ms / 1000
         for index, packet in enumerate(video):
             receipt = base + index / 15
             await asyncio.sleep(max(0, receipt - loop.time()))
@@ -231,8 +258,13 @@ async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(t
             )
             if audio:
                 while audio_cursor < len(opus) and audio_cursor / 50 <= index / 15:
+                    if audio_loss and audio_cursor == 87:
+                        audio_cursor += 1
+                        continue
                     original.append_audio(
-                        opus[audio_cursor], audio_cursor * 960, received_at=base + audio_cursor / 50
+                        opus[audio_cursor],
+                        audio_cursor * 960,
+                        received_at=audio_start + audio_cursor / 50,
                     )
                     audio_cursor += 1
             if mode in {"shutdown", "privacy"} and stalled.done():
@@ -268,6 +300,25 @@ async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(t
             assert summary["end_reason"] == "quiet" and not summary["active"]
             assert summary["stages"]["final"]["count"] == 1
             assert summary["stages"]["hds"]["outcome"] == "acknowledged"
+            assert summary["failure_code"] is None and len(summary["trace_id"]) == 12
+            offsets = summary["timings_ms"]
+            # This peer invokes the recording delegate without a Ring push or
+            # motion characteristic write. Don't infer either from an ACK.
+            assert (
+                offsets["push_received"]
+                is offsets["motion_sent"]
+                is offsets["motion_applied"]
+                is None
+            )
+            assert 0 <= offsets["request"] <= offsets["request_received"]
+            assert (
+                offsets["request_received"] <= offsets["source_ready"] <= offsets["first_fragment"]
+            )
+            assert offsets["first_idr"] == summary["video_delay_ms"]
+            assert offsets["first_audio"] == summary["audio_delay_ms"]
+            assert offsets["first_fragment"] <= offsets["final_fragment"] <= offsets["released"]
+            assert offsets["acknowledged"] >= offsets["final_fragment"]
+            assert summary["history_ready"] is False and summary["prebuffer_ms"] == 0
             assert summary["video_delay_ms"] >= 0
             assert (summary["audio_delay_ms"] is not None) == audio
             packets = [path.read_bytes() for path in sorted(tmp_path.glob("packet-*.mp4"))]
@@ -298,7 +349,31 @@ async def test_native_cold_recording_through_real_HAP_HDS_and_private_channels(t
                             assert (frame.width, frame.height) == (1920, 1080)
                         count += 1
                     assert count
-            with av.open(io.BytesIO(b"".join(packets))) as container:
+            movie_bytes = b"".join(packets)
+            if audio_ends_at_idr:
+                hds = json.loads((tmp_path / "hds.json").read_text())
+                assert hds["eos"] and hds["packets"] == len(packets)
+                with av.open(io.BytesIO(movie_bytes)) as container:
+                    samples = [p for p in container.demux() if p.size]
+                    pictures = [p for p in samples if p.stream.type == "video"]
+                    sound = [p for p in samples if p.stream.type == "audio"]
+                    assert len(pictures) == 61
+                    assert pictures[-1].pts * pictures[-1].time_base == 4
+                    assert (sound[-1].pts + sound[-1].duration) * sound[-1].time_base == 4
+            if audio:
+                # Check the actual timestamps delivered over HDS, allowing for
+                # the AAC encoder's 1024-sample priming packet.
+                starts = {}
+                with av.open(io.BytesIO(movie_bytes)) as container:
+                    for packet in container.demux():
+                        kind = packet.stream.type
+                        if packet.size and kind not in starts:
+                            priming = 1024 if kind == "audio" else 0
+                            starts[kind] = (packet.pts + priming) * packet.time_base
+                            if len(starts) == 2:
+                                break
+                assert starts["audio"] - starts["video"] == Fraction(audio_offset_ms, 1000)
+            with av.open(io.BytesIO(movie_bytes)) as container:
                 if audio:
                     sound = list(container.decode(audio=0))
                     assert sound

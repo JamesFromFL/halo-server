@@ -4,44 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import inspect
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-import aiortc
-from aiortc.rtcrtpreceiver import RTCRtpReceiver
+from halo_server.media import aiortc_compat as rtc
 
 KEYFRAME_REQUEST_SECONDS = 1.0
 KEYFRAME_COOLDOWN_SECONDS = 0.5
 MAX_SOURCE_IDENTITIES = 16
 _LIMIT = 2**53 - 1
-_ACTIVE = "_RTCRtpReceiver__active_ssrc"
-_REMOTE = "_RTCRtpReceiver__remote_streams"
-_RTX = "_RTCRtpReceiver__rtx_ssrc"
-_LOCAL = "_RTCRtpReceiver__rtcp_ssrc"
-
-
-def _contract(receiver):
-    method = getattr(type(receiver), "_send_rtcp_pli", None)
-    code = getattr(method, "__code__", None)
-    return (
-        aiortc.__version__ == "1.15.0"
-        and type(receiver) is RTCRtpReceiver
-        and getattr(receiver, "_RTCRtpReceiver__kind", None) == "video"
-        and inspect.iscoroutinefunction(method)
-        and code is not None
-        and code.co_argcount == 2
-        and {_LOCAL, "RtcpPsfbPacket", "_send_rtcp"}.issubset(code.co_names)
-        and "_send_rtcp_pli" not in receiver.__dict__
-        and all(type(getattr(receiver, name, None)) is dict for name in (_ACTIVE, _REMOTE, _RTX))
-    )
 
 
 def _sources(receiver):
-    active, remote, rtx = (getattr(receiver, name) for name in (_ACTIVE, _REMOTE, _RTX))
+    active, remote, rtx = (getattr(receiver, name) for name in (rtc.ACTIVE, rtc.REMOTE, rtc.RTX))
     if any(len(items) > MAX_SOURCE_IDENTITIES for items in (active, remote, rtx)):
         return ()
-    local = getattr(receiver, _LOCAL, None)
+    local = getattr(receiver, rtc.LOCAL, None)
     if type(local) is not int or not 0 <= local <= 0xFFFFFFFF:
         return ()
     now = datetime.now(UTC)
@@ -69,7 +47,7 @@ class SourceKeyframes:
     def __init__(self, receiver, *, current: Callable[[], bool], spawn):
         self._receiver, self._current, self._spawn = receiver, current, spawn
         self._loop = asyncio.get_running_loop()
-        self.supported = _contract(receiver)
+        self.supported = rtc.feedback_supported(receiver)
         self._fenced = False
         self._pending = None
         self._next_at = 0.0

@@ -7,11 +7,12 @@ import contextlib
 import json
 import struct
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from halo_server.media.manager import settle_owned
 from halo_server.media.opus import (
+    AUDIO_WORKER_REQUEST,
     MAX_AUDIO_PAYLOAD,
     MAX_OPUS_PACKET,
     AudioConfiguration,
@@ -29,7 +30,6 @@ START_SECONDS = 3.0
 FRAME_SECONDS = 1.0
 STOP_SECONDS = 1.0
 _MAX_RESPONSE = 16 * 12000
-_HEADER = struct.Struct("!cqI")
 _COUNT_LOCK = threading.Lock()
 _WORKERS = 0
 _RETIRING_WORKERS: set = set()
@@ -145,7 +145,11 @@ class AudioWorker:
                 raise AudioTransformError("Audio worker is retired")
             try:
                 async with asyncio.timeout(FRAME_SECONDS):
-                    self._process.stdin.write(_HEADER.pack(kind, timestamp, len(payload)))
+                    self._process.stdin.write(
+                        AUDIO_WORKER_REQUEST.pack(
+                            kind, timestamp, len(payload), self.configuration.gain
+                        )
+                    )
                     self._process.stdin.write(payload)
                     await self._process.stdin.drain()
                     body = await self._read()
@@ -238,7 +242,19 @@ class AudioWorker:
                 self._reserved = False
 
 
-class AudioAdapter:
+class _GainControl:
+    configuration: AudioConfiguration
+    _worker: AudioWorker | None
+
+    def set_gain(self, gain: int) -> None:
+        # No codec restart or drain. Already submitted frames retain their
+        # gain, while the next input and any replacement worker see the new one.
+        self.configuration = replace(self.configuration, gain=gain)
+        if self._worker is not None:
+            self._worker.configuration = self.configuration
+
+
+class AudioAdapter(_GainControl):
     """Preserve eligible source bytes, group actual frames, otherwise convert."""
 
     def __init__(self, configuration: AudioConfiguration):
@@ -250,6 +266,8 @@ class AudioAdapter:
         self._closed = False
         self._operation = asyncio.Lock()
         self.mode = "copy"
+        self._copied_until = None
+        self._worker_offset = 0
         self._tokens = configuration.max_bit_rate * 1000
         self._token_timestamp = None
 
@@ -262,6 +280,8 @@ class AudioAdapter:
         self._pending.clear()
         self._epoch, self._expected = epoch, None
         self.mode = "copy"
+        self._copied_until = None
+        self._worker_offset = 0
         self._tokens = self.configuration.max_bit_rate * 1000
         self._token_timestamp = None
 
@@ -274,6 +294,15 @@ class AudioAdapter:
         self._token_timestamp = timestamp
         self._tokens -= len(payload) * 8
         return self._tokens >= 0
+
+    def _converted(self, pts, duration, data):
+        # libopus starts just before the first input due to encoder lookahead.
+        # On a live copy-to-gain transition the preceding packet already owns
+        # that interval. Keep the new worker on the existing packet clock.
+        if self._copied_until is not None:
+            self._worker_offset = max(0, self._copied_until - pts)
+            self._copied_until = None
+        return AudioOutput(data, pts + self._worker_offset, duration, "adapt")
 
     async def _adapt(self, inputs):
         if self._closed:
@@ -293,7 +322,7 @@ class AudioAdapter:
             for pts, duration, data in await worker.feed(payload, timestamp, max_outputs=remaining):
                 if self._closed:
                     raise AudioTransformError("Audio output retired during conversion")
-                result.append(AudioOutput(data, pts, duration, "adapt"))
+                result.append(self._converted(pts, duration, data))
         return tuple(result)
 
     async def feed(self, payload, timestamp, *, capture_epoch=0):
@@ -367,6 +396,8 @@ class AudioAdapter:
                         result = tuple(result)
             if self._closed:
                 raise AudioTransformError("Audio output retired during conversion")
+            if result and self.mode == "copy":
+                self._copied_until = result[-1].timestamp + result[-1].duration
             return tuple(result)
 
     async def flush(self):
@@ -381,7 +412,7 @@ class AudioAdapter:
             if self._worker is None:
                 return ()
             result = prefix + tuple(
-                AudioOutput(data, pts, duration, "adapt")
+                self._converted(pts, duration, data)
                 for pts, duration, data in await self._worker.flush()
             )
             if self._closed:
@@ -396,7 +427,7 @@ class AudioAdapter:
             self._worker = None
 
 
-class AudioDecoder:
+class AudioDecoder(_GainControl):
     """Authenticated return Opus to finite, exact 20 ms mono S16LE frames."""
 
     def __init__(self, *, gain=100):

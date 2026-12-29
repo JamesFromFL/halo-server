@@ -53,9 +53,10 @@ class _Pending:
     asset_id: str
     panel_id: str
     target: AlarmMode
-    future: asyncio.Future
+    future: asyncio.Future[int]
     admitted: bool = False
     receipt: int = 0
+    invalidated: bool = False
 
 
 class AlarmCommands:
@@ -69,7 +70,7 @@ class AlarmCommands:
         self._tokens: dict[str, tuple[object, int]] = {}
         self._next_token = 0
         self._receipt = 0
-        self._mode_receipts: dict[tuple[str, str, str], float] = {}
+        self._mode_receipts: dict[tuple[str, str, str], tuple[int, float]] = {}
         self._readback_counter = 0
         self._readbacks: dict[tuple[str, str, str], tuple[int, int]] = {}
 
@@ -96,7 +97,7 @@ class AlarmCommands:
             self._tokens[identity] = (fingerprint, self._next_token)
         return self._tokens[identity][1]
 
-    def _reason(self, location, panel, target=None):
+    def _source_reason(self, location, panel):
         provider = self.provider
         runtime = provider._runtimes.get(location.location_id)
         if not provider._active() or not provider._rest_valid:
@@ -115,23 +116,28 @@ class AlarmCommands:
         if asset is None or not asset.kind.startswith("base_station"):
             return "panel-asset-unsupported"
         now = provider._monotonic()
-        mode_at = self._mode_receipts.get((location.location_id, panel.asset_id, panel.zid))
+        receipt = self._mode_receipts.get((location.location_id, panel.asset_id, panel.zid))
         if (
             panel.stale
-            or asset is None
             or asset.inventory_monotonic is None
             or not 0 <= now - asset.inventory_monotonic <= 120
-            or mode_at is None
-            or not 0 <= now - mode_at <= 120
+            or receipt is None
+            or not 0 <= now - receipt[1] <= 120
         ):
             return "panel-stale"
+        return None
+
+    def _reason(self, location, panel, target=None):
+        reason = self._source_reason(location, panel)
+        if reason is not None:
+            return reason
         if location.location_id in self._uncertain:
             return "outcome-unknown"
         if target is not None and target is not AlarmMode.DISARMED:
             if panel.phase in (AlarmPhase.ENTRY_DELAY, AlarmPhase.EXIT_DELAY):
                 return "transition-active"
             if panel.faulted_device_ids is None:
-                return self._sensor_fallback(location, asset)
+                return self._sensor_fallback(location, location.find_asset(panel.asset_id))
             if panel.faulted_device_ids:
                 return "sensors-require-bypass"
         return None
@@ -278,6 +284,12 @@ class AlarmCommands:
             return self._result("busy", "command-pending")
         runtime = self.provider._runtimes.get(location_id)
 
+        def allowed():
+            try:
+                return admission() is True
+            except Exception:
+                return False
+
         def check():
             current, current_panel = self._find(device_id)
             if (
@@ -287,11 +299,7 @@ class AlarmCommands:
                 or self._revision(current, current_panel) != expected_revision
             ):
                 return "state-changed"
-            try:
-                admitted = admission() is True
-            except Exception:
-                admitted = False
-            return self._reason(current, current_panel, target) if admitted else "policy-denied"
+            return self._reason(current, current_panel, target) if allowed() else "policy-denied"
 
         reason = check()
         if reason:
@@ -323,6 +331,25 @@ class AlarmCommands:
             pending.receipt = self._receipt
             yield
 
+        def observed_mode(matched_at):
+            # A match wakes the waiter. Only the latest explicit mode for the
+            # same live panel can confirm it. Arming can itself start an exit
+            # delay, so do not reapply the pre-send target restrictions here.
+            current, current_panel = self._find(device_id)
+            receipt = self._mode_receipts.get((location_id, pending.asset_id, pending.panel_id))
+            if (
+                pending.invalidated
+                or receipt is None
+                or not pending.receipt < matched_at <= receipt[0]
+                or current is None
+                or current.epoch != expected_epoch
+                or self.provider._runtimes.get(location_id) is not runtime
+                or self._source_reason(current, current_panel) is not None
+                or not allowed()
+            ):
+                return None
+            return current_panel.mode
+
         try:
             await self.provider._publish()
             try:
@@ -342,23 +369,22 @@ class AlarmCommands:
                 if not pending.admitted:
                     return self._result("rejected", "connection-unavailable")
                 if not pending.future.done():
-                    pending.future.set_result(False)
+                    pending.future.set_result(0)
                 self._uncertain[location_id] = self._receipt
                 await self._refresh(runtime, panel.asset_id, expected_epoch, deadline)
                 return self._result("uncertain", "outcome-unknown", sent=True)
             try:
-                confirmed = await asyncio.wait_for(
+                matched_at = await asyncio.wait_for(
                     asyncio.shield(pending.future), max(0.0, observation_deadline - loop.time())
                 )
             except TimeoutError:
-                confirmed = False
-            if confirmed:
-                return self._result("confirmed", "observed", sent=True, mode=str(target))
-            if not pending.future.done():
-                pending.future.set_result(False)
-            self._uncertain[location_id] = self._receipt
-            await self._refresh(runtime, panel.asset_id, expected_epoch, deadline)
-            return self._result("uncertain", "outcome-unknown", sent=True)
+                matched_at = 0
+            confirmed = observed_mode(matched_at) is target
+            if not confirmed:
+                if not pending.future.done():
+                    pending.future.set_result(0)
+                self._uncertain[location_id] = self._receipt
+                await self._refresh(runtime, panel.asset_id, expected_epoch, deadline)
         except asyncio.CancelledError:
             if pending.admitted:
                 self._uncertain[location_id] = self._receipt
@@ -372,6 +398,15 @@ class AlarmCommands:
             if self._pending.get(location_id) is pending:
                 self._pending.pop(location_id)
             await self.provider._publish()
+
+        # A refresh or asynchronous publication can deliver a newer observation.
+        # A readback may resolve uncertainty, but cannot prove this write succeeded.
+        mode = observed_mode(matched_at)
+        if confirmed and mode is target:
+            return self._result("confirmed", "observed", sent=True, mode=str(mode))
+        return self._result(
+            "uncertain", "outcome-unknown", sent=True, mode=str(mode) if mode is not None else None
+        )
 
     async def _refresh(self, runtime, asset_id, epoch, deadline):
         remaining = deadline - asyncio.get_running_loop().time()
@@ -393,6 +428,12 @@ class AlarmCommands:
             return
         location = self.provider._store.snapshot.find_location(location_id)
         panel = location.security_panel if location else None
+        pending = self._pending.get(location_id)
+        if pending is not None and (
+            panel is None or panel.asset_id != pending.asset_id or panel.zid != pending.panel_id
+        ):
+            # Losing the panel retires this command even if the same ID reappears.
+            self.invalidate(location_id)
         if isinstance(message, DeviceInfoDocList):
             self._mode_receipts = {
                 key: value
@@ -404,7 +445,10 @@ class AlarmCommands:
         document = next((doc for doc in message.devices if doc.zid == panel.zid), None)
         if document is None or "mode" not in document.data:
             return
-        self._mode_receipts[(location_id, panel.asset_id, panel.zid)] = self.provider._monotonic()
+        self._mode_receipts[(location_id, panel.asset_id, panel.zid)] = (
+            self._receipt,
+            self.provider._monotonic(),
+        )
         asset = location.find_asset(panel.asset_id)
         fresh = (
             location.epoch == epoch
@@ -431,7 +475,6 @@ class AlarmCommands:
             location_id, self._receipt
         ):
             self._uncertain.pop(location_id, None)
-        pending = self._pending.get(location_id)
         if (
             pending is not None
             and pending.admitted
@@ -444,7 +487,7 @@ class AlarmCommands:
             and panel.mode is pending.target
             and not pending.future.done()
         ):
-            pending.future.set_result(True)
+            pending.future.set_result(self._receipt)
 
     def invalidate(self, location_id, *, only_if_unavailable=False):
         pending = self._pending.get(location_id)
@@ -456,6 +499,7 @@ class AlarmCommands:
             if panel is not None and self._reason(location, panel) is None:
                 return
         if pending.admitted:
+            pending.invalidated = True
             self._uncertain[location_id] = self._receipt
         if not pending.future.done():
-            pending.future.set_result(False)
+            pending.future.set_result(0)

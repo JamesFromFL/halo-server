@@ -170,6 +170,59 @@ def startup_store(state):
     )
 
 
+@dataclass(frozen=True)
+class ServiceIntent:
+    """Desired startup state survives a stopped unit and a new operator process."""
+
+    version: int = 1
+    revision: int = 0
+    phase: str = "idle"
+    prefix: str = ""
+    daemon_active: bool = False
+    daemon_enabled: bool = False
+    web_active: bool = False
+    web_enabled: bool = False
+
+    def __post_init__(self):
+        flags = self.daemon_active, self.daemon_enabled, self.web_active, self.web_enabled
+        if (
+            type(self.version) is not int
+            or self.version != 1
+            or type(self.revision) is not int
+            or not 0 <= self.revision < 2**53
+            or any(type(value) is not bool for value in flags)
+            or self.phase
+            not in ("idle", "stopping", "stopped", "selecting", "starting", "checking")
+            or not isinstance(self.prefix, str)
+            or (self.phase == "idle" and (self.prefix or any(flags)))
+            or (self.phase != "idle" and not Path(self.prefix).is_absolute())
+        ):
+            raise ActivationError("Service activation intent is invalid", code="invalid_intent")
+
+    def as_dict(self):
+        return asdict(self)
+
+
+def _decode_intent(payload):
+    if set(payload) != set(ServiceIntent.__dataclass_fields__):
+        raise ActivationError("Service activation intent is invalid", code="invalid_intent")
+    return ServiceIntent(**payload)
+
+
+def intent_store(state):
+    return PrivateJsonStore(
+        Path(state) / "release-service-intent.json",
+        snapshot_type=ServiceIntent,
+        decode=_decode_intent,
+        default=ServiceIntent,
+        max_bytes=16384,
+        label="Service activation intent",
+        noun="service activation intent",
+        error_type=ActivationError,
+        conflict_type=ActivationError,
+    )
+
+
 def supports_web(verified):
     """A capability from verified immutable file records, never target imports."""
     payload = getattr(verified, "payload", {})
@@ -224,6 +277,8 @@ class ManagedServicesController:
             raise ActivationError("Managed paths must be absolute", code="bad_parameters")
         self.install_web = install_web
         self.startup = startup_store(paths.state_directory)
+        self.intent = intent_store(paths.state_directory)
+        self._intent = None
         self.original = self.desired = None
         self.target_web = False
         self.first_install = False
@@ -233,6 +288,42 @@ class ManagedServicesController:
             unit, self.prefix, self.paths, self.config_directory, command=self.command
         )
 
+    async def _load_intent(self):
+        saved = await owned_thread(self.intent.load)
+        if saved.phase != "idle" and saved.prefix != str(self.prefix):
+            raise ActivationError("Another prefix has unfinished work", code="activation_pending")
+        return saved
+
+    @property
+    def activation_pending(self):
+        return self._intent is not None
+
+    async def _phase(self, phase):
+        # A plain uninstall stop has no target and must never schedule restarts.
+        if self._intent is None:
+            return
+        try:
+            self._intent = await owned_thread(self.intent.save, replace(self._intent, phase=phase))
+        except ActivationError as error:
+            raise ActivationError(
+                str(error), code="activation_pending", possibly_saved=error.possibly_saved
+            ) from error
+
+    async def _finish(self):
+        if self._intent is not None and self._intent.phase != "idle":
+            try:
+                await owned_thread(self.intent.save, ServiceIntent(revision=self._intent.revision))
+            except ActivationError as error:
+                raise ActivationError(
+                    "Service activation completion is unconfirmed",
+                    code="intent_completion_failed",
+                    possibly_saved=error.possibly_saved,
+                ) from error
+        self._intent = None
+        # Keep the last desired mask available for subsequent health probes.
+        # A new configure() must take a fresh snapshot of both units.
+        self.original = None
+
     async def configure(self, verified, *, first_install=False):
         self.target_web = supports_web(verified)
         if self.original is None and self.install_web and not self.target_web:
@@ -240,17 +331,32 @@ class ManagedServicesController:
         self.first_install = first_install
         if self.original is not None:
             return
-        self.original = {unit: await self._inspect(unit) for unit in (UNIT_NAME, WEB_UNIT_NAME)}
-        self.desired = dict(self.original)
+        original = {unit: await self._inspect(unit) for unit in (UNIT_NAME, WEB_UNIT_NAME)}
+        pending = await self._load_intent()
+        desired = dict(original)
         saved = await owned_thread(self.startup.load)
         if saved.suppressed:
-            self.desired[WEB_UNIT_NAME] = UnitState(True, saved.active, saved.enabled)
+            desired[WEB_UNIT_NAME] = UnitState(True, saved.active, saved.enabled)
         if first_install:
-            self.desired[UNIT_NAME] = replace(self.desired[UNIT_NAME], active=True)
+            desired[UNIT_NAME] = replace(desired[UNIT_NAME], active=True)
+        if pending.phase != "idle":
+            desired[UNIT_NAME] = UnitState(True, pending.daemon_active, pending.daemon_enabled)
+            desired[WEB_UNIT_NAME] = UnitState(True, pending.web_active, pending.web_enabled)
+        self.original, self.desired = original, desired
+        self._intent = ServiceIntent(
+            revision=pending.revision,
+            phase="stopping",
+            prefix=str(self.prefix),
+            daemon_active=desired[UNIT_NAME].active,
+            daemon_enabled=desired[UNIT_NAME].enabled,
+            web_active=desired[WEB_UNIT_NAME].active,
+            web_enabled=desired[WEB_UNIT_NAME].enabled,
+        )
 
     async def before_select(self, verified):
         """Suppress unsupported startup before the selector can name old code."""
         self.target_web = supports_web(verified)
+        await self._phase("selecting")
         if not self.target_web:
             web = await self._inspect(WEB_UNIT_NAME)
             desired = self.desired[WEB_UNIT_NAME]
@@ -286,6 +392,7 @@ class ManagedServicesController:
     async def _capture_intent(self):
         # Uninstall has no target release, but still must retire both owners.
         if self.original is None:
+            await self._load_intent()
             self.original = {unit: await self._inspect(unit) for unit in (UNIT_NAME, WEB_UNIT_NAME)}
             self.desired = dict(self.original)
 
@@ -298,6 +405,7 @@ class ManagedServicesController:
             # Capture both peers before the first externally visible mutation.
             for unit, client in clients.items():
                 owners[unit] = await capture_owner(client)
+            await self._phase("stopping")
             if current[WEB_UNIT_NAME].active:
                 try:
                     async with asyncio.timeout(25):
@@ -313,6 +421,7 @@ class ManagedServicesController:
                 if current[unit].exists:
                     await self.command(unit, "stop")
                 await verify_stopped(clients[unit], owners[unit])
+            await self._phase("stopped")
         finally:
             for owner in owners.values():
                 if owner is not None:
@@ -327,6 +436,9 @@ class ManagedServicesController:
             self.startup.update,
             lambda row: replace(row, suppressed=False, active=False, enabled=False),
         )
+        # An explicit uninstall supersedes any interrupted activation.
+        self._intent = await self._load_intent()
+        await self._finish()
 
     async def _poll(self, client, reference, predicate):
         deadline = asyncio.get_running_loop().time() + HEALTH_SECONDS
@@ -344,37 +456,37 @@ class ManagedServicesController:
     async def start(self, reference):
         if not isinstance(reference, ReleaseReference) or self.desired is None:
             raise ActivationError("Managed start has no recorded intent", code="bad_parameters")
-        web = await self._inspect(WEB_UNIT_NAME)
+        await self._phase("starting")
+        for unit in (UNIT_NAME, WEB_UNIT_NAME):
+            if unit == WEB_UNIT_NAME and not self.target_web:
+                continue
+            state = await self._inspect(unit)
+            target = self.desired[unit]
+            if not state.exists and (target.active or target.enabled):
+                raise ActivationError(
+                    "Managed unit must be restored explicitly", code="unit_missing"
+                )
+            if state.exists and state.enabled != target.enabled:
+                await self.command(unit, "enable" if target.enabled else "disable")
         desired = self.desired[WEB_UNIT_NAME]
         if self.target_web:
             saved = await owned_thread(self.startup.load)
             if saved.suppressed:
-                if not web.exists and (desired.active or desired.enabled):
-                    raise ActivationError(
-                        "Companion unit must be restored explicitly", code="unit_missing"
-                    )
-                if web.exists and web.enabled != desired.enabled:
-                    await self.command(WEB_UNIT_NAME, "enable" if desired.enabled else "disable")
                 await owned_thread(self.startup.update, lambda row: replace(row, suppressed=False))
         if self.desired[UNIT_NAME].active:
-            daemon = await self._inspect(UNIT_NAME)
-            if not daemon.exists:
-                raise ActivationError(
-                    "Daemon unit must be installed explicitly", code="unit_missing"
-                )
             await self.command(UNIT_NAME, "start")
             if not await self._poll(self.client, reference, local_release_healthy):
                 raise ActivationError("Daemon local health failed", code="local_health_failed")
         if self.target_web and desired.active:
-            if not web.exists:
-                raise ActivationError("Companion unit is missing", code="unit_missing")
             await self.command(WEB_UNIT_NAME, "start")
 
     async def healthy(self, reference):
-        for unit, client, wanted, predicate in (
-            (UNIT_NAME, self.client, self.desired[UNIT_NAME].active, local_release_healthy),
+        if self.desired is None:
+            return False
+        await self._phase("checking")
+        for client, wanted, predicate in (
+            (self.client, self.desired[UNIT_NAME].active, local_release_healthy),
             (
-                WEB_UNIT_NAME,
                 self.web_client,
                 self.target_web and self.desired[WEB_UNIT_NAME].active,
                 web_release_healthy,
@@ -384,10 +496,18 @@ class ManagedServicesController:
                 if not await self._poll(client, reference, predicate):
                     return False
             else:
-                if (await self._inspect(unit)).active:
-                    return False
                 try:
                     await verify_stopped(client, None)
                 except ActivationError:
                     return False
+        # The other unit may have exited during an extended health poll.
+        for unit, target in self.desired.items():
+            current = await self._inspect(unit)
+            supported = unit != WEB_UNIT_NAME or self.target_web
+            if (current.active, current.enabled) != (
+                supported and target.active,
+                supported and target.enabled,
+            ):
+                return False
+        await self._finish()
         return True

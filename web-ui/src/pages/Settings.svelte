@@ -53,7 +53,10 @@
   let loading = $state(false);
   let busy = $state(false);
   let confirmation = $state<'restart' | 'ring-logout' | 'discard' | null>(null);
-  let now = $state(Date.now());
+  let now = $state(performance.now());
+  let deadline = $state(0);
+  let paused = $state(false);
+  let challengeSession = $state<string | null>(null);
   let email = $state('');
   let ringPassword = $state('');
   let otp = $state('');
@@ -71,7 +74,7 @@
   );
   const unsettled = $derived(operation?.status === 'pending' || operation?.status === 'unknown');
   const challengeRemaining = $derived(
-    challenge?.expires_at ? Math.max(0, Math.ceil(challenge.expires_at - now / 1000)) : 0,
+    challenge ? Math.max(0, Math.ceil((deadline - now) / 1000)) : 0,
   );
   let accountEpoch: string | null = null;
   $effect(() => {
@@ -87,11 +90,12 @@
     accountEpoch = epoch;
   });
   $effect(() => {
-    if (challenge && challengeRemaining === 0) void cancelChallenge();
+    if (challenge && (challengeRemaining === 0 || challengeSession !== session.session_id))
+      void cancelChallenge();
   });
   onMount(() => {
     void load();
-    const timer = setInterval(() => (now = Date.now()), 1000);
+    const timer = setInterval(() => (now = performance.now()), 1000);
     setNavigationGuard(
       () => !dirty || window.confirm('Discard your unsaved server settings and leave this page?'),
     );
@@ -102,8 +106,14 @@
       }
     };
     const visibility = () => {
+      now = performance.now();
       if (document.hidden) {
-        void cancelChallenge();
+        if (challenge) {
+          challengeGeneration++;
+          paused = true;
+        } else paused = true;
+        email = '';
+        otp = '';
         ringPassword = '';
         currentPassword = '';
         newPassword = '';
@@ -216,25 +226,63 @@
       busy = false;
     }
   }
+  function rememberChallenge(value: RingChallenge) {
+    now = performance.now();
+    const lifetime = value.remaining_seconds ?? (value.expires_at ?? 0) - Date.now() / 1000;
+    deadline = now + Math.max(0, Math.min(300, lifetime)) * 1000;
+    challengeSession = session.session_id;
+    challenge = value;
+    paused = false;
+    email = '';
+  }
+  async function resumeChallenge() {
+    if (!fresh || busy || !paused || !challenge?.challenge_id || document.hidden) return;
+    const request = challengeGeneration;
+    busy = true;
+    error = '';
+    try {
+      const value = await api.post<RingChallenge>('ring/resume', {
+        challenge_id: challenge.challenge_id,
+      });
+      if (
+        !destroyed &&
+        request === challengeGeneration &&
+        value.challenge_id === challenge?.challenge_id
+      )
+        rememberChallenge(value);
+    } catch (e) {
+      if (destroyed || request !== challengeGeneration) return;
+      if (e instanceof ApiError && ['challenge_expired', 'account_changed'].includes(e.code))
+        await cancelChallenge();
+      error = errorMessage(e);
+    } finally {
+      busy = false;
+    }
+  }
   async function ringLogin(event: SubmitEvent) {
     event.preventDefault();
     if (busy || !fresh) return;
     busy = true;
     error = '';
     const request = ++challengeGeneration;
+    const owner = session.session_id;
+    paused = false;
     try {
       const value = await api.post<RingChallenge>('ring/login', {
         email,
         password: ringPassword,
         epoch: snapshot?.state?.epoch,
       });
-      if (destroyed || request !== challengeGeneration) {
+      if (destroyed || request !== challengeGeneration || owner !== session.session_id) {
         if (value.challenge_id)
           void api.delete(`ring/challenge/${value.challenge_id}`).catch(() => {});
         return;
       }
-      if (value.status === 'mfa_required') challenge = value;
-      else {
+      if (value.status === 'mfa_required') {
+        const hidden = paused || document.hidden;
+        rememberChallenge(value);
+        paused = hidden;
+      } else {
         challenge = null;
         showRing = false;
         email = '';
@@ -250,7 +298,7 @@
   }
   async function verifyOtp(event: SubmitEvent) {
     event.preventDefault();
-    if (!challenge?.challenge_id || busy) return;
+    if (!challenge?.challenge_id || busy || paused || !fresh || document.hidden) return;
     busy = true;
     error = '';
     const request = challengeGeneration;
@@ -266,7 +314,7 @@
         email = '';
         notify('Ring account connected.');
         await refresh();
-      } else challenge = value;
+      } else rememberChallenge(value);
     } catch (e) {
       error = errorMessage(e);
     } finally {
@@ -277,6 +325,7 @@
   async function cancelChallenge() {
     challengeGeneration++;
     const id = challenge?.challenge_id;
+    paused = false;
     challenge = null;
     ringPassword = '';
     otp = '';
@@ -352,15 +401,23 @@
     }
   }
   async function restartDaemon() {
-    if (!restart?.available || restart.selection_revision == null) return;
+    if (busy || !restart?.available || restart.selection_revision == null) return;
+    const revision = restart.selection_revision;
     confirmation = null;
     busy = true;
     error = '';
     const id = operationId();
     try {
+      if (
+        !(await reauthenticate()) ||
+        destroyed ||
+        document.hidden ||
+        revision !== restart?.selection_revision
+      )
+        return;
       restartOperation = await api.post<Operation>('restart', {
         operation_id: id,
-        expected_revision: restart.selection_revision,
+        expected_revision: revision,
       });
     } catch (e) {
       error = errorMessage(e);
@@ -442,7 +499,20 @@
   >
 </div>
 {#if showRing}<section class="group form-section">
-    {#if challenge}<form class="form" onsubmit={verifyOtp}>
+    {#if challenge && paused}
+      <p>
+        Ring verification is paused. Your code was cleared. This request expires in {challengeRemaining}
+        seconds.
+      </p>
+      <div class="actions">
+        <button disabled={busy} onclick={cancelChallenge}>Cancel verification</button>
+        <button
+          class="primary"
+          disabled={busy || !fresh || !challengeRemaining}
+          onclick={resumeChallenge}>Resume verification</button
+        >
+      </div>
+    {:else if challenge}<form class="form" onsubmit={verifyOtp}>
         <h3>Ring verification</h3>
         <p>
           Enter the verification code from Ring. This request expires in {challengeRemaining} seconds.
@@ -459,7 +529,7 @@
         <div class="actions">
           <button type="button" disabled={busy} onclick={cancelChallenge}
             >Cancel verification</button
-          ><button class="primary" disabled={busy || !challengeRemaining}>Verify</button>
+          ><button class="primary" disabled={!fresh || busy || !challengeRemaining}>Verify</button>
         </div>
       </form>
     {:else}<form class="form" onsubmit={ringLogin}>
@@ -555,7 +625,7 @@
       <Row
         title="Operating mode"
         subtitle={`Running: ${pretty(configuration.applied.mode)} · Saved revision ${configuration.saved.revision}`}
-        ><select aria-label="Operating mode" bind:value={draft.mode} disabled={busy}
+        ><select aria-label="Operating mode" bind:value={draft.mode} disabled={busy || unsettled}
           ><option value="homekit">HomeKit</option><option value="ring-only">Ring only</option
           >{#if configuration.saved.mode === 'compatibility' || configuration.saved.mode === 'dual'}<option
               value="compatibility">Compatibility</option
@@ -566,6 +636,7 @@
           <label
             >Plugin loopback host<input
               bind:value={draft.plugin_host}
+              disabled={busy || unsettled}
               required
               maxlength="255"
             /></label
@@ -575,11 +646,13 @@
               min="0"
               max="65535"
               bind:value={draft.plugin_port}
+              disabled={busy || unsettled}
               required
             /></label
           ><label
             >RTSP loopback host<input
               bind:value={draft.rtsp_host}
+              disabled={busy || unsettled}
               required
               maxlength="255"
             /></label
@@ -589,6 +662,7 @@
               min="0"
               max="65535"
               bind:value={draft.rtsp_port}
+              disabled={busy || unsettled}
               required
             /></label
           >

@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import logging
+import threading
 from contextlib import asynccontextmanager
 
 import aiohttp
@@ -1506,6 +1507,62 @@ async def test_old_epoch_replay_is_rejected_after_hello(tmp_path, monkeypatch):
     await server._security_middleware(request, server._event_socket)
     assert [message["type"] for message in socket.messages] == ["hello", "resync_required"]
     assert socket.close_code == 1012
+
+
+@pytest.mark.asyncio
+async def test_intercom_file_verification_never_blocks_loop_or_queued_pcm_admission(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    loop_thread = threading.get_ident()
+    stream = FakeIntercomStream()
+    verifying = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    checking_frame = False
+    calls = []
+    allowed = None
+
+    async def provider(_camera_id, *, admission):
+        nonlocal allowed
+        allowed = admission
+        return stream
+
+    server, tokens, issued, _events = _offline_server(
+        tmp_path, intercom_provider=provider, provider_admission=True
+    )
+    original = tokens.verify
+
+    def verify(token):
+        calls.append(threading.get_ident())
+        if checking_frame:
+            loop.call_soon_threadsafe(verifying.set)
+            assert release.wait(3)
+        return original(token)
+
+    async def receive():
+        nonlocal checking_frame
+        checking_frame = True
+        return SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=bytes(INTERCOM_FRAME_BYTES))
+
+    socket = _OfflineSocket(receive=receive)
+    monkeypatch.setattr(tokens, "verify", verify)
+    monkeypatch.setattr(plugin_api.web, "WebSocketResponse", lambda **kwargs: socket)
+    request = _PausedRequest(issued.token, path="/v1/intercom/42")
+    running = asyncio.create_task(server._security_middleware(request, server._intercom_socket))
+    try:
+        await asyncio.wait_for(verifying.wait(), 1)
+        assert loop_thread not in calls
+        before = len(calls)
+        assert allowed() and await asyncio.to_thread(allowed)
+        assert len(calls) == before and not stream.frames
+        assert await asyncio.to_thread(tokens.revoke, issued.identity.id)
+        assert not allowed() and not await asyncio.to_thread(allowed)
+    finally:
+        release.set()
+        await asyncio.wait_for(running, 2)
+    assert not stream.frames and stream.closed.is_set() and socket.close_code == 4003
 
 
 @pytest.mark.asyncio

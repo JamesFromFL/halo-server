@@ -42,6 +42,12 @@ def parser():
     )
     activate.add_argument("--manifest-sha256", required=True)
     activate.add_argument("--expected-revision", required=True, type=_revision)
+    preflight = commands.add_parser(
+        "preflight",
+        help="Check installed releases and recovery options on this host without changing state",
+    )
+    preflight.add_argument("--release-id", help="Optional staged recovery release to check")
+    preflight.add_argument("--manifest-sha256", help="Required with --release-id")
     rollback = commands.add_parser(
         "rollback", help="Activate previous code only if it can read current mutable state"
     )
@@ -144,7 +150,90 @@ async def _run(arguments, paths, *, factory=ReleaseActivator, service=None):
         return result.as_dict()
     if arguments.command == "rollback":
         return (await operation.rollback(expected_revision=arguments.expected_revision)).as_dict()
-    return await operation.uninstall(expected_revision=arguments.expected_revision)
+    if arguments.command == "uninstall":
+        return await operation.uninstall(expected_revision=arguments.expected_revision)
+    raise ActivationError(code="bad_parameters")
+
+
+def _preflight(arguments, paths):
+    """Check the host as it exists now. Never execute a staged release or change services."""
+    from halo_server.release import (
+        ReleaseError,
+        host_qualification,
+        installed_selection,
+        verify_release,
+    )
+    from halo_server.release_activation import READER_VERSION
+
+    candidate = None
+    if arguments.release_id is not None or arguments.manifest_sha256 is not None:
+        candidate = ReleaseReference(arguments.release_id, arguments.manifest_sha256).as_dict()
+    prefix = arguments.prefix
+    try:
+        selection, policy = installed_selection(prefix, paths.state_directory)
+        floor = policy["minimum_reader"]
+        if floor > READER_VERSION:
+            raise ActivationError(code="operator_reader_too_old")
+        roles = {
+            "active": selection["active"],
+            "previous": selection["previous"],
+            "candidate": candidate,
+        }
+        results = {}
+        hosts = {}
+        for role, reference in roles.items():
+            if reference is None:
+                results[role] = None
+                continue
+            identity = reference["release_id"]
+            try:
+                checked = verify_release(
+                    prefix / "releases" / identity,
+                    reference["manifest_sha256"],
+                    minimum_reader=floor,
+                )
+            except ReleaseError as exc:
+                results[role] = {"release_id": identity, "compatible": False, "code": exc.code}
+                continue
+            hosts[role] = {str(checked.interpreter)} | {
+                item["path"] for item in checked.payload["external_files"]
+            }
+            results[role] = {
+                "release_id": identity,
+                "compatible": True,
+                "reader_version": checked.reader_version,
+            }
+        # The standalone operator can run outside the managed launcher's
+        # shared guard. Never mix checks from different reader generations.
+        if installed_selection(prefix, paths.state_directory) != (selection, policy):
+            raise ActivationError(code="selection_changed")
+    except ReleaseError as exc:
+        raise ActivationError(code=exc.code) from exc
+
+    recovery = [
+        role
+        for role in ("previous", "candidate")
+        if role in hosts and roles[role]["release_id"] != selection["active"]["release_id"]
+    ]
+    active_ok = "active" in hosts
+    ready = active_ok and bool(recovery) and (candidate is None or "candidate" in hosts)
+    shared = set()
+    for role in recovery:
+        shared.update(hosts.get("active", set()) & hosts[role])
+    return {
+        "status": "ready" if ready else "blocked",
+        "selection_revision": selection["revision"],
+        "minimum_reader": floor,
+        "current_host": host_qualification(),
+        "shared_host_files": sorted(shared),
+        "recovery": recovery,
+        "active_can_read_after_candidate": (
+            results["active"]["reader_version"] >= results["candidate"]["reader_version"]
+            if active_ok and "candidate" in hosts
+            else None
+        ),
+        **results,
+    }
 
 
 def main(argv=None):
@@ -161,6 +250,10 @@ def main(argv=None):
             render = render_user_unit if arguments.command == "unit" else render_web_unit
             sys.stdout.write(render(prefix, state_directory=paths.state_directory))
             return 0
+        if arguments.command == "preflight":
+            result = _preflight(arguments, paths)
+            print(json.dumps(result, separators=(",", ":"), sort_keys=True))
+            return 0 if result["status"] == "ready" else 1
         _drop_operator_guard(paths)
         result = asyncio.run(_run(arguments, paths))
         print(json.dumps(result, separators=(",", ":"), sort_keys=True))

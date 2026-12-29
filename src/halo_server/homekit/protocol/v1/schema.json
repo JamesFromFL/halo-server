@@ -3925,6 +3925,16 @@
         },
         "configuration": {
           "$ref": "#/$defs/recording_configuration"
+        },
+        "timing": {
+          "type": "object",
+          "description": "Optional Linux monotonic clock observations from the HAP delegate. Diagnostic only.",
+          "required": ["requested_at_ms", "motion_at_ms"],
+          "properties": {
+            "requested_at_ms": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "motion_at_ms": {"type": ["integer", "null"], "minimum": 0, "maximum": 9007199254740991}
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false

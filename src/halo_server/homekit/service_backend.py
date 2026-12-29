@@ -29,6 +29,7 @@ from halo_server.ring.devices import (
     summarize_device,
     supports_ring_camera_snapshot,
 )
+from halo_server.ring.inventory import unique_device
 
 if TYPE_CHECKING:
     from halo_server.service import HaloService
@@ -189,25 +190,17 @@ class ServiceHomeKitBackend:
                 or self._account != (scope.profile_id, scope.account_generation)
             ):
                 return False
-            # Do not rebuild every camera DTO for every delivery/PCM frame.
-            # Check exact current SDK ownership, including duplicate IDs, while
-            # leaving generation allocation and metadata serialization in inventory().
+            # The SDK generation owns an index built after duplicate validation.
+            # Compare the exact wrapper on every frame, including before the
+            # daemon has reconciled a replacement generation.
             try:
-                matches = [
-                    device
-                    for device in client.all_devices
-                    if type(identifier := getattr(device, "id", None)) in {str, int}
-                    and str(identifier).strip() == scope.camera_id
-                ]
+                current = unique_device(client, scope.camera_id)
             except Exception:
                 return False
             return (
-                len(matches) == 1
-                and matches[0] is present[0]
-                and (
-                    getattr(service._sessions, "active_context", None) == context
-                    and service._account_authority_current()
-                )
+                current is present[0]
+                and getattr(service._sessions, "active_context", None) == context
+                and service._account_authority_current()
             )
 
     def diagnostic_scope_current(

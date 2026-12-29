@@ -13,6 +13,7 @@ from halo_server.homekit.text import literal_text
 from halo_server.private_json import MAX_REVISION, PrivateJsonError, PrivateJsonStore
 
 MAX_AUDIO_SETTINGS = 256
+SETTINGS_VERSION = 2
 
 
 class AudioSettingsError(PrivateJsonError):
@@ -39,6 +40,14 @@ class AudioPreferences:
         ):
             raise AudioSettingsError("Audio volumes must be whole percentages")
 
+    def changes_authority(self, other: AudioPreferences) -> bool:
+        return (
+            self.microphone_muted != other.microphone_muted
+            or self.speaker_muted != other.speaker_muted
+            or bool(self.microphone_volume) != bool(other.microphone_volume)
+            or bool(self.speaker_volume) != bool(other.speaker_volume)
+        )
+
 
 @dataclass(frozen=True)
 class CameraAudioSettings:
@@ -48,6 +57,7 @@ class CameraAudioSettings:
     microphone: bool
     speaker: bool
     preferences: AudioPreferences = field(default_factory=AudioPreferences)
+    preferences_revision: int = 1
 
     def __post_init__(self):
         if (
@@ -60,6 +70,8 @@ class CameraAudioSettings:
             or self.speaker
             and not self.microphone
             or not isinstance(self.preferences, AudioPreferences)
+            or type(self.preferences_revision) is not int
+            or not 0 <= self.preferences_revision <= MAX_REVISION
         ):
             raise AudioSettingsError("Audio accessory identity or graph is invalid")
         AudioPreferences(**asdict(self.preferences))
@@ -68,25 +80,25 @@ class CameraAudioSettings:
     def key(self):
         return self.profile_id, self.camera_id
 
-    def wire(self, revision):
+    def wire(self):
         return {
             "microphone": self.microphone,
             "speaker": self.speaker,
             **asdict(self.preferences),
-            "revision": revision,
+            "revision": self.preferences_revision,
         }
 
 
 @dataclass(frozen=True)
 class AudioSettings:
-    version: int = 1
+    version: int = SETTINGS_VERSION
     revision: int = 0
     entries: tuple[CameraAudioSettings, ...] = ()
 
     def __post_init__(self):
         if (
             type(self.version) is not int
-            or self.version != 1
+            or self.version != SETTINGS_VERSION
             or type(self.revision) is not int
             or not 0 <= self.revision <= MAX_REVISION
             or not isinstance(self.entries, tuple)
@@ -133,14 +145,19 @@ def _decode_enrollment(payload):
 
 
 def _decode(payload):
-    if set(payload) != {"version", "revision", "entries"} or not isinstance(
-        payload["entries"], list
+    if (
+        set(payload) != {"version", "revision", "entries"}
+        or not isinstance(payload["entries"], list)
+        or type(payload["version"]) is not int
+        or payload["version"] not in (1, SETTINGS_VERSION)
     ):
         raise AudioSettingsError("Audio settings have an invalid format")
     if len(payload["entries"]) > MAX_AUDIO_SETTINGS:
         raise AudioSettingsError("Audio settings exceed the retained identity limit")
     entries = []
     fields = {"profile_id", "camera_id", "accessory_id", "microphone", "speaker", "preferences"}
+    if payload["version"] == SETTINGS_VERSION:
+        fields.add("preferences_revision")
     for raw in payload["entries"]:
         if (
             not isinstance(raw, dict)
@@ -150,14 +167,15 @@ def _decode(payload):
         ):
             raise AudioSettingsError("Audio camera settings have an invalid format")
         try:
-            entries.append(
-                CameraAudioSettings(
-                    **(raw | {"preferences": AudioPreferences(**raw["preferences"])})
-                )
-            )
+            # v1 advertised the file revision on every camera. Preserve those
+            # exact tokens until the next durable edit writes the new schema.
+            row = dict(raw)
+            row["preferences"] = AudioPreferences(**raw["preferences"])
+            row.setdefault("preferences_revision", payload["revision"])
+            entries.append(CameraAudioSettings(**row))
         except TypeError as exc:
             raise AudioSettingsError("Audio camera settings have an invalid format") from exc
-    return AudioSettings(**(payload | {"entries": tuple(entries)}))
+    return AudioSettings(revision=payload["revision"], entries=tuple(entries))
 
 
 class AudioSettingsStore(PrivateJsonStore[AudioSettings]):
@@ -195,10 +213,22 @@ class AudioSettingsStore(PrivateJsonStore[AudioSettings]):
         proposed = {row.key: row for row in snapshot.entries}
         for old in current.entries:
             new = proposed.get(old.key)
-            if new is None or replace(old, preferences=new.preferences) != new:
+            if (
+                new is None
+                or replace(
+                    old,
+                    preferences=new.preferences,
+                    preferences_revision=new.preferences_revision,
+                )
+                != new
+            ):
                 raise AudioSettingsError(
                     "Audio graph identities cannot be replaced or removed implicitly"
                 )
+            if new.preferences_revision != old.preferences_revision + int(
+                new.preferences != old.preferences
+            ):
+                raise AudioSettingsError("Audio preferences revision must advance exactly once")
         return super()._save_locked(directory, current, snapshot)
 
     def reconcile(self, registry: CameraRegistry, inventory: NativeInventory):
@@ -247,19 +277,25 @@ class AudioSettingsStore(PrivateJsonStore[AudioSettings]):
     def set_preferences(
         self, profile_id, camera_id, accessory_id, preferences, *, expected_revision
     ):
+        """Compare the camera revision inside the file transaction, preserving other rows."""
         if not isinstance(preferences, AudioPreferences):
             raise AudioSettingsError("Audio preferences must be a validated snapshot")
+        self._expected(expected_revision)
 
         def change(current):
             row = current.camera(profile_id, camera_id)
             if row is None or row.accessory_id != accessory_id:
                 raise AudioSettingsError("Audio settings do not belong to this accessory")
+            if row.preferences_revision != expected_revision:
+                raise AudioSettingsConflict("Audio settings changed; reload before saving")
+            if row.preferences == preferences:
+                return current
+            updated = replace(
+                row, preferences=preferences, preferences_revision=row.preferences_revision + 1
+            )
             return replace(
                 current,
-                entries=tuple(
-                    replace(item, preferences=preferences) if item is row else item
-                    for item in current.entries
-                ),
+                entries=tuple(updated if item is row else item for item in current.entries),
             )
 
-        return self.update(change, expected_revision=expected_revision)
+        return self.update(change)

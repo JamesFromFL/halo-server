@@ -117,12 +117,27 @@ def test_saved_configuration_precedes_defaults_and_explicit_arguments_override_w
     assert paths.configuration_file.read_bytes() == original
 
 
-def test_missing_configuration_keeps_legacy_defaults(tmp_path):
+def test_missing_configuration_uses_direct_homekit(tmp_path):
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     effective = cli._configuration_from_args(paths, build_parser().parse_args(["daemon"]))
     assert effective == ServerConfiguration()
-    assert effective.compatibility_enabled
+    assert effective.homekit_enabled and not effective.compatibility_enabled
     assert not paths.configuration_file.exists()
+
+
+@pytest.mark.parametrize("mode", list(ServerMode))
+def test_saved_modes_survive_default_change_and_one_run_compatibility_opt_in(tmp_path, mode):
+    paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
+    store = ConfigurationStore(paths.configuration_file)
+    parser = build_parser()
+    explicit = parser.parse_args(["daemon", "--mode", "compatibility"])
+    assert cli._configuration_from_args(paths, explicit).compatibility_enabled
+    assert not paths.configuration_file.exists()
+    saved = store.save(ServerConfiguration(mode=mode, rtsp_port=19876))
+    original = paths.configuration_file.read_bytes()
+    assert cli._configuration_from_args(paths, explicit).mode is ServerMode.COMPATIBILITY
+    assert cli._configuration_from_args(paths, parser.parse_args(["daemon"])) == saved
+    assert paths.configuration_file.read_bytes() == original
 
 
 def test_corrupt_configuration_startup_is_visible_without_traceback_or_raw_content(

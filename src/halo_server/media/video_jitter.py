@@ -12,6 +12,8 @@ from collections import deque
 
 from aiortc.jitterbuffer import JitterBuffer, JitterFrame
 
+from halo_server.media import aiortc_compat as rtc
+
 PACKET_CAPACITY = 512
 MAX_BUFFER_BYTES = 1024 * 1024  # payload plus aiortc's depayloaded copy
 MAX_PENDING_TIMESTAMPS = 3
@@ -380,7 +382,7 @@ class VideoJitterBuffer:
     def __init__(self, receiver):
         # aiortc 1.15.0 populates this dictionary in place during receive().
         # Retaining the receiver would create a cycle holding buffered media.
-        self._codecs = receiver._RTCRtpReceiver__codecs
+        self._codecs = getattr(receiver, rtc.CODECS)
         self._capacity = PACKET_CAPACITY
         self._h264 = H264JitterBuffer()
         self._fallback = JitterBuffer(capacity=PACKET_CAPACITY, is_video=True)

@@ -33,7 +33,7 @@ export function validNoncamera(value: unknown): value is NoncameraState {
     state.safety.panic_enabled === false &&
     state.safety.emergency_dispatch_enabled === false &&
     Array.isArray(state.devices) &&
-    state.devices.length <= 256 &&
+    state.devices.length <= 1024 &&
     new Set(state.devices.map((device) => device?.id)).size === state.devices.length &&
     state.devices.every((device) => {
       if (!device || typeof device !== 'object') return false;

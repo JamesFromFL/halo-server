@@ -472,6 +472,7 @@ async def test_publication_advertises_all_seven_cameras_and_revokes_only_lost_vi
 @pytest.mark.asyncio
 async def test_restored_seven_camera_bridge_requires_one_real_event_and_matching_request(tmp_path):
     from time import monotonic
+    from types import SimpleNamespace
     from uuid import uuid4
 
     from test_homekit_admin import ring_event
@@ -525,6 +526,21 @@ async def test_restored_seven_camera_bridge_requires_one_real_event_and_matching
         service._process_event(motion)
         assert set(owner._pending) == {target.source_key}
         assert not manager.opens and not service._media_sessions and client.submissions == 0
+        before_open = broker.recording_trace.snapshot(target)
+        assert before_open["timings_ms"]["push_received"] is not None
+        assert before_open["timings_ms"]["motion_sent"] is None
+        assert before_open["timings_ms"]["request"] is None
+
+        async def send(kind, payload, **kwargs):
+            assert kind == "event_state" and payload["motion"] is True
+
+        runtime = bridge._runtime
+        try:
+            bridge._runtime = SimpleNamespace(send=send)
+            await bridge._send_event("event_state", {"scope": asdict(target), "motion": True})
+        finally:
+            bridge._runtime = runtime
+        motion_ms = int(monotonic() * 1000)
         data = {
             "job_id": str(uuid4()),
             "scope": asdict(scopes[1]),
@@ -533,6 +549,7 @@ async def test_restored_seven_camera_bridge_requires_one_real_event_and_matching
         _, other = await rpc(broker, boot, "recording_open", data)
         assert other["payload"]["status"] == "rejected" and not manager.opens
         data["scope"] = asdict(target)
+        data["timing"] = {"motion_at_ms": motion_ms, "requested_at_ms": int(monotonic() * 1000)}
         service._process_event(
             replace(
                 motion, event_id="late", occurred_at=motion.occurred_at - 15, source_expires_in=30
@@ -544,6 +561,12 @@ async def test_restored_seven_camera_bridge_requires_one_real_event_and_matching
         active = [row for row in page["cameras"] if row["trace"] and row["trace"]["active"]]
         assert [row["camera_id"] for row in active] == [target.camera_id]
         trace = active[0]["trace"]
+        offsets = trace["timings_ms"]
+        assert trace["trace_id"] == before_open["trace_id"]
+        assert 0 <= offsets["push_received"] <= offsets["motion_sent"]
+        assert offsets["motion_sent"] <= offsets["motion_applied"] + 1  # Whole ms on the wire.
+        assert offsets["motion_applied"] <= offsets["request"] <= offsets["request_received"]
+        assert offsets["first_idr"] is offsets["acknowledged"] is offsets["released"] is None
         assert trace["owner"] == "homekit_recording" and 0 < trace["deadline_ms"] <= 150_000
         assert trace["stages"]["trigger"]["outcome"] == "offered"
         assert trace["stages"]["source"]["outcome"] == "ready"

@@ -21,9 +21,9 @@ from halo_server.media.manager import owned_thread, settle_owned
 from halo_server.paths import open_private_directory
 from halo_server.private_json import MAX_REVISION, PrivateJsonError, PrivateJsonStore
 
-READER_VERSION = 17
-# Raise the floor before event-only recording settings can be migrated.
-# Older readers must never interpret an opt-in as permission to keep media open.
+# Reader 19 also accepts an intentionally emptied, enrolled registry following
+# owner reclamation. Advance the floor before a new build can write that state.
+READER_VERSION = 19
 MINIMUM_READER = 14
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -413,6 +413,45 @@ class ReleaseActivator:
                 await settle_owned(self._task)
             raise
 
+    async def _restore_selected(self, gate, failure):
+        """Restore only the selector and reader floor actually present after failure."""
+        try:
+            try:
+                selected = await owned_thread(self.selection.load)
+                policy = await owned_thread(self.policy.load)
+                current = selected.active
+                if current is None:
+                    raise ActivationError(code="activation_pending")
+                if policy.minimum_reader > READER_VERSION:
+                    raise ActivationError(code="operator_reader_too_old")
+                verified = await owned_thread(
+                    self.verify,
+                    self.prefix / "releases" / current.release_id,
+                    current.manifest_sha256,
+                    policy.minimum_reader,
+                )
+                if not _integer(verified.reader_version, policy.minimum_reader):
+                    raise ActivationError(code="reader_too_old")
+                await self.service.configure(verified)
+                await self.service.before_select(verified)
+            finally:
+                gate.close()
+            await self.service.start(current)
+            if not await self.service.healthy(current):
+                raise ActivationError(code="local_health_failed")
+        except Exception as error:
+            cause = getattr(error, "code", None)
+            code = (
+                "rollback_incompatible"
+                if cause in {"operator_reader_too_old", "reader_too_old"}
+                else "activation_pending"
+            )
+            raise ActivationError(
+                "Service restoration is pending. Retry with a compatible verified release.",
+                code=code,
+                possibly_saved=getattr(failure, "possibly_saved", False),
+            ) from error
+
     async def _activate(self, reference, revision, rollback):
         global_lock = InstallLock(self.state_directory, name="release-install.lock")
         lock = gate = None
@@ -457,32 +496,35 @@ class ReleaseActivator:
             # EX is nonblocking and only succeeds after daemon AND all inherited
             # native/adapter owners retired. A PID disappearing is not proof.
             gate = self.guard()
-            # Another prefix may have raised the canonical floor while this
-            # transaction verified artifacts or waited for old processes.
-            policy = await owned_thread(self.policy.load)
-            if policy.minimum_reader > READER_VERSION:
-                raise ActivationError(
-                    "Activation operator cannot read current mutable policy",
-                    code="operator_reader_too_old",
-                )
-            if reader < policy.minimum_reader:
-                raise ActivationError(
-                    "Selected code cannot read current mutable state", code="reader_too_old"
-                )
-            await owned_thread(mode_store.prepare, self.initial_mode)
-            if selected.active is None:
-                await owned_thread(self.install, verified)
-            before_select = getattr(self.service, "before_select", None)
-            if before_select is not None:
-                await before_select(verified)
-            policy = await owned_thread(self.policy.advance, reader)
             try:
+                # Another prefix may have raised the canonical floor while this
+                # transaction verified artifacts or waited for old processes.
+                policy = await owned_thread(self.policy.load)
+                if policy.minimum_reader > READER_VERSION:
+                    raise ActivationError(
+                        "Activation operator cannot read current mutable policy",
+                        code="operator_reader_too_old",
+                    )
+                if reader < policy.minimum_reader:
+                    raise ActivationError(
+                        "Selected code cannot read current mutable state", code="reader_too_old"
+                    )
+                await owned_thread(mode_store.prepare, self.initial_mode)
+                if selected.active is None:
+                    await owned_thread(self.install, verified)
+                before_select = getattr(self.service, "before_select", None)
+                if before_select is not None:
+                    await before_select(verified)
+                policy = await owned_thread(self.policy.advance, reader)
                 selected = await owned_thread(
                     self.selection.activate, reference, expected_revision=revision
                 )
-            except ActivationError:
-                # Never pretend the old selection survived a post-replace error.
-                selected = await owned_thread(self.selection.load)
+            except Exception as error:
+                if getattr(self.service, "activation_pending", False):
+                    recovery_gate, gate = gate, None
+                    await self._restore_selected(recovery_gate, error)
+                elif getattr(error, "possibly_saved", False):
+                    await owned_thread(self.selection.load)
                 raise
             gate.close()
             gate = None
@@ -492,7 +534,9 @@ class ReleaseActivator:
                     raise ActivationError(
                         "Managed release failed local health checks", code="local_health_failed"
                     )
-            except Exception:
+            except Exception as error:
+                if getattr(error, "code", None) == "intent_completion_failed":
+                    raise
                 await self.service.stop()
                 gate = self.guard()
                 policy = await owned_thread(self.policy.load)
@@ -523,7 +567,9 @@ class ReleaseActivator:
                     await self.service.start(previous)
                     if not await self.service.healthy(previous):
                         raise ActivationError(code="local_health_failed")
-                except Exception:
+                except Exception as error:
+                    if getattr(error, "code", None) == "intent_completion_failed":
+                        raise
                     await self.service.stop()
                     gate = self.guard()
                     return ActivationResult("stopped", selected, policy, "rollback_health_failed")

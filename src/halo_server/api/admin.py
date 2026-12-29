@@ -24,6 +24,7 @@ MAX_REQUEST_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_SOCKET_PATH_BYTES = 100
 MAX_CONNECTIONS = 16
+SIREN_STOP_RESERVE = 4
 READ_TIMEOUT = 5.0
 HANDLER_TIMEOUT = 90.0
 WRITE_TIMEOUT = 5.0
@@ -31,6 +32,10 @@ CLOSE_TIMEOUT = 1.0
 STOP_TIMEOUT = 5.0
 
 AdminHandler = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+
+def is_siren_stop(params: dict[str, Any]) -> bool:
+    return params.get("control") == "siren" and params.get("enabled") is False
 
 
 class AdminProtocolError(RuntimeError):
@@ -50,6 +55,7 @@ class AdminServer:
         handler: AdminHandler,
         *,
         max_connections: int = MAX_CONNECTIONS,
+        reserve_siren_stops: bool = False,
         read_timeout: float = READ_TIMEOUT,
         handler_timeout: float = HANDLER_TIMEOUT,
         write_timeout: float = WRITE_TIMEOUT,
@@ -62,6 +68,7 @@ class AdminServer:
         if max_connections < 1:
             raise ValueError("Admin connection limit must be positive")
         self._max_connections = max_connections
+        self._stop_reserve = SIREN_STOP_RESERVE if reserve_siren_stops else 0
         self._read_timeout = read_timeout
         self._handler_timeout = handler_timeout
         self._write_timeout = write_timeout
@@ -136,11 +143,15 @@ class AdminServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        if self._stopping or len(self._connections) >= self._max_connections:
+        active = len(self._connections)
+        if self._stopping or active >= self._max_connections + self._stop_reserve:
             writer.close()
             writer.transport.abort()
             return
-        task = asyncio.create_task(self._handle_connection(reader, writer), name="admin-request")
+        task = asyncio.create_task(
+            self._handle_connection(reader, writer, stop_only=active >= self._max_connections),
+            name="admin-request",
+        )
         self._connections[task] = writer
         task.add_done_callback(self._connection_finished)
 
@@ -158,9 +169,11 @@ class AdminServer:
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        *,
+        stop_only: bool = False,
     ) -> None:
         try:
-            await self._respond(reader, writer)
+            await self._respond(reader, writer, stop_only=stop_only)
         finally:
             await _close_writer(writer, self._close_timeout)
 
@@ -168,6 +181,8 @@ class AdminServer:
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        *,
+        stop_only: bool,
     ) -> None:
         request_id: str | int | None = None
         method: str | None = None
@@ -187,6 +202,8 @@ class AdminServer:
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise AdminProtocolError("bad_json", "Admin request is not valid JSON") from exc
             request_id, method, params = _validate_request(request)
+            if stop_only and not (method == "camera_control" and is_siren_stop(params)):
+                raise AdminProtocolError("busy", "Admin connections are at capacity")
             deadline = asyncio.get_running_loop().time() + self._handler_timeout
             async with asyncio.timeout(self._handler_timeout):
                 result = await self._handler(method, params)

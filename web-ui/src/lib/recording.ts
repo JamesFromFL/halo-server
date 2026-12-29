@@ -75,6 +75,66 @@ const stages: Record<string, [string, Record<string, string>]> = {
   stop: ['Recording source', { released: 'Released', cleanup_failed: 'Cleanup failed' }],
 };
 
+const failures: Record<string, string> = {
+  source_timeout: 'Ring stream timed out',
+  source_failed: 'Ring stream failed',
+  invalid_output: 'Invalid recording output',
+  timeout: 'Recording timed out',
+  no_keyframe: 'No decodable keyframe',
+  audio_alignment: 'Audio timing mismatch',
+  cadence: 'Video frame rate mismatch',
+  continuity: 'Media discontinuity',
+  encoder: 'Encoder failed',
+  transport: 'Transfer failed',
+  cleanup_pending: 'Release unconfirmed',
+};
+
+const timingLabels: Record<string, string> = {
+  push_received: 'Push received',
+  motion_sent: 'Motion sent to adapter',
+  motion_applied: 'HomeKit motion updated',
+  request: 'Home hub requested recording',
+  request_received: 'Request reached Halo',
+  source_ready: 'Source ready',
+  first_idr: 'First keyframe',
+  first_audio: 'First audio',
+  first_fragment: 'First fragment',
+  final_fragment: 'Final fragment',
+  acknowledged: 'Home hub acknowledged',
+  released: 'Source released',
+};
+
+function timeline(value: unknown) {
+  if (!object(value)) return [];
+  return Object.entries(timingLabels)
+    .flatMap(([key, title]) => {
+      const offset = value[key];
+      if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || Math.abs(offset) > 3600000)
+        return [];
+      return [{ title, offset, time: (offset < 0 ? '−' : '+') + duration(Math.abs(offset)) }];
+    })
+    .sort((a, b) => a.offset - b.offset);
+}
+
+export function deliveryLabel(
+  fresh: boolean,
+  device: Device,
+  detail: ReturnType<typeof recordingActivity> = null,
+) {
+  if (!fresh) return 'Delivery unknown';
+  const failure = device.homekit.delivery_failure;
+  if (failure) return label(failures, failure);
+  const latest = device.homekit.latest_delivery;
+  if (latest && Object.hasOwn(stages, latest.stage)) {
+    const [title, labels] = stages[latest.stage];
+    return title + ' · ' + label(labels, latest.outcome);
+  }
+  return (
+    detail?.failure ??
+    (detail ? detail.latest.title + ' · ' + detail.latest.result : 'No delivery reported')
+  );
+}
+
 const endings: Record<string, string> = {
   quiet: 'Activity stopped',
   new_incident: 'New event',
@@ -133,6 +193,13 @@ export function recordingActivity(fresh: boolean, trace: unknown) {
   return {
     entries,
     latest,
+    timings: timeline(trace.timings_ms),
+    traceId:
+      typeof trace.trace_id === 'string' && /^[a-f0-9]{12}$/.test(trace.trace_id)
+        ? trace.trace_id
+        : null,
+    failure: trace.failure_code == null ? null : label(failures, trace.failure_code),
+    prebuffer: duration(trace.prebuffer_ms),
     active: trace.active,
     cleanupFailed: trace.end_reason === 'cleanup_failed',
     owner: trace.active && trace.owner === 'homekit_recording' ? 'HomeKit recording' : null,

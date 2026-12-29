@@ -230,6 +230,24 @@ def test_disabled_native_mode_has_no_inventory_authority(tmp_path, mode):
     assert service._homekit_backend.inventory().cameras == ()
 
 
+def test_first_run_homekit_requires_no_legacy_listeners_or_plugin_store(tmp_path, monkeypatch):
+    import sys
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("Direct startup touched a compatibility resource")
+
+    monkeypatch.setitem(sys.modules, "halo_server.media.rtsp", None)
+    monkeypatch.setattr("halo_server.service.PluginTokenStore", unexpected)
+    service = HaloService(
+        ServerPaths(tmp_path / "state", tmp_path / "run"),
+        plugin_api_factory=unexpected,
+        rtsp_gateway_factory=unexpected,
+    )
+    assert service._homekit_bridge is not None
+    assert not service.status()["integrations"]["api"]["enabled"]
+    assert service._rtsp_gateway is None
+
+
 @pytest.mark.parametrize("mode", [ServerMode.HOMEKIT, ServerMode.RING_ONLY])
 def test_modes_reject_accidental_compatibility_listeners(tmp_path, mode):
     with pytest.raises(ValueError, match="Compatibility listeners"):
@@ -483,3 +501,62 @@ def test_scope_delivery_guard_checks_live_identity_without_rebuilding_metadata(t
 
     fabricated = replace(scope, profile_id=sessions.active_scope.profile_id, account_generation=2)
     assert not backend.scope_current(fabricated)
+
+
+def test_unindexed_client_rejects_duplicate_camera_owners_between_publications(tmp_path):
+    service, client, _ = service_fixture(tmp_path)
+    scope = service._homekit_backend.inventory().cameras[0].scope
+    client.all_devices.append(Camera(42))
+    assert not service._homekit_backend.scope_current(scope)
+    assert service._find_media_device(scope.camera_id) is None
+    assert not service._camera_privacy_allowed(scope.camera_id, "live", homekit=True)
+
+
+@pytest.mark.asyncio
+async def test_sdk_index_checks_every_frame_without_enumeration_and_revokes_replacements(
+    tmp_path, monkeypatch
+):
+    from ring_doorbell.ring import RingDevices
+    from test_ring_client import _camera_row, _real_sdk_ring
+
+    from halo_server.ring.client import RingClient
+
+    rows = [_camera_row(i, settings=Camera()._attrs["settings"]) for i in range(1, 65)]
+    ring, _ = _real_sdk_ring(rows)
+    client = RingClient()
+    client._ring, client._authenticated = ring, True
+    first = (await client._async_refresh_devices(None, -1))[0]
+    service, _, sessions = service_fixture(tmp_path, cameras=[])
+    sessions.active_client = service._media_client = client
+    service._remember_camera_privacy(client)
+    backend = service._homekit_backend
+    scope = backend.inventory().cameras[0].scope
+
+    def forbidden(_self):
+        raise AssertionError("authorization enumerated the entire device inventory")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RingDevices, "all_devices", property(forbidden))
+        for _ in range(100):
+            assert backend.scope_current(scope)
+            assert service._find_media_device(scope.camera_id) is first
+            assert service._camera_privacy_allowed(scope.camera_id, "live", homekit=True)
+
+    rows.append(rows[0])
+    with pytest.raises(ValueError, match="ambiguous"):
+        await client._async_refresh_devices(None, -1)
+    assert client.unique_device("1") is first
+    rows.pop()
+    rows[0]["device_id"] = "replacement"
+    await client._async_refresh_devices(None, -1)
+    # The adapter has not requested a new inventory yet.
+    assert not backend.scope_current(scope)
+    assert not service._camera_privacy_allowed(scope.camera_id, "live", homekit=True)
+    new = backend.inventory().cameras[0].scope
+    assert new.device_generation > scope.device_generation and backend.scope_current(new)
+    rows.pop(0)
+    await client._async_refresh_devices(None, -1)
+    assert not backend.scope_current(new)
+    assert client.unique_device("1") is None
+    client._detach_session()
+    assert client.unique_device("2") is None

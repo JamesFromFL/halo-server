@@ -1,5 +1,6 @@
 /** Isolated browser fixture: no Ring credentials, HomeKit publication, or physical commands. */
 import { testBrowser } from './browser-engine.mjs';
+import { expect } from '@playwright/test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
@@ -11,7 +12,10 @@ const staticRoot = process.env.HALO_STATIC_ROOT || resolve(root, '../src/halo_se
 const output = process.env.HALO_BROWSER_OUTPUT;
 if (output && !output.startsWith('/')) throw new Error('HALO_BROWSER_OUTPUT must be absolute');
 if (output) await mkdir(output, { recursive: true });
-const requests = [];
+const expectedCameraReads = ['controls', 'pairing', 'privacy', 'recording', 'selection'].map(
+  (endpoint) => `GET /api/web/v1/${endpoint}`,
+);
+const cameraRequests = [];
 const mutations = [];
 const bridgeMutations = [];
 let uncertainBridgeSave = false;
@@ -173,7 +177,7 @@ const state = {
 };
 const snapshot = () => ({
   schema: 1,
-  web: { boot_id: 'web-test', observed_at: Date.now() / 1000 },
+  web: { observation_age_seconds: 0, boot_id: 'web-test', observed_at: Date.now() / 1000 },
   daemon: { available: true, stale: false, observed_at: Date.now() / 1000, error: null },
   state,
   cursor: String(Date.now()),
@@ -184,12 +188,11 @@ const publish = () => {
 };
 const server = createServer(async (request, response) => {
   const path = new URL(request.url, 'http://localhost').pathname;
-  requests.push({ method: request.method, path });
   const send = (result, status = 200) => {
     response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     response.end(JSON.stringify({ ok: status < 400, result }));
   };
-  if (path === '/api/web/v1/session')
+  if (path === '/api/web/v1/session' && request.method === 'GET')
     return send({
       authenticated: true,
       setup_required: false,
@@ -197,8 +200,8 @@ const server = createServer(async (request, response) => {
       reauthenticated: true,
       session_id: 'test-session',
     });
-  if (path === '/api/web/v1/state') return send(snapshot());
-  if (path === '/api/web/v1/events') {
+  if (path === '/api/web/v1/state' && request.method === 'GET') return send(snapshot());
+  if (path === '/api/web/v1/events' && request.method === 'GET') {
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
     subscribers.add(response);
     publish();
@@ -266,7 +269,11 @@ const server = createServer(async (request, response) => {
     publish();
     return send({ operation_id: value.operation_id, status: 'completed' });
   }
-  if (/^\/api\/web\/v1\/(selection|pairing|recording|controls|privacy)$/.test(path))
+  if (path.startsWith('/api/')) {
+    // Record every other API request, including unknown routes and wrong methods.
+    const call = `${request.method} ${request.url}`;
+    cameraRequests.push(call);
+    if (!expectedCameraReads.includes(call)) return send({}, 404);
     return send({
       ...monitoring.scope,
       boot_id: 'adapter-test',
@@ -274,7 +281,7 @@ const server = createServer(async (request, response) => {
       registry_revision: 1,
       cameras: [],
     });
-  if (path.startsWith('/api/')) return send({}, 404);
+  }
   const file = resolve(staticRoot, `.${path === '/' ? '/index.html' : path}`);
   if (relative(staticRoot, file).startsWith('..')) {
     response.writeHead(404);
@@ -304,16 +311,13 @@ const browser = await testBrowser.launch({ headless: true });
 const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
 const page = await context.newPage();
 page.on('pageerror', (error) => errors.push(error.message));
-const cameraRequests = () =>
-  requests.filter((request) =>
-    /^\/api\/web\/v1\/(selection|pairing|recording|controls|privacy)$/.test(request.path),
-  );
 try {
+  await page.clock.install();
   await page.goto(`http://127.0.0.1:${server.address().port}/#/devices`);
   await page.getByRole('heading', { name: 'Other Ring devices', exact: true }).waitFor();
   await page.getByText('Some observations need attention', { exact: true }).waitFor();
   assert.equal(await page.locator('.device-link').count(), 4);
-  assert.equal(cameraRequests().length, 0);
+  assert.deepEqual(cameraRequests, []);
   assert.equal(await page.getByRole('button', { name: /panic|arm|unlock|siren/i }).count(), 0);
   checks.push('camera plus non-camera inventory; partial source status; no actuation controls');
   await page.getByLabel('Filter other devices by location').selectOption('garage');
@@ -327,7 +331,7 @@ try {
   assert.equal(await page.getByText('Closed', { exact: true }).count(), 1);
   assert.equal(await page.getByText('Unknown', { exact: true }).count(), 1);
   assert.equal(await page.getByRole('heading', { name: 'Recording', exact: true }).count(), 0);
-  assert.equal(cameraRequests().length, 0, 'generic details never request camera administration');
+  assert.deepEqual(cameraRequests, [], 'generic details never request camera administration');
   delayBridgeSave = true;
   await page
     .getByRole('switch', { name: 'Include Front door in Halo Bridge', exact: true })
@@ -355,7 +359,7 @@ try {
     'stale true motion is not a current event',
   );
   assert.equal(await page.getByText('Unknown', { exact: true }).count(), 1);
-  assert.equal(cameraRequests().length, 0);
+  assert.deepEqual(cameraRequests, []);
   checks.push(
     'location and type filtering; unknown battery distinct from zero; stale motion hidden; generic detail makes no camera RPCs',
   );
@@ -393,7 +397,7 @@ try {
       !document.querySelector('[aria-label="Include contact capability in Halo Bridge"]').checked,
   );
   assert.deepEqual(bridge.excluded_mappings, ['contact', 'smoke']);
-  assert.equal(cameraRequests().length, 0);
+  assert.deepEqual(cameraRequests, []);
   checks.push(
     'scoped bridge CAS preferences preserve missing devices, locations, types and capability exclusions; no actuation or camera RPCs',
   );
@@ -463,21 +467,40 @@ try {
   await page.getByText('Disabled', { exact: true }).waitFor();
   assert.equal(mutations.length, 1);
   assert.equal(mutations[0].enabled, false);
-  assert.equal(cameraRequests().length, 0);
+  assert.deepEqual(cameraRequests, []);
   checks.push(
     'monitoring disable sends exactly one scoped policy mutation and no camera or device command',
   );
+  // Separate ordinary SSE traffic from the intentional ten-second detail refresh.
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 2_000);
   await page.locator('.device-link').filter({ hasText: 'Floodlight' }).click();
   await page.getByRole('heading', { name: 'Recording', exact: true }).waitFor();
-  assert.equal(cameraRequests().length, 4, 'camera administration remains available');
+  await page.getByRole('button', { name: 'Refresh camera details', exact: true }).waitFor();
+  await expect
+    .poll(() => [...cameraRequests].sort(), {
+      message: 'opening camera details reads each administration endpoint once',
+    })
+    .toEqual(expectedCameraReads);
+  const initialReads = cameraRequests.length;
+  state.devices[0].observed.battery_percent = 87;
   publish();
-  await page.waitForTimeout(100);
-  assert.equal(
-    cameraRequests().length,
-    4,
+  await page.getByText('87%', { exact: true }).waitFor();
+  await page.clock.runFor(9_999);
+  assert.deepEqual(
+    cameraRequests.slice(initialReads),
+    [],
     'ordinary state updates do not refetch camera administration',
   );
-  checks.push('camera details retain exactly their four administration reads');
+  await page.clock.runFor(1);
+  await expect
+    .poll(() => cameraRequests.slice(initialReads).sort(), {
+      message: 'the ten-second refresh reads each administration endpoint once',
+    })
+    .toEqual(expectedCameraReads);
+  const afterRefresh = cameraRequests.length;
+  checks.push(
+    'camera details read controls, pairing, privacy, recording and selection once on entry and once at ten seconds, with no reads for a battery update',
+  );
   state.scope = { profile_id: null, account_generation: null };
   state.devices = [];
   state.ring.authenticated = false;
@@ -486,6 +509,7 @@ try {
   publish();
   await page.evaluate(() => (location.hash = '/devices'));
   await page.getByRole('heading', { name: 'Other Ring devices', exact: true }).waitFor();
+  await page.clock.resume();
   assert.equal(await page.locator('.device-link').count(), 3);
   assert.equal(
     await page.getByRole('switch', { name: 'Enable other Ring device monitoring' }).isEnabled(),
@@ -494,7 +518,7 @@ try {
   await page.locator('.device-link').filter({ hasText: 'Front door' }).click();
   await page.getByRole('heading', { name: 'Observations', exact: true }).waitFor();
   assert.equal(await page.getByText('Closed', { exact: true }).count(), 1);
-  assert.equal(cameraRequests().length, 4);
+  assert.deepEqual(cameraRequests.slice(afterRefresh), [], 'sensor details make no camera reads');
   checks.push(
     'non-camera monitoring and observations remain usable with no ready camera inventory',
   );
@@ -564,7 +588,11 @@ try {
         .isChecked(),
       true,
     );
-    assert.equal(cameraRequests().length, 4);
+    assert.deepEqual(
+      cameraRequests.slice(afterRefresh),
+      [],
+      'the Python bridge fixture makes no camera reads',
+    );
     checks.push(
       'actual Python catalog and registry projection with UUID/hash identities renders and selects correctly',
     );
@@ -598,13 +626,14 @@ try {
       'all excluded capabilities disable the device include switch; overflow guidance distinguishes retained identities from selection slots',
     );
   }
+  assert.deepEqual(cameraRequests.slice(afterRefresh), [], 'no camera reads after leaving details');
   assert.deepEqual(errors, []);
   const receipt = {
     status: 'passed',
     checks,
     page_errors: errors,
     mutations: mutations.length,
-    camera_reads: cameraRequests().length,
+    camera_reads: cameraRequests.length,
     bridge_mutations: bridgeMutations.length,
   };
   if (output) await writeFile(`${output}/receipt.json`, JSON.stringify(receipt, null, 2) + '\n');

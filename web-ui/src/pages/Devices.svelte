@@ -3,6 +3,7 @@
   import { api, ApiError, errorMessage, operationId } from '../lib/api.ts';
   import {
     canResumeReset,
+    needsAttention,
     pairingIdentity,
     samePairingScope,
     selectionBody,
@@ -13,6 +14,7 @@
     recordingActivity,
     recordingCamera,
     recordingEligibility,
+    deliveryLabel,
     recordingReadiness,
   } from '../lib/recording.ts';
   import { cameraControl } from '../lib/camera-light.ts';
@@ -73,18 +75,27 @@
   let confirmation = $state<'reset' | 'siren' | 'recording' | 'privacy' | null>(null);
   let operation = $state<Operation | null>(null);
   let controlOperation = $state('');
+  let stopOperation = $state<Operation | null>(null);
+  let stopping = $state('');
+  let stopError = $state('');
   let serial = 0;
   let destroyed = false;
   let operationScope = '';
   const device = $derived(cameraDetailTarget(snapshot, deviceId));
   const cameraKey = $derived(device?.camera_id ?? '');
+  const cameraGeneration = $derived(device?.scope.device_generation);
   const noncamera = $derived(snapshot?.state?.noncamera);
   const otherDevice = $derived(noncameraDevice(noncamera, deviceId));
   const matches = $derived(
     (snapshot?.state?.devices ?? []).filter(
       (d) =>
         `${d.name} ${d.model}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()) &&
-        (!filter || (filter === 'selected' ? d.homekit.selected : !d.homekit.selected)),
+        (!filter ||
+          (filter === 'attention'
+            ? needsAttention(d, fresh)
+            : filter === 'selected'
+              ? d.homekit.selected
+              : !d.homekit.selected)),
     ),
   );
   const pair = $derived(pairing?.cameras.find((d) => d.camera_id === device?.camera_id));
@@ -109,24 +120,80 @@
   );
   const batteryCapable = $derived(device?.capabilities.includes('battery') === true);
   const control = $derived(cameraControl(controls, device));
+  // The shared state already carries the owner control scope. A slow detail
+  // request must not hide Stop, even while waiting for the initial read.
+  const hasSiren = $derived(
+    controls ? control?.has_siren === true : device?.capabilities.includes('siren') === true,
+  );
+  const canStop = $derived(
+    fresh &&
+      snapshot?.web.siren_stop_available !== false &&
+      !snapshot?.web.draining &&
+      !stopping &&
+      hasSiren &&
+      device &&
+      device.scope.profile_id === snapshot?.state?.scope.profile_id &&
+      device.scope.account_generation === snapshot?.state?.scope.account_generation,
+  );
+  const stopUnsettled = $derived(
+    !!stopping || stopOperation?.status === 'unknown' || stopOperation?.status === 'pending',
+  );
   const privacyCamera = $derived(cameraPrivacy(privacy, device));
   const privacyFresh = $derived(fresh && privacyCamera?.source_fresh === true);
   const privacyEffectiveFresh = $derived(fresh && privacy?.available === true && !!privacyCamera);
   const unsettled = $derived(operation?.status === 'unknown' || operation?.status === 'pending');
-  const disabled = $derived(!fresh || busy || loading || unsettled);
+  const writable = $derived(
+    fresh && snapshot?.web.accepting_operations !== false && !snapshot?.web.draining,
+  );
+  const disabled = $derived(!writable || busy || unsettled);
+  const evidence = $derived(
+    JSON.stringify([
+      snapshot?.state?.homekit.recording_revision,
+      device?.observed.privacy_revision,
+      device?.observed.live_allowed,
+      device?.observed.recording_allowed,
+      device?.homekit.recording_active,
+      device?.homekit.recording_audio_active,
+      device?.homekit.latest_delivery,
+      device?.homekit.delivery_failure,
+    ]),
+  );
+  let detailRequest: AbortController | undefined;
+  const expiry = new Map<string, ReturnType<typeof setTimeout>>();
+  function cancelReads() {
+    detailRequest?.abort();
+    detailRequest = undefined;
+    for (const id of expiry.values()) clearTimeout(id);
+    expiry.clear();
+    serial++;
+    loading = false;
+  }
   $effect(() => {
     const key = cameraKey;
     const epoch = generation;
-    const scope = JSON.stringify([key, epoch]);
+    const scope = JSON.stringify([key, epoch, cameraGeneration]);
     if (operationScope !== scope) {
+      previousEvidence = untrack(() => evidence);
+      disconnected = false;
       operation = null;
       controlOperation = '';
+      stopOperation = null;
+      stopping = '';
+      stopError = '';
       confirmation = null;
       operationScope = scope;
     }
-    if (key && epoch) void untrack(load);
-    else {
-      serial++;
+    if (key && epoch) {
+      untrack(load);
+      const timer = setInterval(() => {
+        if (fresh && !document.hidden) readDetails(false);
+      }, 10_000);
+      return () => {
+        clearInterval(timer);
+        cancelReads();
+      };
+    } else {
+      cancelReads();
       secret = null;
       pairing = null;
       selection = null;
@@ -137,11 +204,21 @@
       confirmation = null;
     }
   });
+  let previousEvidence = '';
+  let disconnected = false;
   $effect(() => {
+    const next = evidence;
     if (!fresh) {
       secret = null;
       confirmation = null;
+      disconnected = true;
+      if (document.hidden) untrack(load);
+    } else {
+      if (previousEvidence && previousEvidence !== next) untrack(load);
+      else if (disconnected) untrack(() => readDetails(false));
+      disconnected = false;
     }
+    previousEvidence = next;
   });
   $effect(() => {
     if (!canReveal) secret = null;
@@ -151,38 +228,72 @@
     serial++;
     secret = null;
   });
-  async function load() {
-    if (!device) return;
-    const token = ++serial;
+  function load() {
+    cancelReads();
     secret = null;
     pairing = null;
     selection = null;
     recording = null;
     controls = null;
     privacy = null;
-    loading = true;
     error = '';
-    const values = await Promise.allSettled([
-      api.get<CameraPage>('selection'),
-      api.get<CameraPage<PairingCamera>>('pairing'),
-      api.get<CameraPage>('recording'),
-      api.get<CameraControlPage>('controls'),
-      api.get<unknown>('privacy'),
-    ]);
-    if (destroyed || token !== serial) return;
-    if (values[0].status === 'fulfilled') selection = values[0].value;
-    if (values[1].status === 'fulfilled') pairing = values[1].value;
-    if (values[2].status === 'fulfilled') recording = values[2].value;
-    if (values[3].status === 'fulfilled') controls = values[3].value;
-    if (values[4].status === 'fulfilled') {
-      if (validPrivacyPage(values[4].value)) privacy = values[4].value;
-      else
+    if (device && fresh) readDetails(true);
+  }
+
+  function readDetails(manual: boolean) {
+    if (destroyed || !device || !fresh) return;
+    detailRequest?.abort();
+    const request = new AbortController();
+    detailRequest = request;
+    const token = serial;
+    const started = performance.now();
+    if (manual) loading = true;
+    let pending = 5;
+    // End held reads before the next poll, keeping manual refresh available.
+    const deadline = setTimeout(() => request.abort(), 9_000);
+    request.signal.addEventListener('abort', () => clearTimeout(deadline), { once: true });
+    // Each panel owns its evidence and expires independently. A held read
+    // cannot keep other controls disabled or extend the previous observation.
+    async function panel<T>(path: string, publish: (value: T | null) => void) {
+      const current = () => !destroyed && token === serial && request === detailRequest;
+      try {
+        const value = await api.get<T>(path, request.signal);
+        if (!current()) return;
+        const remaining = 15_000 - (performance.now() - started);
+        if (remaining <= 0) {
+          publish(null);
+          return;
+        }
+        publish(value);
+        clearTimeout(expiry.get(path));
+        expiry.set(
+          path,
+          setTimeout(() => {
+            if (!destroyed && token === serial) publish(null);
+          }, remaining),
+        );
+      } catch (reason) {
+        if (current()) {
+          publish(null);
+          error = errorMessage(reason);
+        }
+      } finally {
+        if (current() && --pending === 0) {
+          clearTimeout(deadline);
+          loading = false;
+        }
+      }
+    }
+    void panel<CameraPage>('selection', (value) => (selection = value));
+    void panel<CameraPage<PairingCamera>>('pairing', (value) => (pairing = value));
+    void panel<CameraPage>('recording', (value) => (recording = value));
+    void panel<CameraControlPage>('controls', (value) => (controls = value));
+    void panel<unknown>('privacy', (value) => {
+      privacy = validPrivacyPage(value) ? value : null;
+      if (value !== null && !privacy)
         error =
           'Halo returned incomplete camera privacy information. Refresh this device before saving privacy changes.';
-    }
-    const failure = values.find((v) => v.status === 'rejected');
-    if (failure?.status === 'rejected') error = errorMessage(failure.reason);
-    loading = false;
+    });
   }
   async function mutate(path: string, body: Record<string, unknown>, id: string) {
     busy = true;
@@ -198,11 +309,11 @@
       if (operation.status === 'completed') {
         notify('Halo received the change.');
         await refresh();
-        await load();
+        load();
       } else if (path === 'controls') {
         await refresh();
-        await load();
-      } else if (path === 'pairing/reset' && operation.status === 'pending') await load();
+        load();
+      } else if (path === 'pairing/reset' && operation.status === 'pending') load();
     } catch (e) {
       if (destroyed || target !== deviceId || expected !== generation) return;
       error = errorMessage(e);
@@ -210,7 +321,7 @@
         operation = { operation_id: id, status: 'unknown', possibly_sent: true };
         if (path === 'controls') {
           await refresh();
-          await load();
+          load();
         }
       }
     } finally {
@@ -276,20 +387,53 @@
       pair.pending_reset && pair.reset_operation_id ? pair.reset_operation_id : operationId();
     await mutate('pairing/reset', pairingIdentity(pairing, pair), id);
   }
+  async function stopSiren() {
+    if (!device || !canStop) return;
+    const id = operationId();
+    stopping = id;
+    stopOperation = null;
+    stopError = '';
+    confirmation = null;
+    try {
+      const result = await api.post<Operation>('controls', {
+        profile_id: device.scope.profile_id,
+        account_generation: device.scope.account_generation,
+        camera_id: device.camera_id,
+        device_generation: device.scope.device_generation,
+        operation_id: id,
+        control: 'siren',
+        enabled: false,
+      });
+      if (!destroyed && stopping === id) stopOperation = result;
+    } catch (e) {
+      if (destroyed || stopping !== id) return;
+      stopError = errorMessage(e);
+      if (e instanceof ApiError && e.possiblySent)
+        stopOperation = { operation_id: id, status: 'unknown', possibly_sent: true };
+    } finally {
+      if (stopping === id) stopping = '';
+    }
+  }
   async function command(kind: 'light' | 'siren', enabled: boolean) {
     if (
       !device ||
       !controls ||
       !control ||
-      !fresh ||
+      !writable ||
       busy ||
-      loading ||
-      (unsettled && !(!enabled && (kind === 'siren' || operation?.status !== 'pending')))
+      (kind === 'siren' && (!enabled || !control.has_siren || stopUnsettled)) ||
+      (unsettled && (enabled || operation?.status === 'pending'))
     )
       return;
-    if (kind === 'siren' && enabled && confirmation !== 'siren') {
-      confirmation = 'siren';
-      return;
+    if (kind === 'siren') {
+      if (confirmation !== 'siren') {
+        confirmation = 'siren';
+        return;
+      }
+      // Close the modal before awaiting On so Stop is immediately reachable.
+      confirmation = null;
+      stopOperation = null;
+      stopError = '';
     }
     const id = operationId();
     await mutate(
@@ -366,7 +510,9 @@
       bind:value={search}
     /><select aria-label="Filter HomeKit selection" bind:value={filter}
       ><option value="">All cameras</option><option value="selected">Selected for HomeKit</option
-      ><option value="unselected">Not selected</option></select
+      ><option value="unselected">Not selected</option><option value="attention"
+        >Needs attention</option
+      ></select
     >
   </div>
   <h3>Cameras</h3>
@@ -375,14 +521,32 @@
         class="device-link"
         href={`#/devices/${encodeURIComponent(item.id)}`}
         ><Icon name={item.kind === 'doorbell' ? 'bell' : 'camera'} /><span class="row-label"
-          ><span>{item.name}</span><small>{item.model || 'Ring camera'}</small></span
-        ><span class="device-status"
-          ><span class="badge">{item.homekit.selected ? 'HomeKit selected' : 'Not selected'}</span
+          ><span>{item.name}</span><small>{item.model || 'Ring camera'}</small>
+          <small
+            >Live access {privacyAccess(fresh, item.observed.live_allowed)} · Recording access {privacyAccess(
+              fresh,
+              item.observed.recording_allowed,
+            )}</small
+          >
+          {#if item.homekit.selected}
+            <small
+              >Recording {fresh
+                ? tri(item.homekit.recording_eligible, 'eligible', 'ineligible')
+                : 'unknown'} · {deliveryLabel(fresh, item)}</small
+            >
+          {/if}
+        </span><span class="device-status"
           ><Status
             value={fresh ? item.observed.source_available : null}
             yes="Source available"
             no="Source unavailable"
-          /></span
+          /><span class="badge"
+            >{item.homekit.selected
+              ? fresh && item.homekit.published != null
+                ? tri(item.homekit.published, 'Published', 'Not published')
+                : 'Publication unknown'
+              : 'Not selected'}</span
+          ></span
         ><Icon name="next" size={16} /></a
       >{:else}<div class="empty">
         {!snapshot?.state
@@ -472,7 +636,30 @@
   <div class="group">
     <Row title="Ring availability" subtitle="Latest source observation"
       ><Status value={fresh ? device.observed.source_available : null} /></Row
-    ><Row title="Battery"
+    ><Row title="HomeKit publication"
+      ><span>{fresh ? tri(device.homekit.published, 'Published', 'Not published') : 'Unknown'}</span
+      ></Row
+    >
+    <Row title="Effective privacy"
+      ><span
+        >Live {privacyAccess(
+          fresh,
+          device.observed.live_allowed ?? privacyCamera?.effective_live_allowed,
+        )} · Recording {privacyAccess(
+          fresh,
+          device.observed.recording_allowed ?? privacyCamera?.effective_recording_allowed,
+        )}</span
+      ></Row
+    >
+    <Row title="Event recording"
+      ><span
+        >{fresh
+          ? tri(device.homekit.recording_eligible, 'Eligible', 'Ineligible')
+          : 'Unknown'}</span
+      ></Row
+    >
+    <Row title="Latest delivery"><span>{deliveryLabel(fresh, device, activity)}</span></Row>
+    <Row title="Battery"
       ><span
         >{!fresh
           ? 'Unknown'
@@ -495,13 +682,6 @@
           event.currentTarget.checked = device.homekit.selected;
           void select(!device.homekit.selected);
         }}
-      /></Row
-    >
-    <Row title="Published" subtitle="Advertised by the HomeKit adapter"
-      ><Status
-        value={fresh ? device.homekit.published : null}
-        yes="Published"
-        no="Not published"
       /></Row
     >
     <Row title="Paired" subtitle="Checked separately from publication"
@@ -531,9 +711,8 @@
       subtitle="Removes this camera’s HomeKit pairing and briefly interrupts the adapter"
       ><button
         class="danger"
-        disabled={!fresh ||
+        disabled={!writable ||
           busy ||
-          loading ||
           !pair?.selected ||
           pair.pairing_revision == null ||
           (unsettled && !canResumeReset(pair, operation?.operation_id))}
@@ -651,22 +830,31 @@
       legacyLight={device.observed.light}
       {fresh}
       onDisabled={disabled}
-      offDisabled={!fresh || busy || loading || operation?.status === 'pending'}
+      offDisabled={!writable || busy || operation?.status === 'pending'}
       oncommand={(enabled) => void command('light', enabled)}
     />{/if}
-  {#if control?.has_siren === true}<h3>Camera controls</h3>
+  {#if hasSiren}<h3>Camera controls</h3>
     <div class="group">
-      {#if control.has_siren === true}<Row
-          title="Siren"
-          subtitle="Ring command is bounded to 30 seconds"
-          icon="bell"
-          ><button class="danger" {disabled} onclick={() => command('siren', true)}
-            >Sound siren…</button
-          ><button disabled={!fresh || busy || loading} onclick={() => command('siren', false)}
-            >Stop</button
-          ></Row
-        >{/if}
-    </div>{/if}
+      <Row title="Siren" subtitle="Ring command is bounded to 30 seconds" icon="bell">
+        <button
+          class="danger"
+          disabled={disabled || !control || stopUnsettled}
+          onclick={() => command('siren', true)}>Sound siren…</button
+        >
+        <button disabled={!canStop} onclick={stopSiren}>{stopping ? 'Stopping…' : 'Stop'}</button>
+      </Row>
+    </div>
+    {#if stopError}<p class="notice error" role="alert">{stopError}</p>{/if}
+    {#if stopOperation}
+      <h3>Siren Stop request</h3>
+      <OperationStatus
+        operation={stopOperation}
+        onupdate={(value) => {
+          if (stopOperation?.operation_id === value.operation_id) stopOperation = value;
+        }}
+      />
+    {/if}
+  {/if}
   <p class="inline-note">
     Accepted commands are not proof of physical state. Stream and audio quality are tested through
     Apple Home.

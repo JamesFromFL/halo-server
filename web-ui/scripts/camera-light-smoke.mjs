@@ -1,4 +1,4 @@
-/** Camera lighting UI checks; synthetic loopback only, no device API access. */
+/** Camera control UI checks; synthetic loopback only, no device API access. */
 import assert from 'node:assert/strict';
 import { expect } from '@playwright/test';
 import { createServer } from 'node:http';
@@ -20,8 +20,12 @@ const requests = [],
   checks = [],
   subscribers = new Set();
 let account = 1,
+  observationAge = 0,
+  recordingRevision = 0,
+  writeEnabled = true,
   available = true,
   holdRead = false,
+  releaseStart,
   releaseRead;
 const initial = () => ({
   fresh: true,
@@ -43,7 +47,7 @@ const camera = () => ({
   source: 'ring',
   kind: 'camera',
   scope: { ...scope(), device_generation: account },
-  capabilities: ['video', 'light'],
+  capabilities: ['video', 'light', 'siren'],
   observed: { source_available: true, battery_percent: null, light: false, siren: null },
   homekit: {
     selected: true,
@@ -54,12 +58,22 @@ const camera = () => ({
     recording_audio_active: false,
   },
 });
+let holdPage = false,
+  releasePage;
+const pageVersion = 'a'.repeat(64);
 function snapshot() {
   const now = Date.now() / 1000;
   return {
     schema: 1,
     cursor: String(Date.now()),
-    web: { boot_id: 'web-fixture', observed_at: now },
+    web: {
+      observation_age_seconds: observationAge,
+      boot_id: 'web-fixture',
+      observed_at: now,
+      accepting_operations: writeEnabled,
+      write_blocked_reason: writeEnabled ? null : 'journal_unavailable',
+      siren_stop_available: true,
+    },
     daemon: { available, stale: !available, observed_at: now, error: null },
     state: {
       schema: 1,
@@ -86,11 +100,12 @@ function snapshot() {
         registry_revision: 1,
         selected_count: 1,
         published_count: 1,
-        recording_revision: 0,
+        recording_revision: recordingRevision,
       },
-      devices: [camera()],
+      devices: [{ ...camera(), id: 'first', camera_id: 'first', name: 'First' }],
+      pages: { cameras: { version: pageVersion, total: 2, next: 1 } },
       activity: { epoch: 'fixture', cursor: 0, capacity: 256, entries: [], truncated: false },
-      truncated: false,
+      truncated: true,
     },
   };
 }
@@ -106,12 +121,12 @@ function cameraPage(kind) {
     pairing_revision: 'fixture-pairing',
     pending_reset: false,
     has_light: true,
-    has_siren: false,
+    has_siren: true,
     light: false,
     siren: null,
     owner_warm: false,
     recording_supported: true,
-    warm_state: 'disabled',
+    warm_state: recordingRevision ? 'waiting_for_event' : 'disabled',
     active: false,
     audio_active: false,
     configuration: null,
@@ -178,11 +193,20 @@ const server = createServer(async (request, response) => {
       assert.equal(body.account_generation, account);
       assert.equal(body.camera_id, 'camera-one');
       assert.equal(body.device_generation, account);
-      assert.equal(body.control, 'light');
+      assert.ok(['light', 'siren'].includes(body.control));
       assert.equal(typeof body.enabled, 'boolean');
       assert.match(body.operation_id, /^[0-9a-f-]{36}$/);
       assert.ok(!writes.some((w) => w.operation_id === body.operation_id));
       writes.push(body);
+      if (body.control === 'siren') {
+        if (body.enabled) await new Promise((resolve) => (releaseStart = resolve));
+        return send({
+          operation_id: body.operation_id,
+          status: 'completed',
+          result: { status: 'accepted' },
+          possibly_sent: false,
+        });
+      }
       if (body.enabled) {
         lighting = { ...initial(), fresh: false, reason: 'lighting_changed' };
         operation = {
@@ -211,6 +235,22 @@ const server = createServer(async (request, response) => {
         session_id: 'fixture-session',
       });
     if (path === '/api/web/v1/state') return send(snapshot());
+    if (path === '/api/web/v1/state/cameras/' + pageVersion + '/1') {
+      const payload = {
+        resource: 'cameras',
+        version: pageVersion,
+        epoch: 'account-' + account,
+        total: 2,
+        next: null,
+        offset: 1,
+        rows: [camera()],
+      };
+      if (holdPage) {
+        holdPage = false;
+        await new Promise((resolve) => (releasePage = resolve));
+      }
+      return send(payload);
+    }
     if (path === '/api/web/v1/events') {
       response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
       subscribers.add(response);
@@ -287,8 +327,41 @@ async function refresh() {
 }
 let failure;
 try {
+  await page.addInitScript(() => {
+    const serverTime = Date.now.bind(Date);
+    window.clockOffset = 60000;
+    Date.now = () => serverTime() + window.clockOffset;
+  });
   await page.goto(`${origin}/#/devices/camera-one`);
   await expect(on).toBeEnabled();
+  await page.evaluate(() => {
+    window.clockOffset = -60000;
+  });
+  observationAge = 30;
+  publish();
+  await expect(on).toBeDisabled();
+  observationAge = 0;
+  publish();
+  await expect(on).toBeEnabled();
+  checks.push('Both directions of browser wall clock skew preserve the server freshness deadline');
+  writeEnabled = false;
+  publish();
+  await expect(on).toBeDisabled();
+  await expect(page.getByText(/Browser changes paused/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeEnabled();
+  writeEnabled = true;
+  publish();
+  await expect(on).toBeEnabled();
+  holdRead = true;
+  recordingRevision++;
+  publish();
+  await expect.poll(() => typeof releaseRead).toBe('function');
+  await expect(page.getByText('Waiting for event', { exact: true })).toBeVisible();
+  await expect(page.getByRole('switch', { name: 'Expose Camera 1 in Apple Home' })).toBeEnabled();
+  releaseRead();
+  releaseRead = undefined;
+  await expect(on).toBeEnabled();
+  checks.push('A same-camera policy change is visible while a different read is held');
   await expect(section).toContainText('Ring reports: Off.');
   await expect(motion).toHaveText('1 minute');
   await expect(section.locator('input,select')).toHaveCount(0);
@@ -373,6 +446,9 @@ try {
   checks.push(
     'Late previous-account details and disconnected source cannot restore stale controls',
   );
+  lighting = { ...initial(), light: true };
+  await expect(section).toContainText('Ring reports: On.', { timeout: 14000 });
+  checks.push('A change with unchanged generation and policy revisions is refreshed');
   await expect(page.locator('.toast')).toHaveCount(0, { timeout: 10000 });
   for (const theme of ['light', 'dark'])
     for (const width of [390, 1440]) {
@@ -392,6 +468,54 @@ try {
   assert.equal(
     requests.filter(({ path }) => /snapshot|stream|capture|preview/.test(path)).length,
     0,
+  );
+  const stop = page.getByRole('button', { name: 'Stop', exact: true });
+  const sound = page.getByRole('button', { name: 'Sound siren…', exact: true });
+  holdRead = true;
+  await page.getByRole('button', { name: 'Refresh camera details', exact: true }).click();
+  await expect.poll(() => typeof releaseRead).toBe('function');
+  await expect(stop).toBeEnabled();
+  await expect(sound).toBeDisabled();
+  await stop.click();
+  await expect.poll(() => writes.length).toBe(3);
+  releaseRead();
+  releaseRead = undefined;
+  await expect(sound).toBeEnabled();
+  await sound.click();
+  holdPage = true;
+  publish();
+  await expect.poll(() => typeof releasePage).toBe('function');
+  const count = requests.filter((r) => r.path.includes('/state/cameras/')).length;
+  publish();
+  await page.waitForTimeout(1100);
+  await expect(page.getByRole('dialog')).toBeVisible();
+  assert.equal(requests.filter((r) => r.path.includes('/state/cameras/')).length, count);
+  releasePage();
+  checks.push(
+    'A camera on the second page keeps its confirmation across live updates and one slow continuation',
+  );
+  await page.getByRole('dialog').getByRole('button', { name: 'Sound siren' }).click();
+  await expect.poll(() => typeof releaseStart).toBe('function');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(stop).toBeEnabled();
+  await stop.click();
+  await expect.poll(() => writes.length).toBe(5);
+  releaseStart();
+  await expect(sound).toBeEnabled();
+  await expect(page.getByText('Siren Stop request', { exact: true })).toBeVisible();
+  assert.deepEqual(
+    writes.slice(2).map(({ control, enabled }) => [control, enabled]),
+    [
+      ['siren', false],
+      ['siren', true],
+      ['siren', false],
+    ],
+  );
+  available = false;
+  publish();
+  await expect(stop).toBeDisabled();
+  checks.push(
+    'Stop works during delayed detail reads and a pending siren start, and requires current state',
   );
   assert.deepEqual(errors, []);
   checks.push(
@@ -419,6 +543,7 @@ try {
       ),
     );
   releaseRead?.();
+  releaseStart?.();
   await browser.close();
   clearInterval(timer);
   for (const response of subscribers) response.end();

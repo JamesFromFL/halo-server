@@ -3,6 +3,7 @@ import subprocess
 import time
 from fractions import Fraction
 from threading import Event, Thread
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import av
@@ -139,6 +140,117 @@ def test_media_configure_does_not_wait_for_consumer_acquisition():
     assert consumer_closed.wait(0.5)
     assert video_source.signals == ["end-of-stream"]
     assert audio_source.signals == ["end-of-stream"]
+
+
+def _media():
+    source = SimpleNamespace(emit=lambda *args: rtsp.Gst.FlowReturn.OK)
+    element = SimpleNamespace(get_by_name=lambda _name: source)
+    return SimpleNamespace(get_element=lambda: element, connect=lambda *args: None)
+
+
+def test_rtsp_worker_registration_is_atomic_with_shutdown(monkeypatch):
+    rtsp.Gst.init(None)
+    factory = rtsp._BufferedCameraFactory("42", lambda _: None)
+    starting, resume, retired = Event(), Event(), Event()
+    errors = []
+    start = Thread.start
+
+    def hold(thread):
+        if thread.name.startswith("halo-rtsp-"):
+            starting.set()
+            assert resume.wait(2)
+        start(thread)
+
+    def stop():
+        try:
+            factory.stop_workers()
+        except Exception as error:
+            errors.append(error)
+        finally:
+            retired.set()
+
+    monkeypatch.setattr(Thread, "start", hold)
+    configure = Thread(target=factory._on_media_configure, args=(None, _media()))
+    configure.start()
+    assert starting.wait(1)
+    stopper = Thread(target=stop)
+    stopper.start()
+    try:
+        assert not retired.wait(0.05)
+    finally:
+        resume.set()
+        configure.join(2)
+        stopper.join(2)
+    assert retired.is_set() and not errors and not factory._workers
+    starting.clear()
+    factory._on_media_configure(None, _media())
+    assert not starting.is_set()
+
+
+def test_rtsp_failed_worker_start_cannot_leave_an_unjoinable_worker(monkeypatch):
+    rtsp.Gst.init(None)
+    factory = rtsp._BufferedCameraFactory("42", lambda _: None)
+
+    def fail(_thread):
+        raise RuntimeError("thread creation failed")
+
+    monkeypatch.setattr(Thread, "start", fail)
+    factory._on_media_configure(None, _media())
+    assert not factory._workers
+    factory.stop_workers()
+
+
+@pytest.mark.parametrize("operation", ["remove", "rotate", "stop"])
+def test_rtsp_descriptor_does_not_wait_for_consumer_release(operation):
+    release, closing, opened, observed = Event(), Event(), Event(), Event()
+    receipts = []
+
+    def close():
+        closing.set()
+        release.wait(3)
+
+    def open_consumer(_):
+        opened.set()
+        return BufferedMediaConsumer(
+            buffer=SimpleNamespace(wait_until_ready=lambda seconds: release.wait(seconds)),
+            renew_callback=lambda: True,
+            close_callback=close,
+        )
+
+    gateway = RtspMediaGateway(host="127.0.0.1", port=0, open_consumer=open_consumer)
+    gateway.start(["42", "43"])
+    factory = gateway._factories["42"]
+    factory._on_media_configure(None, _media())
+    assert opened.wait(1)
+    action = {
+        "remove": lambda: gateway.sync_cameras(["43"]),
+        "rotate": gateway.rotate_credentials,
+        "stop": gateway.stop,
+    }[operation]
+    updating = Thread(target=action)
+
+    def inspect():
+        receipts.append(gateway.stream_descriptor("43"))
+        observed.set()
+
+    reading = Thread(target=inspect)
+    try:
+        updating.start()
+        assert closing.wait(1)
+        reading.start()
+        assert observed.wait(0.5)
+        assert (receipts[0] is None) == (operation == "stop")
+        assert updating.is_alive()
+    finally:
+        release.set()
+        updating.join(2)
+        if reading.ident is not None:
+            reading.join(2)
+        gateway.stop()
+    assert not updating.is_alive() and not factory._workers
+    opened.clear()
+    factory._on_media_configure(None, _media())
+    assert not opened.is_set()
 
 
 def test_rtsp_gateway_starts_syncs_and_returns_ephemeral_digest_url():

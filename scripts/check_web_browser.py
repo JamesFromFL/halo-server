@@ -169,6 +169,22 @@ async def check(output, *, installed=False):
                 result = await browser.wait()
             if result:
                 raise RuntimeError(f"Browser acceptance failed with exit status {result}")
+            # Reuse the local static server. All APIs in this new browser are
+            # synthetic, including delayed MFA, restart and configuration writes.
+            browser = await asyncio.create_subprocess_exec(
+                "node",
+                "scripts/shell-smoke.mjs",
+                cwd=ROOT / "web-ui",
+                env=os.environ
+                | {
+                    "HALO_TEST_URL": environment["HALO_TEST_URL"],
+                    "HALO_BROWSER_OUTPUT": str(output / "shell"),
+                },
+            )
+            async with asyncio.timeout(120):
+                if await browser.wait():
+                    raise RuntimeError("Console workflow acceptance failed")
+
         finally:
             if browser is not None and browser.returncode is None:
                 browser.terminate()

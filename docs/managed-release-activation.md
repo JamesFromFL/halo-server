@@ -15,8 +15,9 @@ missing or invalid policy before importing selected code.
 The independent `halo-release` operator verifies code under the launcher's
 shared lifetime gate, then releases only its own inherited gate before starting
 any service, event loop, thread or child. Daemon administration cannot activate
-code. The operator first verifies staged files, asks the single user unit to
-stop, and acquires the canonical exclusive lifetime gate. A live daemon,
+code. The operator first verifies staged files, drains the web companion,
+stops the companion and daemon, and acquires the canonical exclusive lifetime
+gate. A live daemon,
 adapter, helper or native worker retains a shared descriptor and blocks the
 switch even if the original parent PID has exited. Different installation
 prefixes use this same canonical state gate. A separate canonical-state `release-install.lock` serializes the entire
@@ -46,6 +47,32 @@ upgrade health checks. A local failure may restore previous code only after it
 is verified against the latest reader floor. A newer incompatible state reader
 leaves the service stopped instead of launching old code. Mutable files are
 never rolled back.
+
+### Recovering an interrupted activation
+
+Before draining or stopping either service, the operator saves the intended
+active and enabled states for each unit in the private
+`state_directory/release-service-intent.json` file. The operation phase is
+updated during retirement, selection, startup and verification. On retry the
+operator uses those saved states, so an intentionally inactive companion stays
+inactive and a daemon stopped for maintenance starts again. Completion requires
+verified health or confirmed inactivity and the expected login startup state.
+Explicit uninstall cancels any pending startup intent.
+
+If the operator exits unexpectedly, check the current revision in
+`prefix/selection.json` and retry activation of a verified compatible release
+using the same prefix and state directory. Use revision zero if the first
+selection has not yet been written. A failed selection write may already have
+changed the revision. Re-read it before retrying.
+
+- `activation_pending` means restoration could not be confirmed. Retry with the
+  original prefix and a compatible release after correcting the reported
+  problem. Keep the intent file intact.
+- `rollback_incompatible` means recovery needs a release at or above the
+  current reader floor. This release uses reader 19 for per-camera audio,
+  compacted journals and empty registries after owner reclamation.
+- `intent_completion_failed` means the final journal write could not be
+  confirmed. Check storage and rerun activation with the current revision.
 
 Operator commands after staging a verified release:
 

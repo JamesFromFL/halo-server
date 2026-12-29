@@ -32,8 +32,29 @@ function harness() {
     graph.recordingDelegate!.updateRecordingConfiguration(selected()); graph.recordingDelegate!.updateRecordingActive(true);
     await graph.recordingDelegate!.setAudioActive(true); await graph.synchronizePolicy();
   };
-  return {graph, policies, activate};
+  return {graph, policies, activate, native};
 }
+
+test("recording open observes only a current HAP motion assertion", async () => {
+  const {graph, activate, native} = harness();
+  const observations: {requested_at_ms: number; motion_at_ms: number | null}[] = [];
+  native.openRecording = async (_configuration, _signal, timing) => {
+    observations.push(timing!);
+    throw new Error("synthetic open stopped");
+  };
+  try {
+    await activate();
+    for (const motion of [true, false]) {
+      graph.applyState({motion, synchronized: true, source_state: "connected"});
+      assert.equal(graph.controller.motionService!.getCharacteristic(Characteristic.MotionDetected).value, motion);
+      const request = graph.recordingDelegate!.handleRecordingStreamRequest(1, new AbortController().signal);
+      await assert.rejects(request.next(), /synthetic open stopped/);
+    }
+    assert.equal(observations.length, 2);
+    assert.ok(observations[0]!.motion_at_ms !== null && observations[0]!.motion_at_ms <= observations[0]!.requested_at_ms);
+    assert.equal(observations[1]!.motion_at_ms, null);
+  } finally {graph.retire(); await graph.closeStreams();}
+});
 
 test("recording services require explicit graph enrollment and preserve camera identity", async () => {
   const plain = new CameraAccessory({...identity, recording: null}, camera), enabled = new CameraAccessory(identity, camera);

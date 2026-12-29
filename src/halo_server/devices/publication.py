@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from collections import deque
-from copy import deepcopy
+from dataclasses import dataclass
 from uuid import uuid4
 
 from halo_server.account_scope import AccountScope, valid_profile_id
@@ -34,6 +34,14 @@ SOURCES = {
     "smoke": "smoke_detected",
     "carbon_monoxide": "co_detected",
 }
+BRIDGE_FIELDS = (
+    *SOURCES.values(),
+    "alarm_mode",
+    "alarm_state",
+    "alarm_signal",
+    "light_on",
+    "keypad_brightness",
+)
 LOGGER = logging.getLogger(__name__)
 ALARM_EVENT_LIMIT = 64
 ALARM_EVENT_TTL = 15
@@ -48,6 +56,23 @@ PAIRING_FIELDS = frozenset(
         "pairing_revision",
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _Reading:
+    key: tuple[str, str]
+    authority: tuple
+    value: bool | tuple[str | None, bool | None]
+    changed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Transition:
+    expires: float
+    readings: tuple[_Reading, ...]
+
+    def count(self, *, alarm):
+        return sum(r.changed and (r.key[1] == "alarm") == alarm for r in self.readings)
 
 
 class DeviceMaintenanceOwner(MaintenanceOwner):
@@ -83,124 +108,150 @@ class DevicePublisher:
         self._state = "disabled"
         self._reason = None
         self._last_snapshot = None
-        self._alarm_seen = {}
-        self._alarm_events = deque()
+        self._seen = {}
+        self._events: deque[_Transition] = deque()
         self._alarm_events_dropped = 0
+        self._sensor_events_dropped = 0
 
     def notify(self):
-        # Runs synchronously on the daemon loop, before the next provider batch
-        # can overwrite the catalogue. Ordinary sensor snapshots may coalesce;
-        # distinct SecuritySystem transitions must keep their observed order.
-        self._capture_alarm_events()
+        # Capture edges synchronously before another provider batch overwrites
+        # the catalogue. Names, diagnostics and control authority stay live.
+        self._capture_events()
         self._wake.set()
 
-    def _clear_alarm_events(self):
-        self._alarm_seen.clear()
-        self._alarm_events.clear()
+    def _dropped(self, event):
+        self._alarm_events_dropped += event.count(alarm=True)
+        self._sensor_events_dropped += event.count(alarm=False)
 
-    def _alarm_fence(self, scope, child):
+    def _clear_events(self):
+        self._seen.clear()
+        while self._events:
+            self._dropped(self._events.popleft())
+
+    def _readings(self, scope, snapshot):
         monitor = self.service._device_monitor
-        source = monitor.alarm._rows.get(child["device_id"])
-        if source is None or not child["available"]:
-            return None
-        return (
-            scope,
-            self.bridge.registry.revision,
-            self._token,
-            id(monitor._binding),
-            source["epoch"],
-            child["accessory_uuid"],
-            self.runtime.boot_id,
-        )
-
-    def _capture_alarm_events(self):
-        if not self._eligible() or self.runtime is None or self.runtime.state != "ready":
-            self._clear_alarm_events()
-            return
-        scope, profile = self._profile()
-        snapshot = self._snapshot(scope, profile, 0)
-        seen, observations = {}, {}
-        changed = False
+        readings = {}
         for child in snapshot["children"]:
-            if child["alarm"] is None:
+            if not child["available"]:
                 continue
             identity = child["device_id"]
-            fence = self._alarm_fence(scope, child)
-            if fence is None:
-                continue
             alarm = child["alarm"]
-            state = (alarm["mode"], alarm["triggered"])
-            seen[identity] = (fence, state)
-            observations[identity] = {"mode": alarm["mode"], "triggered": alarm["triggered"]}
-            previous = self._alarm_seen.get(identity)
-            if previous is not None and previous[0] == fence and previous[1] != state:
-                changed = True
-        fences = {identity: value[0] for identity, value in seen.items()}
-        # Retire only the affected panel. A reconnect at one location must not
-        # erase a still-current alarm event from another location.
-        retained = deque()
-        for old_fences, expires, old_observations in self._alarm_events:
-            valid = {key: value for key, value in old_fences.items() if fences.get(key) == value}
-            if valid:
-                retained.append((valid, expires, {key: old_observations[key] for key in valid}))
-        self._alarm_events = retained
-        if changed:
-            if len(self._alarm_events) >= ALARM_EVENT_LIMIT:
-                self._alarm_events.popleft()
-                self._alarm_events_dropped += 1
-                LOGGER.warning("HomeKit alarm transition backlog overflow; oldest event dropped")
-            self._alarm_events.append(
-                (
-                    fences,
-                    time.monotonic() + ALARM_EVENT_TTL,
-                    observations,
+            if alarm is not None:
+                source = monitor.alarm._rows.get(identity)
+                if source is None:
+                    continue
+                epoch = source["epoch"]
+                fields = (("alarm", (alarm["mode"], alarm["triggered"])),)
+            else:
+                epoch = monitor._catalog.source_epoch(identity)
+                fields = child["values"].items()
+            for name, value in fields:
+                if value is None:
+                    continue
+                key = identity, name
+                authority = (
+                    scope,
+                    self.bridge.registry.revision,
+                    self._token,
+                    id(monitor._binding),
+                    epoch,
+                    child["accessory_uuid"],
+                    self.runtime.boot_id,
+                )
+                previous = self._seen.get(key)
+                current = previous is not None and previous.authority == authority
+                # Reuse the same object only across uninterrupted availability.
+                # Even a same-epoch disconnect retires a frame waiting to send.
+                readings[key] = _Reading(
+                    key,
+                    previous.authority if current else authority,
+                    value,
+                    current and previous.value != value,
+                )
+        return readings
+
+    @staticmethod
+    def _live(reading, current):
+        latest = current.get(reading.key)
+        return latest is not None and latest.authority is reading.authority
+
+    def _filter_event(self, event, current):
+        if event.expires <= time.monotonic():
+            self._dropped(event)
+            return None
+        valid = tuple(r for r in event.readings if self._live(r, current))
+        if len(valid) != len(event.readings):
+            self._dropped(
+                _Transition(
+                    event.expires, tuple(r for r in event.readings if not self._live(r, current))
                 )
             )
-        self._alarm_seen = seen
-
-    def _next_alarm_snapshot(self, scope, profile):
-        while self._alarm_events:
-            fences, expires, observations = self._alarm_events.popleft()
-            if expires <= time.monotonic():
-                self._alarm_events_dropped += 1
-                LOGGER.warning("HomeKit alarm transition expired before delivery")
-                continue
-            snapshot = self._snapshot(scope, profile, 0)
-            current = {
-                child["device_id"]: self._alarm_fence(scope, child)
-                for child in snapshot["children"]
-                if child["alarm"] is not None and self._alarm_fence(scope, child) is not None
-            }
-            fences = {key: value for key, value in fences.items() if current.get(key) == value}
-            if not fences:
-                continue
-            # Keep every panel at the same observed instant, including multiple
-            # locations. Using another panel's latest value would reorder its
-            # transitions. Only observed mode/trigger are historical; authority
-            # always comes from the current snapshot. Artificially disabling it
-            # here would revoke an in-flight command's own readback. New commands
-            # from this historical sequence cannot match _last_snapshot.
-            for child in snapshot["children"]:
-                if child["device_id"] in fences:
-                    child["alarm"] = {
-                        **child["alarm"],
-                        **deepcopy(observations[child["device_id"]]),
-                    }
-            self._sequence += 1
-            snapshot["sequence"] = self._sequence
-            return snapshot, fences, expires
+        if any(r.changed for r in valid):
+            return _Transition(event.expires, valid)
         return None
 
-    def _alarm_event_admitted(self, scope, profile, fences, expires):
-        if expires <= time.monotonic():
+    def _enqueue(self, event, *, first=False):
+        if len(self._events) >= ALARM_EVENT_LIMIT:
+            # Sensor bursts cannot evict a pending SecuritySystem transition.
+            index = next(
+                (i for i, old in enumerate(self._events) if not old.count(alarm=True)), None
+            )
+            if index is None and not event.count(alarm=True):
+                self._dropped(event)
+                return
+            index = index or 0
+            self._dropped(self._events[index])
+            del self._events[index]
+            LOGGER.warning("HomeKit transition backlog overflow")
+        if first:
+            self._events.appendleft(event)
+        else:
+            self._events.append(event)
+
+    def _capture_events(self):
+        if not self._eligible() or self.runtime is None or self.runtime.state != "ready":
+            self._clear_events()
+            return
+        scope, profile = self._profile()
+        current = self._readings(scope, self._snapshot(scope, profile, 0))
+        if any(not self._live(old, current) for old in self._seen.values()):
+            # Withdraw only retired sources. A reconnect must not lose a
+            # different location's still-valid transitions.
+            self._events = deque(
+                retained
+                for event in self._events
+                if (retained := self._filter_event(event, current)) is not None
+            )
+        if any(r.changed for r in current.values()):
+            self._enqueue(_Transition(time.monotonic() + ALARM_EVENT_TTL, tuple(current.values())))
+        self._seen = current
+
+    def _next_event(self, scope, profile):
+        while self._events:
+            snapshot = self._snapshot(scope, profile, 0)
+            event = self._filter_event(self._events.popleft(), self._readings(scope, snapshot))
+            if event is None:
+                continue
+            children = {child["device_id"]: child for child in snapshot["children"]}
+            # Every observed field comes from the same instant. A later
+            # transition at a second sensor must not jump ahead of this one.
+            for reading in event.readings:
+                identity, name = reading.key
+                child = children[identity]
+                if name == "alarm":
+                    child["alarm"]["mode"], child["alarm"]["triggered"] = reading.value
+                else:
+                    child["values"][name] = reading.value
+            self._sequence += 1
+            snapshot["sequence"] = self._sequence
+            return snapshot, event
+        return None
+
+    def _event_admitted(self, scope, profile, event):
+        if event.expires <= time.monotonic():
             return False
-        snapshot = self._snapshot(scope, profile, 0)
-        current = {
-            child["device_id"]: self._alarm_fence(scope, child)
-            for child in snapshot["children"]
-            if child["alarm"] is not None
-        }
-        return all(current.get(key) == value for key, value in fences.items())
+        current = self._readings(scope, self._snapshot(scope, profile, 0))
+        return all(self._live(reading, current) for reading in event.readings)
 
     def start(self):
         # Logout joins close(), but the daemon reuses this monitor on next login.
@@ -215,7 +266,7 @@ class DevicePublisher:
 
     def invalidate(self):
         self._token += 1
-        self._clear_alarm_events()
+        self._clear_events()
         self._published_boot = None
         self._last_snapshot = None
         if self.runtime is not None:
@@ -266,7 +317,7 @@ class DevicePublisher:
         )
 
     async def _retire(self):
-        self._clear_alarm_events()
+        self._clear_events()
         if self.runtime is not None:
             await self.runtime.stop()
             self.runtime = None
@@ -336,6 +387,7 @@ class DevicePublisher:
                 self._state, self._reason = "error", "bridge-start-failed"
                 return
         if self.runtime.state != "ready":
+            self._clear_events()
             self._state = "error" if self.runtime.state in {"failed", "stopped"} else "starting"
             self._reason = "bridge-unavailable"
             return
@@ -348,59 +400,42 @@ class DevicePublisher:
 
         if not admitted():
             return
-        self._capture_alarm_events()
+        self._capture_events()
         try:
             # Bound each turn even under a noisy source. Freshly arriving events
             # remain queued and wake the next turn; no Ring command is involved.
             for _ in range(ALARM_EVENT_LIMIT):
-                event = self._next_alarm_snapshot(scope, profile)
-                if event is None or not admitted():
+                if not admitted() or (item := self._next_event(scope, profile)) is None:
                     break
-                event_snapshot, fences, expires = event
+                event_snapshot, event = item
 
-                def event_admitted(fences=fences, expires=expires):
-                    return admitted() and self._alarm_event_admitted(
-                        scope, profile, fences, expires
-                    )
+                def event_admitted(event=event):
+                    return admitted() and self._event_admitted(scope, profile, event)
 
                 try:
                     result = await runtime.publish(event_snapshot, admission=event_admitted)
                     if result.get("accepted") is not True or not event_admitted():
-                        raise RuntimeError("Alarm transition publication rejected")
+                        raise RuntimeError("Transition publication rejected")
                 except DeviceBridgeAdmissionRejected:
-                    # The runtime proves no byte was written. A different
-                    # location may have retired while this frame waited for the
-                    # writer; preserve only still-valid observations, in order.
-                    current_snapshot = self._snapshot(scope, profile, 0)
-                    current = {
-                        child["device_id"]: self._alarm_fence(scope, child)
-                        for child in current_snapshot["children"]
-                        if child["alarm"] is not None
-                    }
-                    valid = {
-                        key: value for key, value in fences.items() if current.get(key) == value
-                    }
-                    if admitted() and expires > time.monotonic() and 0 < len(valid) < len(fences):
-                        observations = {
-                            child["device_id"]: {
-                                "mode": child["alarm"]["mode"],
-                                "triggered": child["alarm"]["triggered"],
-                            }
-                            for child in event_snapshot["children"]
-                            if child["device_id"] in valid
-                        }
-                        self._alarm_events.appendleft((valid, expires, observations))
-                        continue
-                    self._alarm_events_dropped += 1
-                    LOGGER.warning("HomeKit alarm transition retired before delivery")
+                    # A proven-unsent frame may be retried for the remaining
+                    # sources only. A lost acknowledgement never permits replay.
+                    if admitted():
+                        current = self._readings(scope, self._snapshot(scope, profile, 0))
+                        valid = self._filter_event(event, current)
+                        if valid is None:
+                            continue
+                        if len(valid.readings) < len(event.readings):
+                            self._enqueue(valid, first=True)
+                            continue
+                    self._dropped(event)
                     raise
                 except Exception:
-                    self._alarm_events_dropped += 1
-                    LOGGER.warning("HomeKit alarm transition delivery could not be confirmed")
+                    self._dropped(event)
+                    LOGGER.warning("HomeKit transition delivery could not be confirmed")
                     raise
             # If history remains, do not jump to latest and then replay older
             # states on the next turn. Drain it before the current observation.
-            if self._alarm_events:
+            if self._events:
                 self._wake.set()
                 return
             self._sequence += 1
@@ -414,6 +449,9 @@ class DevicePublisher:
                 else {}
             )
         except Exception:
+            # Delivery is uncertain. Count the remaining backlog and establish
+            # a fresh baseline on the next accepted inventory.
+            self._clear_events()
             self._published_boot = None
             self._state, self._reason = "offline", "bridge-unavailable"
             return
@@ -446,25 +484,26 @@ class DevicePublisher:
         }
 
     def _snapshot(self, scope, profile, sequence):
-        from halo_server.devices.bridge_registry import bridge_projection
-
         monitor = self.service._device_monitor
         catalog = monitor._catalog
-        observations = {}
-        if catalog is not None and (catalog.profile_id, catalog.account_generation) == (
+        now = monitor._clock()
+        if catalog is not None and (catalog.profile_id, catalog.account_generation) != (
             scope.profile_id,
             scope.generation,
         ):
-            observations = {
-                row["id"]: row
-                for row in catalog.snapshot(now=monitor._clock(), max_age=360)["devices"]
-            }
-        projection = bridge_projection(self.bridge.registry, scope.profile_id, self.bridge._records)
+            catalog = None
+        projection = self.bridge._cached_projection(
+            self.bridge.registry, scope, self.bridge._records
+        )
         children = []
         for entry in projection["devices"]:
             if not entry["selected"] or not entry["mappings"]:
                 continue
-            row = observations.get(entry["id"], {})
+            row = (
+                catalog.bridge_row(entry["id"], now=now, max_age=360, fields=BRIDGE_FIELDS)
+                if catalog
+                else {}
+            )
             available = (
                 row.get("source_health") == "online" and entry["eligible"] and not entry["excluded"]
             )
@@ -813,8 +852,10 @@ class DevicePublisher:
             "published": published,
             "publication_enabled": bool(saved and saved.enabled),
             "publication_revision": self.policy.revision if self._loaded else 0,
-            "alarm_events_pending": len(self._alarm_events),
+            "alarm_events_pending": sum(event.count(alarm=True) for event in self._events),
             "alarm_events_dropped": self._alarm_events_dropped,
+            "sensor_events_pending": sum(event.count(alarm=False) for event in self._events),
+            "sensor_events_dropped": self._sensor_events_dropped,
             "reset_pending": pending,
             "reset_operation_id": saved.reset.operation_id if pending else None,
         }

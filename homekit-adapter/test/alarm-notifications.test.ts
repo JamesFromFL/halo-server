@@ -4,6 +4,7 @@ import { test, type TestContext } from "node:test";
 import { Bridge, Characteristic, HAPStatus, Service } from "@homebridge/hap-nodejs";
 import { HAPConnection } from "@homebridge/hap-nodejs/dist/lib/util/eventedhttp.js";
 import { DeviceAlarm } from "../src/device-alarm.js";
+import { DeviceSensor } from "../src/device-bridge.js";
 import { deviceChild } from "./device-fixtures.js";
 import type { DeviceChild } from "../src/device-protocol.js";
 
@@ -60,7 +61,35 @@ function fixture(context: TestContext) {
   } } });
   const states = () => packets.flatMap(packet => [...packet.characteristics].reverse())
     .filter(event => event.aid === 2 && event.iid === 101).map(event => event.value);
-  return { child, alarm, current, target, fault, ordinary, transport, packets, calls, states };
+  return { bridge, child, alarm, current, target, fault, ordinary, transport, packets, calls, states };
+}
+
+for (const [mapping, service, characteristic] of [
+  ["contact", Service.ContactSensor, Characteristic.ContactSensorState],
+  ["motion", Service.MotionSensor, Characteristic.MotionDetected],
+  ["leak", Service.LeakSensor, Characteristic.LeakDetected],
+  ["smoke", Service.SmokeSensor, Characteristic.SmokeDetected],
+  ["carbon_monoxide", Service.CarbonMonoxideSensor, Characteristic.CarbonMonoxideDetected],
+] as const) {
+  test(`installed HAP preserves short ${mapping} pulses behind a pending HTTP response`, context => {
+    const f = fixture(context);
+    const child = deviceChild(4, [mapping]);
+    const sensor = new DeviceSensor(child, () => true);
+    f.bridge.addBridgedAccessory(sensor.accessory);
+    sensor.accessory.aid = 3;
+    sensor.accessory.getService(service)!.getCharacteristic(characteristic).iid = 301;
+    f.transport.registeredEvents.add("3.301");
+    f.transport.handlingRequest = true;
+    for (const value of [true, false, false, true]) {
+      child.values[mapping] = value;
+      sensor.update(child);
+    }
+    assert.equal(f.packets.length, 0);
+    f.transport.handlingRequest = false;
+    f.transport.writeQueuedEventNotifications();
+    assert.deepEqual(f.packets.flatMap(packet => [...packet.characteristics].reverse())
+      .filter(event => event.aid === 3 && event.iid === 301).map(event => Number(event.value)), [1, 0, 1]);
+  });
 }
 
 test("installed HAP sends alarm transitions immediately and unchanged observations stay quiet", context => {

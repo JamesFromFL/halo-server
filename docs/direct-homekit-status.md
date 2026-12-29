@@ -1,7 +1,50 @@
 # Direct HomeKit implementation status
 
-Engineering record, 2026-10-28. Foundation committed locally as
-`798b7173ad9e8fbcbe655eb692a709b17cafcc87`; S05 is committed locally as
+## Current source and verification
+
+Halo uses **`2.3.0-halo.2`** of `@homebridge/hap-nodejs` for both the camera
+and device adapters. Python owns the Ring session, push events, shared camera
+capture, audio and talkback. The Node adapters publish accessories and handle
+the Apple protocols. Direct HomeKit works independently of the optional plugin
+and RTSP service. A fresh source checkout defaults to `homekit`. Existing saved
+modes take precedence.
+
+The source pins `ring-doorbell==0.9.14`, `aiortc==1.15.0` and `av==17.1.0`.
+Before changing HAP, run the [vendor upgrade gate](../homekit-adapter/vendor/README.md#reproduce-and-maintain)
+from the repository root on the qualified toolchain.
+
+```sh
+python tools/build_hap_dependency.py --fetch --verify
+```
+
+For `2.3.0-halo.2`, two clean builds matched the committed archive. The
+complete upstream suite passed 1,043 tests across 34 files, including IPv6
+loopback. All 378 guarded adapter tests passed after a fresh installation,
+including pairing continuity, event scheduling and cancellation. No external
+network attempts were recorded by the adapter tests.
+
+**Hardware acceptance remains pending.** Check the actual release on the
+target server before using the [camera checklist](homekit-acceptance.md) or
+[Halo Bridge checklist](noncamera-acceptance.md). The local test run used
+synthetic identities. It cannot establish playback quality, speaker behavior,
+timeline clips or phone notification delivery.
+
+## Current recording policy
+
+Each distinct fresh authorized trigger permits one recording attempt when
+Apple Home requests a matching recording for that camera. Startup, preferences,
+status reads and Ring events alone open no recording streams. There is no idle
+recording source or guaranteed pre-event history. See the
+[one-camera recording check](homekit-acceptance.md#hksv-event-recording).
+
+## Historical implementation records
+
+The following milestones record their original dependency versions, deployment
+observations and test boundaries. For the installed version use the server's
+release receipt and [activation procedure](managed-release-activation.md).
+
+The 2026-10-28 engineering record identified the foundation as
+`798b7173ad9e8fbcbe655eb692a709b17cafcc87`. S05 was recorded as
 `16c5aeda589d8d59886450b74018104b49ee616d`. S06 is committed locally as
 `7b735aaf13638decb1ad839bc3c5099658e72748`. S07 is committed locally as
 `d89ad9436a0e3cd354cb8b9870e867ff81071559`. S08 is committed locally as
@@ -9,37 +52,15 @@ Engineering record, 2026-10-28. Foundation committed locally as
 `17077c7182e863b1dd0881f526fb92e433ccf136`. S10 is committed locally as
 `e115f11344edf1ea08fce474163f5410c37b3da1`. S11 is committed as `1b70c1ea67c01b9fe9a103ed0d87f644f78ba361`; S12 builds on those commits.
 
-The approved architecture keeps Python as the sole Ring account, push-event,
-shared capture and speaker owner. A supervised Node adapter uses released public
-HAP APIs for HomeKit. Native media will be delivered directly from Python rather
-than through RTSP. The existing plugin/RTSP integration remains functional during
-development. Direct video, negotiated Opus audio and shared talkback are implemented as development paths.
-S12 adds scoped HKSV delivery through the approved bounded HAP transport extension.
-S13 implements owner pairing administration. S14 implements verified offline
-release packaging, controlled installation/upgrades and durable pairing storage.
-Real Apple/Ring qualification remains S15; the per-slice descriptions below retain
-their historical validation boundaries. See [managed releases](managed-releases.md),
-[activation](managed-release-activation.md), and [acceptance](homekit-acceptance.md).
+The 2026-11-02 source candidate used HAP `2.3.0-halo.1`. The S12 and S14
+sections below name the original dependencies at those milestones.
 
-**Current recording policy.** The S11–S12 recording work below describes the
-transport and media experiments. The current policy allows one recording
-attempt per distinct fresh authorized trigger, only when Apple Home requests a matching
-recording for that camera. Startup, saved preferences, status reads and Ring
-events alone open no recording streams. There is no idle recording source or
-guaranteed pre-event history. Apple Home acceptance of a post-trigger clip
-remains unverified. See the [one-camera recording check](homekit-acceptance.md#hksv-event-recording).
-
-The current source dependency is HAP 2.3.0-halo.1 as of 2026-11-02. It retains
-Halo's transport and storage guarantees while incorporating upstream native
-pairing crypto and input validation; see the [dependency qualification](../homekit-adapter/vendor/README.md).
-The S12/S14 dependency versions below describe their original implementation.
-
-The 2026-11-02 media pilot is installed with pairing preserved and HKSV off. It
-contains the comparative receiver/lifecycle fixes while deliberately retaining
+The 2026-11-02 media pilot was installed with pairing preserved and HKSV off. It
+contained the comparative receiver/lifecycle fixes while deliberately retaining
 HAP 2.2.3-halo.2 for the first playback experiment. Its exact hybrid source,
 target-runtime qualification and deployment identity are recorded in the
 [comparative repair notes](engineering/comparative-repairs-2026-11-02.md).
-Smooth physical Apple playback is not yet established for this pilot.
+Smooth physical Apple playback was not established for this pilot.
 
 ## Implemented foundation
 
@@ -89,9 +110,10 @@ cleanup is reported rather than admitting another upstream.
 
 ## S05 service contract and operating modes
 
-`compatibility` remains the missing-configuration default and enables the plugin
-and RTSP listeners. `homekit` requests only the native path, `dual` requests both,
-and `ring-only` enables neither media integration. The CLI accepts `daemon --mode`
+New source installations default to `homekit` when the configuration is missing.
+Saved modes survive upgrades. Choose `compatibility` explicitly for plugin and
+RTSP listeners, `dual` for both paths, or `ring-only` to disable both media
+integrations. The CLI accepts `daemon --mode`
 as an override for that launch. Overrides do not silently save settings. The
 private version-1 `configuration.json` store uses revision compare-and-swap,
 owner-only regular files, no-follow directory traversal, atomic replacement,
@@ -192,8 +214,13 @@ The receiver limits each connection sequence to three attempts, stops after
 three consecutive SDK errors and bounds internal resets to three per five
 minutes. The supervisor allows three replacements with 1-, 2- and 4-second
 delays. Five minutes of observed connected transport restores that budget.
-Failed cleanup or exhausted recovery leaves the listener offline with
-`retry_exhausted` set. Investigate the connection before restarting the service.
+After confirmed receiver cleanup, transient failures trigger slower probes
+with randomized delays starting near one minute and capped at five minutes.
+`retry_exhausted` tracks the fast retry budget. Check `retry_state` and
+`next_retry_in_seconds` to distinguish a scheduled probe from an
+`account-required` or `cleanup-failed` halt. A halt needs an explicit listener
+restart after the issue is resolved. Diagnostics include the ages of the last
+successful registration and last parsed event.
 
 The private registry retains opaque profile/camera identities across rename,
 outage and ordinary restart. UUIDs, locally administered HomeKit usernames and

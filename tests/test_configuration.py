@@ -25,12 +25,12 @@ def _write(path, value):
     path.chmod(0o600)
 
 
-def test_missing_configuration_preserves_compatibility_without_rewriting_file(tmp_path):
+def test_missing_configuration_starts_direct_homekit_without_rewriting_file(tmp_path):
     path = tmp_path / "private" / "configuration.json"
     loaded = ConfigurationStore(path).load()
     assert loaded == ServerConfiguration()
     assert loaded.revision == 0
-    assert loaded.compatibility_enabled and not loaded.homekit_enabled
+    assert loaded.homekit_enabled and not loaded.compatibility_enabled
     assert not path.exists()
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     with pytest.raises(FrozenInstanceError):

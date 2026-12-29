@@ -72,6 +72,10 @@ class Peer {
       await this.reply(r, 'recording_settings_result', {
         scope: p.scope, accepted: true, code: 'ok', revision: (p.expected_revision as number) + 1
       });
+    if (r.kind === 'audio_settings_update')
+      await this.reply(r, 'audio_settings_result', {
+        scope: p.scope, accepted: true, code: 'ok', revision: (p.expected_revision as number) + 1
+      });
   }
   control(index: number, kind: Kind, payload: JsonObject, id: string = randomUUID()): Promise<void> {
     const message: Envelope = {
@@ -109,26 +113,72 @@ class Peer {
   }
   async close() { this.session.close(); await Promise.all([this.receiver.close(), this.producer.close()]); }
 }
-test('seven cameras record concurrently with independent policy and exact packet delivery', async () => {
-  class CameraPeer extends Peer {
-    scopes = Array.from({ length: 7 }, (_, i) => ({ ...this.scope, camera_id: String(42 + i) }));
-    override async auto(r: Envelope) {
-      if (r.kind === 'inventory_request') {
-        await this.reply(r, 'inventory_page', {
-          scope: { profile_id: profile, account_generation: 1 }, cursor: r.payload.cursor,
-          next_cursor: null, revision: this.revision, total: this.scopes.length, complete: true,
-          devices: this.scopes.map(scope => ({ ...this.camera(), scope: { ...scope } })),
-        });
-      } else if (r.kind === 'policy_update') {
-        const scope = this.scopes.find(s => s.camera_id === (r.payload.scope as MediaScope).camera_id)!;
-        scope.privacy_generation++;
-        this.revision++;
-        await this.reply(r, 'policy_ack', { scope: r.payload.scope, accepted: true, code: 'ok' });
-      } else {
-        await super.auto(r);
-      }
+class CameraPeer extends Peer {
+  scopes: MediaScope[];
+  constructor(length = 7) {
+    super();
+    this.scopes = Array.from({length}, (_, i) => ({...this.scope, camera_id: String(42 + i)}));
+  }
+  override async auto(r: Envelope) {
+    if (r.kind === 'inventory_request') {
+      await this.reply(r, 'inventory_page', {
+        scope: { profile_id: profile, account_generation: 1 }, cursor: r.payload.cursor,
+        next_cursor: null, revision: this.revision, total: this.scopes.length, complete: true,
+        devices: this.scopes.map(scope => ({ ...this.camera(), scope: { ...scope } })),
+      });
+    } else if (r.kind === 'policy_update') {
+      const scope = this.scopes.find(s => s.camera_id === (r.payload.scope as MediaScope).camera_id)!;
+      scope.privacy_generation++;
+      this.revision++;
+      await this.reply(r, 'policy_ack', { scope: r.payload.scope, accepted: true, code: 'ok' });
+    } else {
+      await super.auto(r);
     }
   }
+}
+for (const controls of [0, 4]) test(`stop under 16 pending requests (${controls} controls) keeps unrelated recordings current`, async () => {
+  const p = new CameraPeer(16 - controls);
+  try {
+    await p.ready();
+    for (const scope of p.scopes) await p.session.camera(scope.camera_id).updatePolicy({...policy, controls: true});
+    const cameras = p.scopes.map(scope => p.session.camera(scope.camera_id));
+    const recordings = await Promise.all(cameras.map(camera => camera.openRecording(config)));
+    const pulls = recordings.map(recording => recording.next());
+    const results = Promise.allSettled(pulls);
+    const polls = cameras.slice(0, controls).map(camera => camera.controlState());
+    assert.equal(p.session.pendingRequests, 16);
+    const first = await p.take('recording_next');
+    await recordings[0]!.stop();
+    assert.equal(p.session.isClosed, false);
+    assert.equal(p.session.activeRecordings, recordings.length - 1);
+    assert.equal(p.session.pendingRequests, 15);
+    assert.equal(p.session.lateReplies, 1);
+    polls.push(cameras[1]!.controlState());
+    assert.equal(p.session.pendingRequests, 16);
+    await assert.rejects(cameras[1]!.controlState(), /request-capacity/);
+    await assert.rejects(p.packet(first, Buffer.from('cancelled'), 'init'));
+    assert.equal(p.session.lateReplies, 0);
+    assert.ok(recordings.slice(1).every(recording => recording.isCurrent()));
+    for (const poll of polls) {
+      const request = await p.take('control_state_request');
+      await p.reply(request, 'control_state_result', {...request.payload,
+        status: 'accepted', code: 'ok', light: null, siren: null});
+      await poll;
+    }
+    const other = await p.take('recording_next');
+    await p.packet(other, Buffer.from('delivered'), 'init');
+    assert.deepEqual((await pulls[1])!.data, Buffer.from('delivered'));
+    // A simultaneous shutdown exceeds the cleanup send window. Stops drain
+    // in bounded batches and remain coalesced with each abandoned pull.
+    await Promise.all(recordings.slice(1).map(recording => recording.stop()));
+    assert.equal((await results).filter(r => r.status === 'fulfilled').length, 1);
+    assert.equal(p.writes.filter(w => w.kind === 'recording_stop').length, recordings.length);
+    assert.equal(p.session.pendingRequests, 0);
+    assert.equal(p.session.isClosed, false);
+    assert.deepEqual(p.failures, []);
+  } finally { await p.close(); }
+});
+test('seven cameras record concurrently with independent policy and exact packet delivery', async () => {
   const p = new CameraPeer();
   try {
     await p.ready();
@@ -232,6 +282,25 @@ test('abort pending OPEN sends STOP and a late accepted reply cannot return a ha
     await p.close();
   }
 });
+test('live gain updates preserve a concurrent audio recording and its pending transfer', async () => {
+  const p = new Peer();
+  try {
+    const c = await p.ready(), audio = structuredClone(config);
+    audio.audio = { sample_rate: 24000, bit_rate: 32000, channels: 1, bitrate_mode: 'vbr' };
+    const r = await c.openRecording(audio), pending = r.next(), request = await p.take('recording_next');
+    const revision = await c.updateAudioSettings(4, {
+      microphone_muted: false, speaker_muted: false, microphone_volume: 40, speaker_volume: 65
+    });
+    assert.equal(revision, 5);
+    assert.equal(r.isCurrent(), true);
+    await p.packet(request, Buffer.from('still recording'), 'init');
+    assert.deepEqual((await pending)!.data, Buffer.from('still recording'));
+    assert.equal(p.writes.some(m => m.kind === 'recording_stop'), false);
+    await r.stop();
+  } finally {
+    await p.close();
+  }
+});
 test('normal selected-config changes preserve a stream; audio disable synchronously fences it', async () => {
   const p = new Peer();
   try {
@@ -248,6 +317,40 @@ test('normal selected-config changes preserve a stream; audio disable synchronou
     await r.stop();
   }
   finally {
+    await p.close();
+  }
+});
+test('metadata refresh holds an admitted transfer until unchanged recording authority is confirmed', async () => {
+  const p = new Peer();
+  try {
+    const c = await p.ready(), r = await c.openRecording(config);
+    const pending = r.next(), request = await p.take('recording_next');
+    let settled = false;
+    void pending.then(() => { settled = true; }, () => { settled = true; });
+    p.writes.length = 0;
+    const auto = p.auto.bind(p);
+    p.auto = async message => { if (message.kind !== 'inventory_request') await auto(message); };
+    const account = { profile_id: profile, account_generation: 1 };
+    await p.session.receive({
+      v: 1, kind: 'inventory_reset', boot_id: boot, request_id: randomUUID(), payload: { scope: account, revision: ++p.revision }
+    });
+    const refresh = await p.take('inventory_request');
+    assert.equal(r.isCurrent(), false);
+    assert.throws(() => c.openRecording(config), /stale-camera/);
+    const data = Buffer.alloc(150000, 3);
+    await p.packet(request, data, 'init');
+    await tick();
+    assert.equal(settled, false);
+    await p.reply(refresh, 'inventory_page', {
+      scope: account, cursor: null, next_cursor: null, revision: p.revision, total: 1, complete: true,
+      devices: [{ ...p.camera(), battery_percent: 80 }]
+    });
+    assert.deepEqual((await pending)!.data, data);
+    assert.equal(r.isCurrent(), true);
+    assert.equal(p.writes.some(m => m.kind === 'recording_stop'), false);
+    assert.deepEqual(p.failures, []);
+    await r.stop();
+  } finally {
     await p.close();
   }
 });

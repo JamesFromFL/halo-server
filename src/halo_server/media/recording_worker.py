@@ -36,6 +36,15 @@ video_tools = load("transcode_worker")
 HEADER = struct.Struct("!cqqI")
 MAX_INIT = 1024 * 1024
 MAX_FRAGMENT = 8 * 1024 * 1024
+MAX_INTERLEAVE_SECONDS = 1
+
+
+class RecordingFailure(ValueError):
+    """Only fixed protocol labels may leave the isolated encoder."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
 def exact(count):
@@ -153,10 +162,14 @@ class Recording:
         self.buffered_bytes = 0
         self.pending_audio = []
         self.pending_audio_bytes = 0
+        self.pending_video = deque()
+        self.pending_video_bytes = 0
+        self.audio_dts = None
         self.first_video = None
         self.last_video = None
         self.last_key = None
         self.last_audio = None
+        self.previous_opus = self.last_audio_loss = None
         self.copy_ledger = deque()
         self.sink = Sink()
         self.container = self.track = self.audio_track = None
@@ -166,7 +179,7 @@ class Recording:
         self.last_frame_pts = None
         self.last_frame_delta = Fraction(1, self.video.fps)
         self.next_output = None
-        self.finished = False
+        self.eos = False
 
     def time(self, kind, stamp, received):
         rate = 90000 if kind == "video" else 48000
@@ -186,10 +199,10 @@ class Recording:
         # samples use the separate whole-job limit and never rebase this origin.
         if kind not in self.first_track_times:
             if not -8 <= relative <= 8:
-                raise ValueError
+                raise RecordingFailure("audio_alignment")
             self.first_track_times[kind] = relative
         if not -8 <= relative <= 192:
-            raise ValueError
+            raise RecordingFailure("continuity")
         return relative
 
     def open_mux(self, initial):
@@ -203,7 +216,9 @@ class Recording:
             options={
                 "movflags": "frag_keyframe+empty_moov+delay_moov+default_base_moof+skip_trailer",
                 "min_frag_duration": "1500000",
-                "max_interleave_delta": "1000000",
+                "max_interleave_delta": str(MAX_INTERLEAVE_SECONDS * 1_000_000),
+                # Keep MP4 edit offsets exact for 90 kHz video and 16/24/48 kHz AAC.
+                "movie_timescale": "720000" if self.audio_config else "1000",
             },
         )
         self.track = self.container.add_stream_from_template(template_container.streams.video[0])
@@ -236,23 +251,72 @@ class Recording:
     def mux_video(self, payload, pts, *, key):
         if self.container is None:
             self.open_mux(payload)
-        if self.last_key is None:
+        first = self.last_key is None
+        if first:
             if not key:
-                raise ValueError
+                raise RecordingFailure("no_keyframe")
             self.last_key = pts
         elif key:
             if pts - self.last_key > self.key_interval:
-                raise ValueError
+                raise RecordingFailure("cadence")
             self.last_key = pts
         elif pts - self.last_key > self.key_interval:
-            raise ValueError
+            raise RecordingFailure("cadence")
         packet = av.Packet(payload)
         packet.pts = packet.dts = round(pts * 90000)
         packet.duration = round(90000 / self.video.fps)
         packet.time_base = Fraction(1, 90000)
         packet.is_keyframe = key
         packet.stream = self.track
+        if self.audio_track is None or first or not (key or self.pending_video):
+            self.container.mux(packet)
+            return
+
+        # frag_keyframe cuts immediately before an IDR. Hold that decision
+        # and its dependent pictures until a real AAC packet can join it.
+        # Bound the wait to the muxer's one-second interleave window.
+        if self.pending_video_bytes + packet.size > MAX_FRAGMENT:
+            raise ValueError
+        if self.pending_video:
+            span = (packet.dts - self.pending_video[0].dts) * packet.time_base
+            if span > MAX_INTERLEAVE_SECONDS:
+                raise RecordingFailure("audio_alignment")
+        self.pending_video.append(packet)
+        self.pending_video_bytes += packet.size
+        self.drain_video()
+
+    def mux_audio(self, packet):
+        # An AAC packet spanning the cut still belongs to the earlier
+        # fragment. Use encoded start times, including the encoder drain.
+        self.audio_dts = packet.dts * packet.time_base
+        self.drain_video()
         self.container.mux(packet)
+
+    def drain_video(self, *, final=False):
+        if final and self.pending_video:
+            # A short unmatched tail is valid. A missing or stalled audio
+            # track must still fail rather than silently losing sound.
+            last = self.pending_video[-1]
+            end = (last.dts + last.duration) * last.time_base
+            if self.last_audio is None or end - self.last_audio > MAX_INTERLEAVE_SECONDS:
+                raise RecordingFailure("audio_alignment")
+        while self.pending_video:
+            packet = self.pending_video[0]
+            if packet.is_keyframe:
+                covered = (
+                    self.audio_dts is not None and packet.dts * packet.time_base <= self.audio_dts
+                )
+                if not covered and not final:
+                    return
+                # Keep an unmatched tail in the preceding fragment. If the
+                # first cut only becomes possible during finish, the two-packet
+                # reply must hold init and one fragment. Only suppress the mux
+                # sync flag, preserving the actual IDR, timestamps and samples.
+                if not covered or (self.eos and not self.sink.initialized):
+                    packet.is_keyframe = False
+            self.pending_video.popleft()
+            self.pending_video_bytes -= packet.size
+            self.container.mux(packet)
 
     def select(self, mode):
         if mode == "copy":
@@ -308,11 +372,18 @@ class Recording:
         nals = h264.split_annexb(payload)
         for nal in nals:
             if nal[0] & 31 == 7 and nal != self.sps or nal[0] & 31 == 8 and nal != self.pps:
-                raise ValueError
+                raise RecordingFailure("continuity")
         slices = [nal for nal in nals if nal[0] & 31 in {1, 5}]
         if not slices:
             return
         key = any(nal[0] & 31 == 5 for nal in slices)
+        if self.mode != "adapt" and self.copy_possible and self.last_video is not None:
+            # Anchor each phase to the previous *output*, not the previous
+            # raw stamp. A tick of 90 kHz rounding cannot accumulate into a
+            # faster stream or lengthen the selected keyframe interval.
+            expected = self.last_video + Fraction(1, self.video.fps)
+            if abs(pts - expected) <= Fraction(1, 90000):
+                pts = expected
         # Measure the source's keyframe cadence before selecting copy. A short
         # selected interval cannot inherit an older source's longer GOP.
         key_gap = pts - self.source_key if self.source_key is not None else Fraction(0)
@@ -337,7 +408,9 @@ class Recording:
                 or reordered
             )
         ):
-            raise ValueError
+            # A published copy track has frozen SPS/PPS. A genuine rate or
+            # ordering change requires a new recording, not an encoder splice.
+            raise RecordingFailure("continuity" if pts <= self.last_video else "cadence")
         if self.mode is None:
             self.buffered_video.append((payload, pts, key))
             self.buffered_bytes += len(payload)
@@ -366,7 +439,7 @@ class Recording:
                 self.copy_ledger.popleft()
             self.copy_ledger.append((pts, len(payload)))
             if sum(length for _, length in self.copy_ledger) * 8 > self.video.max_bit_rate * 1000:
-                raise ValueError
+                raise RecordingFailure("cadence")
             self.mux_video(payload, pts, key=key)
         else:
             packet = av.Packet(payload)
@@ -387,7 +460,7 @@ class Recording:
             if self.last_frame_pts is not None:
                 delta = pts - self.last_frame_pts
                 if not 0 < delta <= Fraction(1, 4):
-                    raise ValueError
+                    raise RecordingFailure("continuity")
                 self.last_frame_delta = delta
             if self.next_output is None:
                 self.next_output = pts
@@ -416,9 +489,25 @@ class Recording:
     def audio_sample(self, payload, pts):
         parsed = opus.parse_opus(payload)
         duration = Fraction(parsed.duration_samples, 48000)
-        if not self.audio_config or self.last_audio is not None and pts != self.last_audio:
-            raise ValueError
+        if not self.audio_config:
+            raise RecordingFailure("audio_alignment")
+        if self.last_audio is not None and pts != self.last_audio:
+            spacing = (
+                None
+                if self.last_audio_loss is None
+                else (self.last_audio - self.last_audio_loss) * 48000
+            )
+            gap = pts - self.last_audio
+            repair = opus.recording_loss_packet(self.previous_opus, gap * 48000, spacing)
+            if repair is None:
+                raise RecordingFailure("continuity")
+            self.queue_audio(repair, self.last_audio, gap)
+            self.last_audio_loss = self.last_audio
+        self.previous_opus = parsed
         self.last_audio = pts + duration
+        self.queue_audio(payload, pts, duration)
+
+    def queue_audio(self, payload, pts, duration):
         if self.container is None:
             self.pending_audio.append((payload, pts, duration))
             self.pending_audio_bytes += len(payload)
@@ -428,28 +517,40 @@ class Recording:
             self.encode_audio(payload, pts, duration)
 
     def encode_audio(self, payload, pts, duration):
+        # AudioFifo checks continuity from sample zero. Keep decoding and
+        # resampling on this local clock, including the resampler's final drain.
+        local_pts = round((pts - self.first_track_times["audio"]) * 48000)
         packet = av.Packet(payload)
-        packet.pts, packet.dts, packet.time_base = round(pts * 48000), None, Fraction(1, 48000)
+        packet.pts, packet.dts, packet.time_base = local_pts, None, Fraction(1, 48000)
         frames = self.audio_decoder.decode(packet)
-        if len(frames) > 16:
-            raise ValueError
+        if len(frames) > 16 or sum(frame.samples for frame in frames) != duration * 48000:
+            raise RecordingFailure("audio_alignment")
         for frame in frames:
             if frame.samples > 5760 or frame.sample_rate != 48000:
-                raise ValueError
+                raise RecordingFailure("audio_alignment")
             for output in self.resampler.resample(frame):
-                self.fifo.write(output)
+                self.queue_pcm(output)
         self.drain_audio()
+
+    def queue_pcm(self, frame):
+        try:
+            self.fifo.write(frame)
+        except ValueError:
+            raise RecordingFailure("audio_alignment") from None
 
     def drain_audio(self, *, partial=False):
         while self.fifo.samples >= 1024 or partial and self.fifo.samples:
             frame = self.fifo.read(min(1024, self.fifo.samples))
+            # Restore the shared timeline in output samples before AAC priming.
+            frame.pts += round(self.first_track_times["audio"] * frame.sample_rate)
             for packet in self.audio_track.encode(frame):
-                self.container.mux(packet)
+                self.mux_audio(packet)
 
     def finish(self):
+        self.eos = True
         if self.mode is None:
             if not self.buffered_video:
-                raise ValueError
+                raise RecordingFailure("no_keyframe")
             self.select("adapt" if not self.copy_possible else "copy")
         if self.mode == "adapt":
             self.frames(self.decoder.decode(None))
@@ -465,17 +566,17 @@ class Recording:
                 )
         if self.audio_track is not None:
             for frame in self.resampler.resample(None):
-                self.fifo.write(frame)
+                self.queue_pcm(frame)
             self.drain_audio(partial=True)
             for packet in self.audio_track.encode(None):
-                self.container.mux(packet)
+                self.mux_audio(packet)
+            self.drain_video(final=True)
         self.container.close()
         if self.sink.buffer or self.sink.moof is not None:
             raise ValueError
-        self.finished = True
 
     def feed(self, kind, stamp, received, payload):
-        if self.finished:
+        if self.eos:
             raise ValueError
         if kind == b"P":
             return native_probe(self.config)
@@ -605,7 +706,7 @@ def main():
         raise ValueError
     recording = Recording(json.loads(exact(count)))
     write(b"S")
-    while not recording.finished:
+    while not recording.eos:
         kind, stamp, received, count = HEADER.unpack(exact(HEADER.size))
         if kind not in {b"V", b"A", b"F", b"P"} or not 0 <= count <= (
             h264.MAX_ACCESS_UNIT_BYTES
@@ -621,7 +722,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except BaseException:
+    except BaseException as error:
+        label = error.code if isinstance(error, RecordingFailure) else "encoder"
         with contextlib.suppress(BaseException):
-            write(b"E")
+            write(b"E" + label.encode("ascii"))
         raise SystemExit(1) from None

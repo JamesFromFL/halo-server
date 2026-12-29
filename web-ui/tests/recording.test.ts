@@ -158,3 +158,28 @@ test('malformed traces, arbitrary outcomes and impossible measurements cannot cl
   assert.equal(activity.elapsed, null);
   assert.doesNotMatch(JSON.stringify(activity), /secret|__proto__|constructor/);
 });
+
+test('safe timing labels distinguish the failure from release and hub outcomes', () => {
+  const trace = {
+    active: false,
+    trace_id: '123456789abc',
+    failure_code: 'audio_alignment',
+    stages: { stop: { at: 1, count: 1, outcome: 'released' } },
+    prebuffer_ms: 2000,
+    timings_ms: { push_received: 1200, first_idr: -2000, first_audio: null, untrusted: 3 },
+  };
+  const activity = recordingActivity(true, trace);
+  assert.equal(activity?.failure, 'Audio timing mismatch');
+  assert.equal(activity?.traceId, trace.trace_id);
+  assert.deepEqual(
+    activity?.timings.map((x) => x.time),
+    ['−2 s', '+1.2 s'],
+  );
+  assert.equal(activity?.prebuffer, '2 s');
+  const redacted = recordingActivity(true, {
+    ...trace,
+    trace_id: 'untrusted',
+    failure_code: 'untrusted',
+  });
+  assert.ok(!JSON.stringify(redacted).includes('untrusted'));
+});

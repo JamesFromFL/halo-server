@@ -99,13 +99,20 @@ class WebHealth:
             return await self.console.drain()
         if method != "status":
             raise AdminProtocolError("unknown_method", "Unknown web health method")
+        web_status = self.console.web_status()
+        accepting = self.ready and not self.console.draining and web_status["accepting_operations"]
         return {
             "service": "running",
             "shutdown_complete": False,
             "boot_id": self.console.state.boot_id,
             "release": release_status(),
-            "web": {"ready": self.ready} | self.console.web_status(),
-            "accepting_operations": self.ready and not self.console.draining,
+            "web": web_status
+            | {
+                "ready": self.ready,
+                "read_available": self.ready,
+                "accepting_operations": accepting,
+            },
+            "accepting_operations": accepting,
             "pending_operations": self.console.pending_operations,
         }
 

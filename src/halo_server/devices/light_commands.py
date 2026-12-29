@@ -14,7 +14,7 @@ from halo_server.devices.models import DeviceIdentity, valid_generation
 from halo_server.ring.hub.models import AlarmConnectionStatus, AlarmInventoryStatus, TriState
 from halo_server.ring.hub.protocol import DeviceInfoDocList, DeviceInfoDocUpdate
 from halo_server.ring.hub.provider import AlarmCommandSupersededError
-from halo_server.ring.lighting import LightingReservation
+from halo_server.ring.lighting import LightingReservation, LightingScope
 
 BEAMS_TYPES = frozenset({"switch.beams", "switch.multilevel.beams", "switch.transformer.beams"})
 ON_DURATIONS = frozenset({30, 60, 300, 900})
@@ -103,17 +103,22 @@ class LightCommands:
         location = self.provider._store.snapshot.find_location(light.location_id)
         if location is None:
             return False
-        revision = self.reservation.revision
+        identity = self._identity(light).key
+        scope = LightingScope.physical(light.location_id, identity)
         observed = self._on_revisions.get((light.location_id, light.asset_id, light.zid))
-        if observed == (location.epoch, revision):
+        if (
+            observed
+            and observed[0] == location.epoch
+            and self.reservation.current(observed[1], scope)
+        ):
             return True
-        pending = self._pending.get(self._identity(light).key)
+        pending = self._pending.get(identity)
         return bool(
             allow_pending
             and pending is not None
             and pending.admitted
             and pending.epoch == location.epoch
-            and pending.own_lighting_revision == revision
+            and self.reservation.current(pending.own_lighting_revision, scope)
             and observed == (location.epoch, pending.source_lighting_revision)
         )
 
@@ -284,7 +289,8 @@ class LightCommands:
         reason = check()
         if reason:
             return finish("rejected", reason)
-        token = self.reservation.try_acquire()
+        scope = LightingScope.physical(location.location_id, device_id)
+        token = self.reservation.try_acquire(scope=scope)
         if token is None:
             return finish("busy", "lighting-busy")
         pending = _Pending(
@@ -304,13 +310,14 @@ class LightCommands:
         @contextlib.contextmanager
         def guard():
             reason = check()
-            source_revision = self.reservation.revision
             if reason or not self.reservation.mark_sent(token):
                 raise AlarmCommandSupersededError(reason or "lighting-retired")
             pending.admitted = True
             pending.receipt = self._receipt
-            pending.source_lighting_revision = source_revision
-            pending.own_lighting_revision = self.reservation.revision
+            pending.source_lighting_revision = self._on_revisions[
+                (light.location_id, light.asset_id, light.zid)
+            ][1]
+            pending.own_lighting_revision = token.sent_revision
             yield
 
         try:

@@ -24,6 +24,15 @@ test('recording replies own exact boot, job, scope, request and sequence', () =>
     assert.throws(() => validateReply(request, changed), ProtocolError);
   }
 });
+test('optional recording observations are bounded and contain no arbitrary labels', () => {
+  const item = fixture('recording_open');
+  item.payload.timing = {requested_at_ms: 4100, motion_at_ms: null};
+  assert.equal(validateDirection(item, 'hap'), item);
+  for (const motion_at_ms of [-1, true, 'secret', 3.1]) {
+    item.payload.timing = {requested_at_ms: 4100, motion_at_ms};
+    assert.throws(() => validateEnvelope(item), ProtocolError);
+  }
+});
 test('recording selected limits preserve native level and GOP constraints', () => {
   for (const change of ['geometry', 'level', 'rate', 'audio', 'gop']) {
     const item = fixture('recording_open'), config = item.payload.configuration as {

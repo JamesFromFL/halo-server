@@ -375,10 +375,10 @@ class ChimeCommands:
                     return unknown(reason)
                 if action == "test":
                     return self._result("accepted", "sound-request-accepted", True)
-                # The provider lock starts the inventory request inside refresh;
-                # only a full read begun after this command may confirm it.
+                # Only a devices GET begun under the discovery lock after this
+                # command can confirm its settings and current owner.
                 for attempt in range(3):
-                    await self.provider.refresh()
+                    await self.provider._refresh_chimes()
                     reason = check(sent=True)
                     if reason:
                         return unknown(reason)

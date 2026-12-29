@@ -740,7 +740,14 @@ PAYLOAD_VALIDATORS = {
         _object(scope=_scope, accepted=_boolean, code=_code, revision=_revision)(value)
         and value["accepted"] == (value["code"] == "ok")
     ),
-    "recording_open": _object(**_recording_job, configuration=_recording_configuration),
+    "recording_open": lambda value: (
+        _object(**_recording_job, configuration=_recording_configuration)(value)
+        or _object(
+            **_recording_job,
+            configuration=_recording_configuration,
+            timing=_object(requested_at_ms=_revision, motion_at_ms=_nullable(_revision)),
+        )(value)
+    ),
     "recording_open_result": lambda value: (
         _object(**_recording_job, status=_enum("accepted", "rejected"), code=_code)(value)
         and (value["status"] == "accepted") == (value["code"] == "ok")

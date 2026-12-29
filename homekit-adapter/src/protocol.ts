@@ -314,6 +314,8 @@ const videoPrepareResultFields = object({...resource,status:choice("accepted","r
 const videoPrepareResult: Check = value => videoPrepareResultFields(value) && record(value) &&
   ((value.status === "accepted") === (value.code === "ok")) && ((value.status === "accepted") === (value.endpoint !== null));
 const recordingJob={scope,job_id:uuid};
+const recordingOpen = {...recordingJob, configuration: recordingConfiguration};
+const recordingTiming = object({requested_at_ms: revision, motion_at_ms: nullable(revision)});
 const recordingNextFields=object({...recordingJob,status:choice("ready","eos","rejected"),code,
   transfer_id:nullable(uuid),kind:nullable(choice("init","fragment")),sequence:integer(0,0xffffffff),
   total_bytes:integer(0,BULK_LIMITS.recording_fragment),duration_ms:integer(0,4000)});
@@ -338,7 +340,7 @@ const payloadValidators: Record<Kind, Check> = {
   control_state_request: object({scope, operation_id: uuid}), control_state_result: controlState,
   recording_settings_update:object({scope,expected_revision:revision,active:bool,audio_active:bool,configuration:nullable(recordingConfiguration)}),
   recording_settings_result:value=>object({scope,accepted:bool,code,revision})(value)&&record(value)&&((value.accepted===true)===(value.code==="ok")),
-  recording_open:object({...recordingJob,configuration:recordingConfiguration}),
+  recording_open:value=>object(recordingOpen)(value)||object({...recordingOpen,timing:recordingTiming})(value),
   recording_open_result:value=>object({...recordingJob,status:choice("accepted","rejected"),code})(value)&&record(value)&&((value.status==="accepted")===(value.code==="ok")),
   recording_next:object({...recordingJob,sequence:integer(0,0xffffffff)}),recording_next_result:recordingNextResult,
   recording_transport:value=>object({...recordingJob,outcome:choice("acknowledged","closed"),reason:nullable(integer(0,255))})(value)

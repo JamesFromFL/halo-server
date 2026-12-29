@@ -10,6 +10,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from halo_server.api.admin import SIREN_STOP_RESERVE, is_siren_stop
 from halo_server.owner_client import AdminClient, AdminClientError
 from halo_server.private_json import PrivateJsonError
 from halo_server.release_activation import ActivationError
@@ -25,6 +26,8 @@ from halo_server.web.state import StateHub
 PREFIX = "/api/web/v1"
 CONSOLE = web.AppKey("halo_web_console", object)
 SESSION = web.RequestKey("halo_web_session", object)
+STOP_ONLY = web.RequestKey("halo_stop_only", bool)
+MAX_WEB_REQUESTS = 32
 DRAIN_SECONDS = 20.0
 HEADERS = {
     "Content-Security-Policy": (
@@ -85,12 +88,14 @@ async def body(request, required=(), optional=()):
 class WebConsole:
     def __init__(self, paths, settings, *, client=None, restart=None):
         self.paths, self.settings = paths, settings
-        self.client = client or AdminClient(paths.admin_socket)
+        self.operations = Operations(paths)
+        self.client = client or AdminClient(
+            paths.admin_socket, siren_start_current=self.operations.siren_start_current
+        )
         self.auth = Authentication(paths)
         self.pool = RpcPool()
         self.state = StateHub(self.client, self.pool)
         self.state.web_status = self.web_status
-        self.operations = Operations(paths)
         self.ring = RingLogin(self.client, self.pool, self.state)
         self.auth.on_revoke = self.ring.clear
         self.state.on_epoch = self.invalidate
@@ -122,7 +127,11 @@ class WebConsole:
         return max(self.active_mutations, owned)
 
     def web_status(self):
-        return {"draining": self.draining, "pending_operations": self.pending_operations}
+        return {
+            "draining": self.draining,
+            "pending_operations": self.pending_operations,
+            "read_available": self.started,
+        } | self.operations.availability()
 
     async def start(self):
         if self.started:
@@ -253,6 +262,14 @@ class WebConsole:
             self.applied_access | {"saved": saved, "restart_required": saved != self.applied_access}
         )
 
+    async def owner_page(self, request):
+        info = request.match_info
+        return success(
+            await self.pool.call(
+                self.client.owner_page, info["resource"], info["version"], int(info["offset"])
+            )
+        )
+
     async def snapshot(self, request):
         return success(await self.state.get())
 
@@ -261,6 +278,7 @@ class WebConsole:
         return success(
             {
                 "devices": snapshot["state"]["devices"] if snapshot["state"] else [],
+                "page": (snapshot["state"] or {}).get("pages", {}).get("cameras"),
                 "daemon": snapshot["daemon"],
             }
         )
@@ -292,7 +310,7 @@ class WebConsole:
                     break
                 name, payload = event
                 if payload is not None:
-                    payload = payload | {"web": payload["web"] | self.web_status()}
+                    payload = self.state.snapshot(payload)
                 packet = (
                     b": heartbeat\n\n"
                     if payload is None
@@ -509,14 +527,23 @@ class WebConsole:
         boolean(value["enabled"])
         if value["control"] not in {"light", "siren"}:
             raise WebError("bad_request", "Camera control is unsupported")
-        return success(
-            await self.operations.run(
-                identifier,
-                "control",
-                value,
-                lambda: self.pool.call(self.client.camera_control, **value),
-            )
-        )
+
+        async def send():
+            if (
+                value["control"] == "siren"
+                and value["enabled"]
+                and not self.operations.siren_start_current(identifier)
+            ):
+                raise WebError("control_superseded", "Siren start superseded by Stop")
+            return await self.client.camera_control(**value)
+
+        # Stop has its own bounded admission in Operations. Never wait behind
+        # the ordinary RPC pool, including camera detail reads.
+        stop = is_siren_stop(value)
+        if request.get(STOP_ONLY) and not stop:
+            raise WebError("busy", "The web console is busy", status=429)
+        apply = send if stop else lambda: self.pool.call(send)
+        return success(await self.operations.run(identifier, "control", value, apply))
 
     async def warm(self, request):
         value = await body(
@@ -958,6 +985,10 @@ class WebConsole:
         value = await body(request, ("email", "password", "epoch"))
         return success(await self.ring.begin(request[SESSION], **value))
 
+    async def ring_resume(self, request):
+        value = await body(request, ("challenge_id",))
+        return success(await self.ring.resume(request[SESSION], value["challenge_id"]))
+
     async def ring_challenge(self, request):
         value = await body(request, ("challenge_id", "otp_code"))
         return success(
@@ -988,7 +1019,7 @@ class WebConsole:
         result = {
             "schema": 1,
             "kind": "web",
-            "web": {"ready": True, "release": release_status()},
+            "web": {"ready": self.started, "release": release_status()} | self.web_status(),
             "daemon_available": snapshot["daemon"]["available"],
             "daemon": None,
         }
@@ -1056,8 +1087,15 @@ def _cookie(response, token):
 @web.middleware
 async def security(request, handler):
     console = request.app[CONSOLE]
-    if console.active_requests >= 32:
-        return failure(WebError("busy", "The web console is busy", status=429))
+    if console.active_requests >= MAX_WEB_REQUESTS:
+        if (
+            console.active_requests >= MAX_WEB_REQUESTS + SIREN_STOP_RESERVE
+            or request.method != "POST"
+            or request.path != PREFIX + "/controls"
+        ):
+            return failure(WebError("busy", "The web console is busy", status=429))
+        # Only classify the body after the normal session and origin checks.
+        request[STOP_ONLY] = True
     console.active_requests += 1
     mutation = request.method not in {"GET", "HEAD", "OPTIONS"}
     if mutation:
@@ -1073,11 +1111,15 @@ async def security(request, handler):
         if request.path.startswith(PREFIX):
             await console.auth.refresh()
             public = request.path in {f"{PREFIX}/{name}" for name in ("session", "setup", "login")}
-            passive = request.method == "GET" and request.path in {
-                PREFIX + "/state",
-                PREFIX + "/events",
-                PREFIX + "/session",
-            }
+            passive = request.method == "GET" and (
+                request.path.startswith(PREFIX + "/state/")
+                or request.path
+                in {
+                    PREFIX + "/state",
+                    PREFIX + "/events",
+                    PREFIX + "/session",
+                }
+            )
             session = console.auth.get(
                 request.cookies.get(COOKIE), authenticated=not public, touch=not passive
             )
@@ -1162,6 +1204,11 @@ def create_application(console, *, static_root=None):
         web.delete(PREFIX + "/sessions/{identifier}", console.revoke),
         web.get(PREFIX + "/access", console.access),
         web.get(PREFIX + "/state", console.snapshot),
+        web.get(
+            PREFIX + "/state/{resource:cameras|noncamera|bridge|activity}/"
+            "{version:[a-f0-9]{64}}/{offset:[0-9]{1,4}}",
+            console.owner_page,
+        ),
         web.get(PREFIX + "/devices", console.devices),
         web.post(PREFIX + "/devices/monitoring", console.devices_monitoring),
         web.post(PREFIX + "/devices/light/policy", console.device_light_policy),
@@ -1193,6 +1240,7 @@ def create_application(console, *, static_root=None):
         web.post(PREFIX + "/privacy", console.privacy),
         web.post(PREFIX + "/configuration", console.configuration),
         web.post(PREFIX + "/ring/login", console.ring_login),
+        web.post(PREFIX + "/ring/resume", console.ring_resume),
         web.post(PREFIX + "/ring/challenge", console.ring_challenge),
         web.delete(PREFIX + "/ring/challenge/{identifier}", console.ring_cancel),
         web.post(PREFIX + "/ring/logout", console.ring_logout),

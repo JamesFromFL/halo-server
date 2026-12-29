@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import math
 import threading
 import time
 from collections import deque
 
-import aiortc
-
+from halo_server.media import aiortc_compat as rtc
 from halo_server.media.diagnostic_ingress import (
     ScopedDiagnosticTrace,
     install_audio_jitter_trace,
@@ -19,6 +17,7 @@ from halo_server.media.diagnostic_ingress import (
 )
 from halo_server.media.send_clock import SendClock
 from halo_server.media.telemetry import StreamMetrics
+from halo_server.sdk_contracts import accepts
 
 PERIOD_MS = 100
 CAPACITY = 64
@@ -201,28 +200,15 @@ class ReceiverPipeline:
 
 def install_rtp_observer(receiver, kind, pipeline):
     """Wrap one instance before receive; preserve return, failure and cancellation."""
-    handler = getattr(type(receiver), "_handle_rtp_packet", None)
-    code = getattr(handler, "__code__", None)
-    original = getattr(receiver, "_handle_rtp_packet", None)
-    required = {
-        "_RTCRtpReceiver__jitter_buffer",
-        "add",
-        "_RTCRtpReceiver__decoder_queue",
-        "_RTCRtpReceiver__codecs",
-    }
     if (
-        str(getattr(aiortc, "__version__", "")) != "1.15.0"
-        or kind not in _KINDS
+        kind not in _KINDS
         or not isinstance(pipeline, ReceiverPipeline)
-        or not inspect.iscoroutinefunction(handler)
-        or not callable(original)
-        or code is None
-        or code.co_argcount != 3
-        or code.co_varnames[:3] != ("self", "packet", "arrival_time_ms")
-        or not required.issubset(code.co_names)
+        or not rtc.rtp_supported(receiver, kind)
         or "_handle_rtp_packet" in receiver.__dict__
     ):
         raise ReceiverMetricsError("Routed RTP observation contract changed")
+
+    original = receiver._handle_rtp_packet
 
     async def observed(packet, arrival_time_ms):
         entered = _safe(pipeline._entry, kind)
@@ -511,49 +497,11 @@ class LowerReceiverBoundary:
             self._install(receivers)
 
     def _install(self, receivers):
-        import aioice
         from aioice.ice import Connection, StunProtocol
         from aiortc.rtcdtlstransport import RTCDtlsTransport
         from aiortc.rtcicetransport import RTCIceTransport
 
-        def contract(cls, method, arguments, names):
-            member = getattr(cls, method, None)
-            code = getattr(member, "__code__", None)
-            if code is None or code.co_varnames[: len(arguments)] != arguments:
-                return False
-            return set(names).issubset(code.co_names)
-
-        if (
-            str(getattr(aiortc, "__version__", "")) != "1.15.0"
-            or str(getattr(aioice, "__version__", "")) != "0.10.2"
-            or not contract(
-                StunProtocol,
-                "datagram_received",
-                ("self", "data", "addr"),
-                ("receiver", "data_received", "parse_message"),
-            )
-            or not contract(
-                Connection, "data_received", ("self", "data", "component"), ("_queue", "put_nowait")
-            )
-            or not contract(
-                RTCDtlsTransport,
-                "_recv_next",
-                ("self",),
-                ("transport", "_recv", "unprotect", "_handle_rtp_data"),
-            )
-            or not contract(
-                RTCDtlsTransport,
-                "_handle_rtp_data",
-                ("self", "data", "arrival_time_ms"),
-                ("parse", "route_rtp", "_handle_rtp_packet"),
-            )
-            or not contract(
-                RTCDtlsTransport,
-                "_handle_rtcp_data",
-                ("self", "data"),
-                ("parse", "route_rtcp", "_handle_rtcp_packet"),
-            )
-        ):
+        if not rtc.lower_observation_supported():
             raise ReceiverMetricsError("Lower receive observation contract changed")
         transports, protocols = [], []
         for receiver in receivers:
@@ -595,8 +543,8 @@ class LowerReceiverBoundary:
                     raise ReceiverMetricsError("Lower receive protocol changed")
                 protocols.append(protocol)
         for receiver in receivers:
-            if "_send_rtcp" in receiver.__dict__ or not contract(
-                type(receiver), "_send_rtcp", ("self", "packet"), ("transport", "_send_rtp")
+            if "_send_rtcp" in receiver.__dict__ or not accepts(
+                getattr(receiver, "_send_rtcp", None), 1
             ):
                 raise ReceiverMetricsError("Receiver RTCP observation contract changed")
         # Validate the complete bounded target set before the first mutation.

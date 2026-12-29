@@ -12,6 +12,7 @@ from halo_server.account_scope import AccountScope
 from halo_server.api.admin import AdminProtocolError
 from halo_server.api.plugin import PluginCameraOperationError, PluginIntercomOpenError
 from halo_server.camera_privacy import ring_privacy_receipt
+from halo_server.configuration import ServerConfiguration, ServerMode
 from halo_server.media.session import MediaSessionState
 from halo_server.paths import ServerPaths
 from halo_server.ring.credentials import CredentialStoreError
@@ -249,6 +250,7 @@ def _service(tmp_path, sessions=None, media_session_factory=FakeMediaSession):
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions or FakeSessions(),
         listener_factory=FakeListener,
         media_session_factory=media_session_factory,
@@ -444,6 +446,7 @@ async def test_service_passes_session_owned_credentials_to_event_listener(tmp_pa
     sessions = CredentialAwareSessions()
     service = HaloService(
         ServerPaths(tmp_path / "state", tmp_path / "runtime"),
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=CredentialAwareListener,
         media_session_factory=FakeMediaSession,
@@ -756,6 +759,7 @@ def test_service_injects_camera_operation_providers_into_plugin_api(tmp_path):
 
     service = HaloService(
         ServerPaths(tmp_path / "state", tmp_path / "runtime"),
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=FakeSessions(),
         listener_factory=FakeListener,
         media_session_factory=FakeMediaSession,
@@ -832,6 +836,7 @@ async def test_service_starts_stops_and_reports_optional_rtsp_gateway(tmp_path):
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=FakeSessions(),
         listener_factory=FakeListener,
         media_session_factory=FakeMediaSession,
@@ -890,6 +895,7 @@ async def test_inventory_refresh_updates_gateway_and_retires_stale_media_session
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=FakeListener,
         media_session_factory=FakeMediaSession,
@@ -936,6 +942,7 @@ async def test_stale_inventory_refresh_cannot_republish_previous_account(tmp_pat
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=FakeListener,
         media_session_factory=FakeMediaSession,
@@ -967,6 +974,7 @@ async def test_service_retries_transient_cached_session_restore(tmp_path):
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=FakeListener,
         media_session_factory=FakeMediaSession,
@@ -1021,6 +1029,7 @@ async def test_service_repairs_rtsp_sync_without_reauthenticating(tmp_path):
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=FakeListener,
         media_session_factory=FakeMediaSession,
@@ -1066,6 +1075,7 @@ async def test_service_repairs_listener_start_without_reauthenticating(tmp_path)
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=FailsOnceListener,
         media_session_factory=FakeMediaSession,
@@ -1107,6 +1117,7 @@ async def test_login_repairs_listener_start_without_repeating_login(tmp_path):
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=FailsOnceListener,
         media_session_factory=FakeMediaSession,
@@ -1166,6 +1177,7 @@ async def test_service_repairs_listener_that_terminates_after_start(tmp_path):
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=TerminatingListener,
         media_session_factory=FakeMediaSession,
@@ -1223,6 +1235,7 @@ async def test_service_repairs_listener_that_fails_during_async_startup(tmp_path
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=StartupFailingListener,
         media_session_factory=FakeMediaSession,
@@ -1274,6 +1287,7 @@ async def test_service_releases_remaining_resources_when_one_stop_fails(tmp_path
     sessions = FakeSessions()
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=FakeListener,
         media_session_factory=FakeMediaSession,
@@ -1339,6 +1353,7 @@ async def test_login_and_logout_sync_rtsp_camera_inventory(tmp_path):
     ]
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=sessions,
         listener_factory=FakeListener,
         media_session_factory=FakeMediaSession,
@@ -2110,6 +2125,7 @@ async def test_plugin_revocation_rotates_rtsp_credentials(tmp_path):
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=FakeSessions(),
         listener_factory=FakeListener,
         media_session_factory=FakeMediaSession,
@@ -2131,6 +2147,7 @@ async def test_plugin_revocation_stops_rtsp_gateway_when_rotation_fails(tmp_path
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
+        configuration=ServerConfiguration(mode=ServerMode.COMPATIBILITY),
         session_manager=FakeSessions(),
         listener_factory=FakeListener,
         media_session_factory=FakeMediaSession,

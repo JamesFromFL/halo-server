@@ -34,7 +34,9 @@ MAX_LIGHT_CONTROLS = 64
 MAX_SPEAKERS = 1
 ACQUIRE_SECONDS = 20.0
 SNAPSHOT_SECONDS = 8.0
-CONTROL_SECONDS = 30.0
+# The service gives Ring seven seconds including any light readback.
+# Leave one second for admission and a correlated, potentially uncertain result.
+CONTROL_SECONDS = 8.0
 CLEANUP_SECONDS = 5.0
 MAX_READ_SECONDS = 1.0
 LIVE_VIDEO_MAX_AGE = 0.5
@@ -79,6 +81,8 @@ class _Claim:
     handle: Any = None
     retired: bool = False
     cleanup: asyncio.Task | None = None
+    cleanup_retries: int = 0
+    cleanup_retry_at: float = 0.0
     failure: str | None = None
     waiters: int = 0
     possibly_sent: bool = False
@@ -104,6 +108,28 @@ class HomeKitController:
     def boot_id(self) -> str | None:
         with self._lock:
             return self._boot
+
+    @property
+    def selected_keys(self) -> frozenset[tuple]:
+        with self._lock:
+            return frozenset(self._cameras)
+
+    def recording_observations(self):
+        """Read current policy and scope without refreshing inventory or opening media."""
+        with self._lock:
+            result = {}
+            for entry in self._cameras.values():
+                scope = entry.scope
+                try:
+                    self._entry(self._boot, scope)
+                except HomeKitOperationError:
+                    continue
+                result[scope.profile_id, scope.account_generation, scope.camera_id] = (
+                    scope,
+                    self._permits(entry, "recording"),
+                    self._permits(entry, "recording_audio"),
+                )
+            return result
 
     @property
     def pending_resources(self) -> int:
@@ -165,28 +191,41 @@ class HomeKitController:
         with self._lock:
             if self._closed:
                 raise HomeKitOperationError("closed")
-            if self._boot == boot_id and set(self._cameras) == {
-                scope.source_key for scope in selected
-            }:
-                return self.inventory()
-            claims = tuple(self._claims.values())
-            for claim in claims:
-                claim.retired = True
+            # An unchanged source on this boot retains its acknowledged policy,
+            # recording floors and live handles. Never carry those across boots.
+            previous = self._cameras if self._boot == boot_id else {}
             if self._quiesced_boot != boot_id:
                 self._quiesced_boot = boot_id
                 self._quiesced_sources.clear()
             self._boot = boot_id
             self._cameras = {
-                scope.source_key: _Camera(
+                scope.source_key: previous.get(scope.source_key)
+                or _Camera(
                     replace(scope, privacy_generation=self._next_privacy()),
                     upstream_privacy=self._upstream_privacy(scope),
                 )
                 for scope in selected
             }
+            claims = tuple(claim for claim in self._claims.values() if not self._valid(claim))
+            for claim in claims:
+                claim.retired = True
         await self._retire(claims)
         if self.boot_id != boot_id:
             raise HomeKitOperationError("boot_changed")
         return self.inventory()
+
+    def restrict_selection(self, selected_scopes) -> None:
+        """Fence deselected sources synchronously, without granting new authority."""
+        selected = {scope.source_key for scope in selected_scopes}
+        with self._lock:
+            if not selected.intersection(self._cameras):
+                self._fence()
+                return
+            for key in self._cameras.keys() - selected:
+                del self._cameras[key]
+            for claim in self._claims.values():
+                if claim.scope.source_key not in selected:
+                    claim.retired = True
 
     def inventory(self) -> NativeInventory:
         source = self._backend.inventory()
@@ -198,7 +237,13 @@ class HomeKitController:
                 and camera.scope.source_key in self._cameras
                 and self._backend.scope_current(camera.scope)
             )
-            signature = (self._boot, source, cameras)
+            signature = (
+                self._boot,
+                source.profile_id,
+                source.account_generation,
+                source.complete,
+                cameras,
+            )
             if signature != self._inventory_signature:
                 self._revision += 1
                 self._inventory_signature = signature
@@ -333,7 +378,7 @@ class HomeKitController:
                 and self._loop is not None
                 and (claim.handle is not None or self._loop.time() < claim.deadline)
             )
-            if allowed and claim.kind in {"control", "light_control"}:
+            if allowed and claim.kind in {"control", "siren_stop", "light_control"}:
                 claim.possibly_sent = True
             return bool(allowed)
 
@@ -386,7 +431,7 @@ class HomeKitController:
                 >= MAX_RECORDING_PER_CAMERA
             ):
                 raise HomeKitOperationError("busy")
-            if kind == "control" and len(same_kind) >= MAX_CONTROLS:
+            if kind in {"control", "siren_stop"} and len(same_kind) >= MAX_CONTROLS:
                 raise HomeKitOperationError("busy")
             if kind == "light_control" and len(same_kind) >= MAX_LIGHT_CONTROLS:
                 raise HomeKitOperationError("busy")
@@ -518,9 +563,11 @@ class HomeKitController:
             raise HomeKitOperationError("invalid_control")
         if not getattr(self._camera(scope).capabilities, control):
             raise HomeKitOperationError("capability_unsupported")
-        # A scene can address several lights at once. The service serializes
-        # their physical writes; this bounded lane must not expand siren access.
-        kind = "light_control" if control == "light" else "control"
+        # A scene may use all light slots, and two starts may still be waiting
+        # for the SDK. Neither should use up the bounded Stop allowance.
+        kind = "control" if on else "siren_stop"
+        if control == "light":
+            kind = "light_control"
         claim, _ = self._reserve(boot_id, scope, kind, None, CONTROL_SECONDS)
         await self._once(
             claim,
@@ -610,16 +657,20 @@ class HomeKitController:
             if self._claims.get(claim.session_id) is claim:
                 self._claims.pop(claim.session_id)
 
-    def _start_cleanup(self, claim) -> asyncio.Task:
+    def _start_cleanup(self, claim, *, retry=False) -> asyncio.Task:
         with self._lock:
             if (
-                claim.kind in {"recording", "recording_warm"}
-                and claim.cleanup is not None
+                claim.cleanup is not None
                 and claim.cleanup.done()
                 and (claim.cleanup.cancelled() or claim.cleanup.exception() is not None)
+                and (
+                    retry
+                    or claim.kind in {"recording", "recording_warm"}
+                    or asyncio.get_running_loop().time() >= claim.cleanup_retry_at
+                )
             ):
-                # Recording owners explicitly retry retained cleanup. Never
-                # replace a still-running native release behind a timeout.
+                # Explicit owner retries can proceed immediately. Repeated
+                # reconciliation backs off and never replaces an in-flight close.
                 claim.cleanup = None
             if claim.cleanup is None:
                 claim.retired = True
@@ -647,15 +698,20 @@ class HomeKitController:
                     await claim.resource.close()
         except BaseException:
             claim.failure = "cleanup_failed"
+            claim.cleanup_retry_at = asyncio.get_running_loop().time() + min(
+                8.0, 0.25 * 2**claim.cleanup_retries
+            )
+            claim.cleanup_retries = min(5, claim.cleanup_retries + 1)
             raise HomeKitOperationError("cleanup_failed") from None
+        claim.failure = None
         self._forget(claim)
 
-    async def _retire(self, claims):
+    async def _retire(self, claims, *, retry=False):
         tasks = []
         for claim in claims:
             claim.retired = True
             if claim.resource is not None and claim.task is not None and claim.task.done():
-                tasks.append(self._start_cleanup(claim))
+                tasks.append(self._start_cleanup(claim, retry=retry))
             elif claim.task is not None:
                 claim.task.cancel()
                 tasks.append(claim.task)
@@ -693,7 +749,7 @@ class HomeKitController:
 
     async def detach(self, boot_id: str | None = None) -> None:
         self._owner()
-        await self._retire(self._fence(boot_id))
+        await self._retire(self._fence(boot_id), retry=True)
 
     async def close(self) -> None:
         with self._lock:
@@ -876,7 +932,7 @@ class NativeLiveHandle:
         return await _resource_call(self._controller, self._claim, "renew", threaded=True)
 
     async def close(self) -> None:
-        await self._controller._retire((self._claim,))
+        await self._controller._retire((self._claim,), retry=True)
 
 
 class NativeRecordingHandle(NativeLiveHandle):
@@ -922,7 +978,7 @@ class NativeSpeakerHandle:
         return await _resource_call(self._controller, self._claim, "renew")
 
     async def close(self) -> None:
-        await self._controller._retire((self._claim,))
+        await self._controller._retire((self._claim,), retry=True)
 
 
 async def _resource_call(controller, claim, method, *args, threaded=False):
@@ -966,5 +1022,6 @@ def _permission(kind):
         "snapshot": "snapshots",
         "speaker": "talkback",
         "control": "controls",
+        "siren_stop": "controls",
         "light_control": "controls",
     }[kind]

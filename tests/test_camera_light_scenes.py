@@ -331,8 +331,8 @@ async def test_broker_queue_expiry_is_rejected_not_unknown(tmp_path, monkeypatch
                 },
             )
         )
-        # The existing IPC vocabulary redacts service-specific error names.
-        assert response["status"] == "rejected" and response["code"] == "source-failed"
+        # Queue expiry is a timeout with proof the setter was never submitted.
+        assert response["status"] == "rejected" and response["code"] == "timeout"
         assert client.submissions == 0 and client.all_devices[0].light_values == []
     finally:
         reservation.release(group)

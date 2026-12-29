@@ -46,7 +46,7 @@ def is_loopback_host(value: Any) -> bool:
 class ServerConfiguration:
     version: int = CONFIGURATION_VERSION
     revision: int = 0
-    mode: ServerMode = ServerMode.COMPATIBILITY
+    mode: ServerMode = ServerMode.HOMEKIT
     plugin_host: str = "127.0.0.1"
     plugin_port: int = 18443
     rtsp_host: str = "127.0.0.1"

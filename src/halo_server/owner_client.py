@@ -7,6 +7,7 @@ import itertools
 import json
 import math
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +32,15 @@ class AdminClientError(RuntimeError):
 class AdminClient:
     """Issue isolated requests without retaining credentials or connections."""
 
-    def __init__(self, socket_path: Path, *, timeout: float = DEFAULT_TIMEOUT) -> None:
+    def __init__(
+        self,
+        socket_path: Path,
+        *,
+        timeout: float = DEFAULT_TIMEOUT,
+        siren_start_current: Callable[[str], bool] | None = None,
+    ) -> None:
         self.socket_path = socket_path
+        self._siren_start_current = siren_start_current
         self.timeout = timeout
         self._ids = itertools.count(1)
 
@@ -61,6 +69,15 @@ class AdminClient:
                     raise AdminClientError(
                         "daemon_unavailable", "Halo Server daemon is not available"
                     ) from exc
+                # A Stop can take priority while this connection is opening.
+                if (
+                    self._siren_start_current is not None
+                    and method == "camera_control"
+                    and params.get("control") == "siren"
+                    and params.get("enabled") is True
+                    and not self._siren_start_current(params.get("operation_id"))
+                ):
+                    raise AdminClientError("control_superseded", "Siren start superseded by Stop")
                 writer.write(encoded)
                 await writer.drain()
                 try:
@@ -117,6 +134,21 @@ class AdminClient:
         if not isinstance(result, dict):
             raise AdminClientError("bad_response", "Daemon returned an invalid status")
         return result
+
+    async def owner_page(self, resource: str, version: str, offset: int) -> dict[str, Any]:
+        from halo_server.owner_state import MAX_OWNER_STATE_BYTES
+
+        value = await self._object("owner_page", resource=resource, version=version, offset=offset)
+        if (
+            value.get("resource") != resource
+            or value.get("offset") != offset
+            or value.get("version") != version
+            or not isinstance(value.get("rows"), list)
+            or not value["rows"]
+            or len(json.dumps(value, separators=(",", ":")).encode()) > MAX_OWNER_STATE_BYTES
+        ):
+            raise AdminClientError("bad_response", "Daemon returned an invalid owner page")
+        return value
 
     async def owner_state(self) -> dict[str, Any]:
         """Fetch the bounded management view, without heavy media diagnostics."""
@@ -261,6 +293,12 @@ class AdminClient:
         if not isinstance(result, dict):
             raise AdminClientError("bad_response", "Daemon returned an invalid admin result")
         return result
+
+    async def identity_review(self, area: str) -> dict[str, Any]:
+        return await self._object("identity_review", area=area)
+
+    async def identity_reclaim(self, area: str, review: str) -> dict[str, Any]:
+        return await self._object("identity_reclaim", area=area, review=review, confirm=True)
 
     async def homekit_list(self, *, offset: int = 0, limit: int = 32) -> dict[str, Any]:
         return _camera_page(await self._object("homekit_list", offset=offset, limit=limit), offset)

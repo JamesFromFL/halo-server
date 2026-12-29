@@ -60,6 +60,46 @@ The TUI's Select/Deselect buttons change the highlighted camera while preserving
 Status and pairing information distinguish selection, source availability, adapter readiness
 and publication. A saved selection does not prove that Apple Home has paired or received media.
 
+## Review retained identities
+
+While signed in, check the number of active and retained identities, capacity and
+how many rows qualify for permanent removal. These commands only review the counts.
+
+```sh
+halo-server homekit retention cameras
+halo-server homekit retention bridge
+halo-server homekit retention catalog
+```
+
+`active` counts retained identities in the current inventory, or the current
+account for bridge profiles. A null count means the inventory could not be
+verified. The catalog requires active device monitoring. Halo keeps account
+profiles separate even when they use the same sign-in address.
+
+- Cameras must be absent or belong to another profile, deselected and have
+  default audio and recording preferences. Reset history protects an identity.
+- A bridge must have no publication history or import filters. Only disabled,
+  inactive profiles without selected devices qualify. Within the current
+  profile only confirmed absent, unselected children qualify.
+- Any matching HomeKit storage file protects that camera or bridge. Uncertain
+  pairing storage blocks removal. These commands never edit pairing files.
+- Catalog rows require confirmed absence from a discovery cycle. Reclaim any
+  eligible enrolled bridge children first, then review the catalog again.
+
+If `review` contains a token, copy it into the following command for the same
+area. This permanently removes **all eligible rows in that review**. A returning
+device can receive a new identity. A changed selection, scope or eligible set
+requires another review.
+
+```sh
+halo-server homekit retention cameras --reclaim REVIEW --yes
+```
+
+If the adapter already stopped at capacity, restart the daemon after reclaiming
+space. An explicitly emptied recording settings file or bridge registry keeps
+its committed revision and enrollment marker. Use a release with reader 19 or
+later for these files.
+
 ## Pairing and targeted reset
 
 ```sh
@@ -128,7 +168,10 @@ to the currently observed account/device generation and has a fresh operation UU
 `accepted`, `rejected`, and `unknown` are distinct outcomes. An unknown outcome is not a
 confirmed switch state and is never retried automatically.
 
-Camera-light commands get one bounded inventory read after acknowledgement. The
+Camera lights and sirens get one bounded inventory read after acknowledgement.
+Sending a siren command invalidates the previous observation. A positive countdown
+expires when the observed seconds run out. Halo reports unknown until Ring supplies
+new evidence. Stop remains available during the read. The
 web interface shows Ring's observed light state and motion shutoff interval when
 fresh data is available. It does not add a manual timer or change Ring's motion
 settings. A persistent manual On through the native motion timeout still requires

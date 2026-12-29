@@ -43,7 +43,7 @@ const monitoring: NoncameraState = {
 };
 const snapshot = {
   schema: 1,
-  web: { boot_id: 'web-one', observed_at: 10 },
+  web: { observation_age_seconds: 0, boot_id: 'web-one', observed_at: 10 },
   daemon: { available: true, stale: false, observed_at: 10, error: null },
   state: {
     schema: 1,
@@ -183,7 +183,7 @@ test('additive state remains compatible and rejects unsafe or malformed device p
     { ...monitoring, devices: [{ ...sensor, available: 0 }] },
     {
       ...monitoring,
-      devices: Array.from({ length: 257 }, (_, i) => ({ ...sensor, id: `id-${i}` })),
+      devices: Array.from({ length: 1025 }, (_, i) => ({ ...sensor, id: `id-${i}` })),
     },
   ]) {
     assert.equal(validNoncamera(invalid), false);

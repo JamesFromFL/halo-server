@@ -476,7 +476,7 @@ async def test_readback_and_command_tokens_do_not_repeat_on_remove_reappear():
 
 
 @pytest.mark.asyncio
-async def test_distinct_lights_share_reservation_and_foreign_packets_cannot_confirm():
+async def test_distinct_lights_are_independent_and_foreign_packets_cannot_confirm():
     instance = await setup(
         configure=lambda t: setattr(t, "initial", (light(zid="one"), light(zid="two")))
     )
@@ -489,21 +489,18 @@ async def test_distinct_lights_share_reservation_and_foreign_packets_cannot_conf
         await transport.message(DeviceInfoDocUpdate("foreign", (light(True, zid="one"),)))
         assert not task.done()
         transport.behavior = "confirm"
-        result = await command(instance, before=second)
-        assert result["status"] == "rejected"
-        assert result["code"] == "light-stale"
-        # A fresh independent reading restores eligibility, but cannot bypass
-        # the shared reservation still held by the first write.
-        await transport.message(DeviceInfoDocUpdate("asset", (light(False, zid="two"),)))
-        second = instance._light_commands.snapshots()[1]
-        result = await command(instance, before=second)
-        assert result["status"] == "busy"
-        assert result["code"] == "lighting-busy"
+        assert snapshot(instance, 1) == second
+        assert (await command(instance, before=first))["code"] == "command-pending"
+        assert (await command(instance, before=second))["status"] == "confirmed"
         assert (await task)["status"] == "uncertain"
-        result = await command(instance, before=second)
-        assert result["status"] == "confirmed"
-        assert (await task)["status"] == "uncertain"
-        assert len(transport.sent) == 2
+        assert (await command(instance, False, before=snapshot(instance, 1)))[
+            "status"
+        ] == "confirmed"
+        assert [call[1:3] for call in transport.sent] == [
+            ("one", True),
+            ("two", True),
+            ("two", False),
+        ]
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -511,7 +508,24 @@ async def test_distinct_lights_share_reservation_and_foreign_packets_cannot_conf
 
 
 @pytest.mark.asyncio
-async def test_group_or_camera_mutation_requires_explicit_new_physical_light_evidence():
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_two_lights_accept_one_scene_from_same_initial_inventory(concurrent):
+    instance = await setup(
+        configure=lambda t: setattr(t, "initial", (light(zid="one"), light(zid="two")))
+    )
+    try:
+        first, second = instance._light_commands.snapshots()
+        calls = [command(instance, before=row) for row in (first, second)]
+        results = await asyncio.gather(*calls) if concurrent else [await call for call in calls]
+        assert [result["status"] for result in results] == ["confirmed", "confirmed"]
+        assert all(row["on"] and row["can_set"] for row in instance._light_commands.snapshots())
+        assert len(instance._runtimes["home"].transport.sent) == 2
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_unknown_scope_mutation_requires_explicit_new_physical_light_evidence():
     instance = await setup(configure=lambda t: setattr(t, "initial", (light(batteryLevel=70),)))
     transport = instance._runtimes["home"].transport
     reservation = instance._light_commands.reservation

@@ -39,6 +39,7 @@ export class CameraAccessory {
   private current: NativeCamera;
   private retired = false;
   private lastState: MotionState = {motion: null, synchronized: false, source_state: "connecting"};
+  private motionAppliedAtMs: number | null = null;
   private audioControls: AudioControls | null = null;
   private controls: CameraControls | null = null;
   readonly streamingDelegate: HapVideoDelegate | null;
@@ -58,6 +59,7 @@ export class CameraAccessory {
     this.recordingDelegate = options.native && identity.recording?.enabled ? new HapRecordingDelegate(options.native, identity.recording, {
       active: () => !this.retired && this.homeKitActive() && this.audioControls?.available !== false,
       policy: () => this.policy,
+      motionAppliedAtMs: () => this.motionAppliedAtMs,
       closeTransport: () => this.controller.closeRecordingStreams(),
       failure: options.failure ?? (() => {}),
     }) : null;
@@ -205,7 +207,10 @@ export class CameraAccessory {
     this.lastState = {...state};
     const active = !this.retired && this.homeKitActive() && state.synchronized && state.source_state === "connected" && state.motion !== null;
     const sensor = this.controller.motionService!;
-    sensor.updateCharacteristic(Characteristic.MotionDetected, active && state.motion === true);
+    const asserted = active && state.motion === true;
+    sensor.updateCharacteristic(Characteristic.MotionDetected, asserted);
+    // Timestamp the local HAP write. This cannot establish receipt on a hub.
+    this.motionAppliedAtMs = asserted ? Number(process.hrtime.bigint() / 1_000_000n) : null;
     sensor.updateCharacteristic(Characteristic.StatusActive, active);
     sensor.updateCharacteristic(Characteristic.StatusFault,
       active ? Characteristic.StatusFault.NO_FAULT : Characteristic.StatusFault.GENERAL_FAULT);

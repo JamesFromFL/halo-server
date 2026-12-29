@@ -385,12 +385,16 @@ async def test_legacy_stop_uncertainty_prevents_first_selection_and_floor(tmp_pa
     assert not activation.selection.path.exists() and not activation.policy.path.exists()
 
 
-def test_event_recording_reader_matches_launcher_and_runtime():
-    assert release.READER_VERSION == READER_VERSION == release_execution.READER_VERSION >= 17
+def test_mutable_state_reader_matches_launcher_and_runtime():
+    assert release.READER_VERSION == READER_VERSION == release_execution.READER_VERSION >= 19
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("old,new", [(14, 15), (16, READER_VERSION)], ids=["keypad", "event"])
+@pytest.mark.parametrize(
+    "old,new",
+    [(14, 15), (16, 17), (17, 18), (18, READER_VERSION)],
+    ids=["keypad", "event", "audio", "reclamation"],
+)
 async def test_reader_upgrade_accepts_legacy_floor_and_blocks_old_code(tmp_path, old, new):
     activation, service = setup(tmp_path, readers={A.release_id: old, B.release_id: new})
     first = await activation.activate(A, expected_revision=0)

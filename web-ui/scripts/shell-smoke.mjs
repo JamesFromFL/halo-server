@@ -15,7 +15,7 @@ const state = process.env.HALO_STATE_FIXTURE
   ? JSON.parse(await readFile(process.env.HALO_STATE_FIXTURE, 'utf8'))
   : {
       schema: 1,
-      web: { boot_id: 'fixture-web', observed_at: stamp },
+      web: { observation_age_seconds: 0, boot_id: 'fixture-web', observed_at: stamp },
       daemon: { available: true, stale: false, observed_at: stamp, error: null },
       cursor: 'fixture:1',
       state: {
@@ -66,10 +66,15 @@ const state = process.env.HALO_STATE_FIXTURE
       },
     };
 state.web.observed_at = stamp;
+state.web.observation_age_seconds = 0;
+// Give the activity row its own timestamp so the failure injection cannot
+// break the shell footer when a fresh observation arrives during the test.
+const activityTime = Math.floor(state.state.observed_at) - 60;
+state.state.activity.entries[0].at = activityTime;
 const configuration = {
   version: 1,
   revision: 1,
-  mode: 'homekit',
+  mode: 'dual',
   plugin_host: '127.0.0.1',
   plugin_port: 18443,
   rtsp_host: '127.0.0.1',
@@ -121,6 +126,37 @@ await context.route('**/*', async (route) => {
         csrf_token: 'fixture-password-csrf',
         session_id: 'fixture-password-session',
       };
+    } else if (path === 'configuration') {
+      const params = request.postDataJSON();
+      assert.equal(params.configuration.plugin_port, 18445);
+      Object.assign(configuration, params.configuration, { revision: 2 });
+      return route.fulfill({
+        json: {
+          ok: true,
+          result: {
+            operation_id: params.operation_id,
+            status: 'completed',
+            result: { saved: configuration, applied: configuration, restart_required: false },
+          },
+        },
+      });
+    } else if (path === 'reauth') {
+      session = { ...session, csrf_token: 'fixture-reauth', session_id: 'reauth-session' };
+    } else if (path === 'restart') {
+      assert.equal(request.postDataJSON().expected_revision, 7);
+      return route.fulfill({ json: { ok: true, result: { status: 'completed' } } });
+    } else if (path === 'ring/resume') {
+      assert.deepEqual(request.postDataJSON(), { challenge_id: 'fixture-challenge' });
+      return route.fulfill({
+        json: {
+          ok: true,
+          result: {
+            status: 'mfa_required',
+            challenge_id: 'fixture-challenge',
+            remaining_seconds: 45,
+          },
+        },
+      });
     } else if (path === 'ring/login') {
       if (delayRingLogin) await delayRingLogin;
       return route.fulfill({
@@ -160,8 +196,7 @@ await context.route('**/*', async (route) => {
   } else if (path === 'configuration')
     result = { saved: configuration, applied: configuration, restart_required: false };
   else if (path === 'access') result = { canonical_url: origin, lan_enabled: false };
-  else if (path === 'restart')
-    result = { available: false, code: 'fixture', selection_revision: null };
+  else if (path === 'restart') result = { available: true, code: null, selection_revision: 7 };
   else if (path === 'sessions')
     result = { sessions: [{ session_id: session.session_id, current: true, created_at: stamp }] };
   else if (path === 'operations') result = { operations: [] };
@@ -274,9 +309,59 @@ try {
     () => ![...document.querySelectorAll('p')].some((p) => p.textContent === 'Loading settings…'),
   );
   assert.equal(await page.getByLabel('Operating mode', { exact: true }).inputValue(), 'ring-only');
-  await page.getByLabel('Operating mode', { exact: true }).selectOption('homekit');
+  await page.getByLabel('Operating mode', { exact: true }).selectOption('dual');
   checks.push('a delayed settings reload preserves edits made after the read began');
 
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByLabel('Plugin port', { exact: true }).fill('18445');
+  await page.evaluate(() => {
+    window.__releaseConfiguration = null;
+    window.__delayConfiguration = true;
+  });
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await page.waitForFunction(() => typeof window.__releaseConfiguration === 'function');
+  for (const label of [
+    'Operating mode',
+    'Plugin loopback host',
+    'Plugin port',
+    'RTSP loopback host',
+    'RTSP port',
+  ])
+    assert.equal(await page.getByLabel(label, { exact: true }).isDisabled(), true);
+  await page.evaluate(() => window.__releaseConfiguration());
+  await page.waitForFunction(
+    () => !document.querySelector('select[aria-label="Operating mode"]').disabled,
+  );
+  assert.equal(await page.getByLabel('Plugin port', { exact: true }).inputValue(), '18445');
+  checks.push('mobile save locks all compatibility fields until the reply settles');
+  await page.getByRole('button', { name: 'Restart…', exact: true }).click();
+  await page.getByRole('button', { name: 'Restart Halo', exact: true }).click();
+  await page.getByLabel('Password', { exact: true }).fill('synthetic-reauth-password');
+  assert.ok(!writes.includes('restart'));
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await page.getByText('Restart: completed', { exact: true }).waitFor();
+  assert.deepEqual(writes.slice(-2), ['reauth', 'restart']);
+  checks.push('mobile restart waits for reauthentication and uses the original selection revision');
+  await page.getByRole('button', { name: 'Connect account…', exact: true }).click();
+  await page.getByLabel('Ring email', { exact: true }).fill('fixture@example.invalid');
+  await page.getByLabel('Ring password', { exact: true }).fill('synthetic-ring-password');
+  await page.getByRole('button', { name: 'Connect Ring', exact: true }).click();
+  await page.getByLabel('Verification code', { exact: true }).fill('111111');
+  for (const hidden of [true, false]) {
+    await page.evaluate((hidden) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+  }
+  await page.getByRole('button', { name: 'Resume verification' }).click();
+  assert.equal(await page.getByLabel('Verification code', { exact: true }).inputValue(), '');
+  assert.deepEqual(writes.slice(-2), ['ring/login', 'ring/resume']);
+  await page.getByRole('button', { name: 'Cancel verification' }).click();
+  await page.getByRole('button', { name: 'Connect account…', exact: true }).click();
+  checks.push(
+    'leaving mobile Settings clears the code and requires explicit same-session resumption',
+  );
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await page.getByRole('button', { name: 'Connect account…', exact: true }).click();
   await page.getByLabel('Ring email', { exact: true }).fill('fixture@example.invalid');
   await page.getByLabel('Ring password', { exact: true }).fill('synthetic-ring-password');
@@ -290,24 +375,17 @@ try {
     Object.defineProperty(document, 'hidden', { configurable: true, value: true });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  const cancelledChallenge = page.waitForResponse((response) =>
-    response.url().endsWith('/ring/challenge/fixture-challenge'),
-  );
-  finishRingLogin();
-  await cancelledChallenge;
-  assert.ok(writes.includes('ring/challenge/fixture-challenge'));
-  assert.equal(
-    await page.getByRole('heading', { name: 'Ring verification', exact: true }).count(),
-    0,
-  );
   assert.equal(await page.getByLabel('Ring password', { exact: true }).inputValue(), '');
+  finishRingLogin();
+  await page.getByRole('button', { name: 'Resume verification' }).waitFor();
+  assert.equal(await page.getByLabel('Verification code', { exact: true }).count(), 0);
+  assert.equal(writes.at(-1), 'ring/login');
   await page.evaluate(() => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: false });
     document.dispatchEvent(new Event('visibilitychange'));
   });
-  checks.push(
-    'a late Ring challenge after hiding the page is canceled without resurfacing verification or credentials',
-  );
+  await page.getByRole('button', { name: 'Cancel verification' }).click();
+  checks.push('a valid challenge arriving after hide stays paused without resurfacing credentials');
 
   ringLoginStatus = 'connected';
   delayRingLogin = new Promise((resolve) => {
@@ -375,13 +453,16 @@ try {
   );
 
   await navigate('overview');
-  await page.evaluate(() => {
+  await page.locator('.footer').getByText('Halo newest-observation', { exact: true }).waitFor();
+  await page.evaluate((activityTime) => {
     window.__originalDateString = Date.prototype.toLocaleString;
-    Date.prototype.toLocaleString = () => {
-      throw new Error('Synthetic page-render failure');
+    Date.prototype.toLocaleString = function (...args) {
+      if (location.hash === '#/activity' && this.getTime() === activityTime * 1000)
+        throw new Error('Synthetic page-render failure');
+      return window.__originalDateString.apply(this, args);
     };
     location.hash = '/activity';
-  });
+  }, activityTime);
   await page.getByRole('heading', { name: 'This page could not be displayed' }).waitFor();
   assert.equal(await page.getByRole('navigation').count(), 1);
   await page.evaluate(() => {

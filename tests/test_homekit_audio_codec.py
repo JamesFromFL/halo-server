@@ -175,6 +175,52 @@ async def test_cbr_fractional_byte_budget_is_rounded_down_instead_of_exceeding_s
 
 
 @pytest.mark.asyncio
+async def test_gain_change_out_of_copy_does_not_overlap_the_last_original_packet():
+    adapter = AudioAdapter(AudioConfiguration(16000, 20, "cbr", 24))
+    outputs = []
+    try:
+        for index, data in enumerate(source_audio(rate=16000, count=12)):
+            if index == 4:
+                adapter.set_gain(63)
+            outputs.extend(await adapter.feed(data, index * 960))
+        assert all(item.mode == "copy" for item in outputs[:4])
+        assert len(outputs) >= 10 and all(item.mode == "adapt" for item in outputs[4:])
+        assert [item.timestamp for item in outputs] == [i * 960 for i in range(len(outputs))]
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_running_workers_apply_both_gains_at_frame_boundaries_without_reset():
+    packets = source_audio(count=30)
+    outbound = AudioAdapter(AudioConfiguration(24000, 20, "vbr", 24, gain=80))
+    inbound = AudioDecoder(gain=80)
+    audio, speech, owners = [], [], set()
+    try:
+        for index, packet in enumerate(packets):
+            if index in (10, 20):
+                gain = 20 if index == 10 else 100
+                outbound.set_gain(gain)
+                inbound.set_gain(gain)
+            audio.extend(await outbound.feed(packet, index * 960))
+            speech.extend(await inbound.feed(packet))
+            owners.add((outbound._worker.pid, inbound._worker.pid))
+        assert len(owners) == 1
+        assert all(b.timestamp == a.timestamp + 960 for a, b in zip(audio, audio[1:], strict=False))
+        decoded = decode_audio(p.payload for p in audio)
+        for samples in (
+            [frame.to_ndarray().reshape(-1) for frame in decoded],
+            [np.frombuffer(frame, dtype="<i2") for frame in speech],
+        ):
+            peaks = [np.max(np.abs(samples[i])) for i in (6, 16, 26)]
+            assert 0.15 < peaks[1] / peaks[0] < 0.35
+            assert 0.65 < peaks[0] / peaks[2] < 0.95
+    finally:
+        await outbound.close()
+        await inbound.close()
+
+
+@pytest.mark.asyncio
 async def test_native_gain_and_exact_return_frames_and_epoch_reset_never_emit_old_pcm():
     packets = source_audio(count=4)
     loud = AudioDecoder(gain=100)

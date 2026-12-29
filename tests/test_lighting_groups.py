@@ -133,6 +133,109 @@ def args(groups, *, target=True):
     )
 
 
+@pytest.mark.asyncio
+async def test_disjoint_groups_accept_same_scene_while_crossed_overlap_report_is_discarded():
+    groups, gateway, _, reservation, _, owners = await setup()
+    ids = {"garden": 7, "overlap": 7, "other": 8}
+    states = dict.fromkeys(ids, False)
+    gateway.inventory = {
+        "device_groups": [
+            inventory(
+                name,
+                members=[{"doorbot_id": member, "location_id": "home", "type": "floodlight_v2"}],
+            )["device_groups"][0]
+            for name, member in ids.items()
+        ]
+    }
+    owners[("home", "8", "floodlight_v2")] = True
+    hold_reads = False
+    reads = set()
+
+    async def read(location, group, **kwargs):
+        on = states[group]
+        if hold_reads:
+            reads.add(group)
+            if len(reads) == 2:
+                gateway.read_entered.set()
+            await gateway.read_release.wait()
+        return {
+            "device_group_id": group,
+            "location_id": location,
+            "lights_on": on,
+            "devices": [{"id": str(ids[group]), "lights_on": on}],
+        }
+
+    async def write(location, group, on, *, admission, on_admitted, **kwargs):
+        assert admission()
+        on_admitted()
+        gateway.calls.append(group)
+        if group == "garden":
+            gateway.write_entered.set()
+            await gateway.write_release.wait()
+        states[group] = on
+        return RingWriteReceipt("accepted", "accepted", 204, True)
+
+    gateway.read_light_group_report, gateway.set_light_group = read, write
+    await groups.refresh({"home": "Home"}, owners)
+    keys = {row.inventory.group_id: key for key, row in groups._groups.items()}
+    initial = {row["device_id"]: row for row in groups.snapshots()}
+
+    async def scene(name):
+        row = initial[keys[name]]
+        return await groups.request(
+            row["device_id"],
+            True,
+            expected_revision=row["revision"],
+            expected_epoch=row["epoch"],
+            duration_seconds=60,
+            admission=lambda: True,
+        )
+
+    hold_reads = True
+    pending = [asyncio.create_task(groups.read_report(keys[name])) for name in ("overlap", "other")]
+    await asyncio.wait_for(gateway.read_entered.wait(), 1)
+    garden = asyncio.create_task(scene("garden"))
+    try:
+        await asyncio.wait_for(gateway.write_entered.wait(), 1)
+        hold_reads = False
+        gateway.read_release.set()
+        assert await asyncio.gather(*pending) == [False, True]
+        assert not reservation.observation_current(0, "7")
+        assert reservation.observation_current(0, "8")
+        assert not await groups.read_report(keys["overlap"])
+        assert (await scene("overlap"))["status"] == "rejected"
+        assert (await scene("other"))["status"] == "confirmed"
+        gateway.write_release.set()
+        assert (await garden)["status"] == "confirmed"
+        assert gateway.calls == ["garden", "other"]
+        assert groups.details(keys["garden"])["aggregate_on"] is True
+        assert groups.details(keys["other"])["aggregate_on"] is True
+        assert groups.details(keys["overlap"])["aggregate_on"] is None
+        await groups.refresh_affected(keys["overlap"])
+        assert groups.details(keys["overlap"])["aggregate_on"] is False
+    finally:
+        gateway.read_release.set()
+        gateway.write_release.set()
+        await asyncio.gather(*pending, garden, return_exceptions=True)
+        await groups.close()
+
+
+@pytest.mark.asyncio
+async def test_crossed_group_report_cannot_survive_membership_authority_change():
+    groups, gateway, provider, _, _, owners = await setup()
+    key = args(groups)["device_id"]
+    gateway.block_read = True
+    read = asyncio.create_task(groups.read_report(key))
+    await asyncio.wait_for(gateway.read_entered.wait(), 1)
+    provider._group_camera_members = set(owners)
+    groups.update_ownership(owners)
+    gateway.read_release.set()
+    assert not await read
+    assert groups.snapshots()[0]["on"] is None
+    assert await groups.read_report(key)
+    assert groups.snapshots()[0]["can_set"]
+
+
 def test_aggregate_never_fills_or_overrides_members():
     group = parse_groups(inventory(), "home")[0]
     observed = parse_report(report(True, member=False), group)

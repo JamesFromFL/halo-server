@@ -1,4 +1,4 @@
-"""Partition the collected suite and verify every segment's JUnit case count."""
+"""Partition the Python suite and verify the identity and outcome of every collected case."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path, PurePosixPath
 
 GROUPS = ("group-1", "group-2", "group-3", "group-4")
@@ -80,6 +81,76 @@ def collect(output: Path) -> None:
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
+class Evidence:
+    """Preserve raw pytest IDs on the corresponding JUnit result, even for setup skips."""
+
+    def __init__(self):
+        self.warnings = Counter()
+
+    def pytest_collection_modifyitems(self, items):
+        for item in items:
+            # The JUnit classname/name pair loses separators. JSON also protects
+            # parameter IDs containing control characters from XML normalization.
+            item.user_properties.append(("halo_nodeid", json.dumps(item.nodeid)))
+
+    def pytest_warning_recorded(self, warning_message):
+        path = Path(warning_message.filename)
+        package = next(
+            (part for part in path.parts if part in {"site-packages", "dist-packages"}), None
+        )
+        source = "dependency" if package else "other"
+        location = Path(*path.parts[path.parts.index(package) + 1 :]) if package else path.name
+        self.warnings[
+            source, str(location), warning_message.lineno, warning_message.category.__name__
+        ] += 1
+
+    def write_warnings(self, path):
+        rows = [
+            {"source": source, "file": filename, "line": line, "category": category, "count": count}
+            for (source, filename, line, category), count in sorted(self.warnings.items())
+        ]
+        path.write_text(json.dumps(rows, indent=2) + "\n")
+
+
+def run(output: Path, name: str) -> int:
+    import pytest
+
+    evidence = Evidence()
+    result = pytest.main(
+        [
+            f"@{output / name}.txt",
+            "-v",
+            "-x",
+            "-o",
+            "faulthandler_timeout=60",
+            "-p",
+            "pytest_asyncio.plugin",
+            "-p",
+            "no:cacheprovider",
+            f"--junitxml={output / name}.xml",
+        ],
+        plugins=[evidence],
+    )
+    evidence.write_warnings(output / f"{name}.warnings.json")
+    return int(result)
+
+
+def _case_id(case: ET.Element) -> str:
+    properties = case.findall("./properties/property[@name='halo_nodeid']")
+    if len(properties) != 1:
+        raise ValueError("Each JUnit case needs one halo_nodeid. Use ci_test_groups.py run")
+    nodeid = json.loads(properties[0].get("value", ""))
+    if not isinstance(nodeid, str) or not nodeid:
+        raise ValueError("Invalid JUnit test ID")
+    return nodeid
+
+
+def _examples(counts: Counter) -> str:
+    return (
+        ", ".join(f"{count} × {nodeid[:200]}" for nodeid, count in counts.most_common(3)) or "none"
+    )
+
+
 def verify(output: Path) -> None:
     manifest = json.loads((output / "manifest.json").read_text())
     items = [
@@ -90,6 +161,7 @@ def verify(output: Path) -> None:
     if manifest != partition(items):
         raise ValueError("Collected test manifest is inconsistent")
     total = 0
+    skips = []
     for name, group in manifest["groups"].items():
         expected = len(group["nodeids"])
         paths = (output / f"{name}.txt").read_text().splitlines()
@@ -111,18 +183,43 @@ def verify(output: Path) -> None:
             case.find("error") is not None or case.find("failure") is not None for case in cases
         ):
             raise ValueError(f"{name} contains a failed test case")
+        ids = [_case_id(case) for case in cases]
+        collected, reported = Counter(group["nodeids"]), Counter(ids)
+        if collected != reported:
+            raise ValueError(
+                f"{name} test IDs differ. Missing {_examples(collected - reported)}. "
+                f"Unexpected or repeated {_examples(reported - collected)}"
+            )
+        skipped = 0
+        for nodeid, case in zip(ids, cases, strict=True):
+            skip = case.find("skipped")
+            if skip is not None:
+                skipped += 1
+                skips.append((nodeid, skip.get("message") or skip.text or "no reason given"))
+        if int(suite.get("skipped", "0")) != skipped:
+            raise ValueError(f"{name} skipped count disagrees with JUnit case outcomes")
+        print(f"{name} verified {expected - skipped} passed, {skipped} skipped")
         total += expected
     if total != manifest["case_count"]:
         raise ValueError("Executed case count does not match the collected suite")
+    if skips:
+        for nodeid, reason in skips:
+            print(f"SKIPPED {nodeid} ({reason})")
+        raise ValueError(f"{len(skips)} of {total} collected cases were skipped")
     print(f"Verified all {total} collected cases across {len(GROUPS)} test groups")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("collect", "verify"))
+    parser.add_argument("command", choices=("collect", "run", "verify"))
+    parser.add_argument("--group", choices=GROUPS)
     parser.add_argument("--output-dir", type=Path, default=Path("test-evidence"))
     args = parser.parse_args()
+    if (args.command == "run") != bool(args.group):
+        parser.error("--group is required for run and only valid with run")
     try:
+        if args.command == "run":
+            raise SystemExit(run(args.output_dir, args.group))
         {"collect": collect, "verify": verify}[args.command](args.output_dir)
     except (KeyError, OSError, TypeError, ValueError, ET.ParseError) as error:
         parser.exit(1, f"CI test coverage check failed: {error}\n")

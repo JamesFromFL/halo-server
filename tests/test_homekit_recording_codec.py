@@ -270,6 +270,40 @@ async def test_initial_actual_cadence_faster_than_SPS_forces_adaptation():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fps", [15, 24, 30])
+async def test_tick_jitter_before_and_after_copy_selection_preserves_all_pictures(fps):
+    source = native_video(320, 240, fps)
+    nudges = {10: -1, 2 * fps + 1: -1, 4 * fps: -1, 4 * fps + 1: 1}
+    jittered = [(data, pts + nudges.get(i, 0)) for i, (data, pts) in enumerate(source)]
+    output = await convert(jittered, VideoConfiguration(320, 240, fps, "high", "4.0", 2000))
+    vcl, counts = inspect_recording(output, audio=False, expected_width=320, expected_height=240)
+    assert counts["video"] == len(source)
+    assert vcl == [
+        nal for payload, _ in source for nal in split_annexb(payload) if nal[0] & 31 in {1, 5}
+    ]
+    with av.open(BytesIO(b"".join(item.payload for item in output))) as movie:
+        assert [p.pts * p.time_base for p in movie.demux(video=0) if p.size] == [
+            Fraction(i, fps) for i in range(len(source))
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["cadence", "continuity"])
+async def test_copy_cannot_accumulate_rate_error_or_accept_a_duplicate_timestamp(fault):
+    worker, _, inputs = recording_tail(61, 204)
+    try:
+        with pytest.raises(RecordingError) as failure:
+            for item in inputs:
+                if item.kind == "video" and item.sequence > 32:
+                    item.rtp_timestamp -= item.sequence - 32 if fault == "cadence" else 6000
+                await worker.feed(item)
+        assert failure.value.code == fault
+        assert worker.pid is None and not worker.pending_resources
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
 async def test_seven_native_workers_remain_independent_and_retire_cleanly():
     assert (await recording_capabilities()).ready
     source = native_video(320, 240, 15, seconds=1)
@@ -435,6 +469,151 @@ async def test_faulty_child_init_cannot_relabel_output_configuration(
     assert error.value.code == "invalid_output" and worker._closed
 
 
+def recording_tail(frames, opus_count, *, rate=24000, adapt=False, offset_ms=0):
+    source = native_video(320, 240, 15, seconds=7)[:frames]
+    sps, pps = parameter_sets(source[0][0])
+    width, height = (640, 360) if adapt else (320, 240)
+    worker = RecordingWorker(
+        RecordingConfiguration(
+            VideoConfiguration(width, height, 15, "high", "4.0", 2000),
+            RecordingAudioConfiguration(rate),
+        ),
+        video_sps=sps,
+        video_pps=pps,
+        capture_epoch=1,
+        config_epoch=1,
+    )
+    inputs = [sample(payload, stamp, i) for i, (payload, stamp) in enumerate(source)]
+    for i, payload in enumerate(source_audio(count=opus_count)):
+        item = sample(payload, i * 960, i, kind="audio")
+        item.received_at += offset_ms / 1000
+        inputs.append(item)
+    return worker, source, sorted(inputs, key=lambda item: item.received_at)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate", [16000, 24000, 48000])
+@pytest.mark.parametrize("adapt", [False, True], ids=["copy", "adapt"])
+@pytest.mark.parametrize(
+    "frames,opus_count,offset_ms,fragment_frames",
+    [
+        (31, 100, 0, [31]),  # First possible split coincides with the end of audio.
+        (31, 101, 0, [31]),  # Initialization and the entire short clip fit in one reply.
+        (91, 300, 0, [30, 30, 31]),  # The last IDR starts exactly at six seconds.
+        (92, 300, 1, [30, 30, 32]),  # The last AAC packet straddles the IDR.
+        (91, 301, 0, [30, 30, 30, 1]),  # The AAC drain supplies a real tail packet.
+    ],
+    ids=["first-cut", "first-cut-with-audio", "aligned-end", "straddling-aac", "tiny-av-tail"],
+)
+async def test_recording_end_preserves_all_pictures_and_exact_audio_duration(
+    rate, adapt, frames, opus_count, offset_ms, fragment_frames
+):
+    worker, source, inputs = recording_tail(
+        frames, opus_count, rate=rate, adapt=adapt, offset_ms=offset_ms
+    )
+    width, height = (640, 360) if adapt else (320, 240)
+    output = []
+    try:
+        for item in inputs:
+            output.extend(await worker.feed(item))
+        tail = await worker.finish()
+        assert 1 <= len(tail) <= 2 and tail[-1].kind == "fragment"
+        assert await worker.finish() == ()
+        output.extend(tail)
+    finally:
+        await worker.close()
+    assert worker.pid is None and not worker.pending_resources
+    assert [p.sequence for p in output] == list(range(len(fragment_frames) + 1))
+    vcl, counts = inspect_recording(
+        output, audio=True, expected_width=width, expected_height=height
+    )
+    assert counts["video"] == frames
+    if not adapt:
+        assert vcl == [
+            nal for payload, _ in source for nal in split_annexb(payload) if nal[0] & 31 in {1, 5}
+        ]
+    movie = inspect_init(output[0].payload, audio=True)
+    video_id = next(track.identifier for track in movie.tracks if track.kind == "video")
+    for packet, expected in zip(output[1:], fragment_frames, strict=True):
+        metadata = inspect_fragment(packet.payload, movie)
+        assert next(t.samples for t in metadata.tracks if t.identifier == video_id) == expected
+    with av.open(BytesIO(b"".join(p.payload for p in output))) as clip:
+        packets = [p for p in clip.demux() if p.size]
+        video = [p for p in packets if p.stream.type == "video"]
+        audio = [p for p in packets if p.stream.type == "audio"]
+        assert [p.pts * p.time_base for p in video] == [Fraction(i, 15) for i in range(frames)]
+        offset = Fraction(offset_ms, 1000)
+        assert (audio[0].pts + 1024) * audio[0].time_base == offset
+        end = (audio[-1].pts + audio[-1].duration) * audio[-1].time_base
+        assert end == offset + Fraction(opus_count, 50)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate", [16000, 24000, 48000])
+async def test_bounded_opus_loss_preserves_earlier_video_and_audio_clock(rate):
+    worker, _, inputs = recording_tail(90, 300, rate=rate, offset_ms=1)
+    output = []
+    try:
+        for item in inputs:
+            # Exercise both queued audio before copy selection and direct decode.
+            if item.kind == "audio" and item.sequence in {87, 212}:
+                continue
+            output.extend(await worker.feed(item))
+        output.extend(await worker.finish())
+    finally:
+        await worker.close()
+    _, counts = inspect_recording(output, audio=True, expected_width=320, expected_height=240)
+    assert counts["video"] == 90 and counts["audio"] > 0
+    with av.open(BytesIO(b"".join(p.payload for p in output))) as clip:
+        audio = [p for p in clip.demux(audio=0) if p.size]
+        assert (audio[0].pts + 1024) * audio[0].time_base == Fraction(1, 1000)
+        assert (audio[-1].pts + audio[-1].duration) * audio[-1].time_base == Fraction(6001, 1000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss", [{7, 8}, {7, 17}])
+async def test_worker_independently_rejects_excess_audio_loss(loss):
+    worker, _, inputs = recording_tail(31, 100)
+    try:
+        with pytest.raises(RecordingError) as failure:
+            for item in inputs:
+                if item.kind == "audio" and item.sequence in loss:
+                    continue
+                await worker.feed(item)
+        assert failure.value.code == "continuity"
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opus_count", [0, 25])
+async def test_terminal_cut_cannot_hide_missing_or_stalled_audio(opus_count):
+    worker, _, inputs = recording_tail(31, opus_count)
+    try:
+        for item in inputs:
+            assert await worker.feed(item) == ()
+        with pytest.raises(RecordingError) as failure:
+            await worker.finish()
+        assert failure.value.code == "audio_alignment"
+        assert worker.pid is None and not worker.pending_resources
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+async def test_unresolved_cut_limits_buffered_video_to_one_second():
+    worker, _, inputs = recording_tail(47, 100)
+    try:
+        for item in inputs[:-1]:
+            assert await worker.feed(item) == ()
+        # 46/15 seconds is more than one second past the queued 2 s IDR.
+        with pytest.raises(RecordingError):
+            await worker.feed(inputs[-1])
+        assert worker.pid is None and not worker.pending_resources
+    finally:
+        await worker.close()
+
+
 @pytest.mark.asyncio
 async def test_tiny_final_GOP_preserves_raw_AAC_and_full_movie_priming_and_tail():
     source = native_video(1280, 720, 15, seconds=4)
@@ -518,6 +697,36 @@ def small_worker():
         capture_epoch=1,
         config_epoch=1,
     ), source
+
+
+@pytest.mark.asyncio
+async def test_missing_keyframe_is_distinct_from_encoder_failure():
+    worker, source = small_worker()
+    try:
+        for i, (data, pts) in enumerate(source[1:]):
+            assert await worker.feed(sample(data, pts, i)) == ()
+        with pytest.raises(RecordingError) as failure:
+            await worker.finish()
+        assert failure.value.code == "no_keyframe"
+    finally:
+        await worker.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value,code",
+    [(b"Eencoder", "encoder"), (b"Eprivate raw failure", "invalid_output"), (b"", "transport")],
+)
+async def test_worker_failures_admit_only_protocol_labels(value, code):
+    worker, _ = small_worker()
+    stream = asyncio.StreamReader()
+    worker._process = SimpleNamespace(stdout=stream)
+    if value:
+        stream.feed_data(struct.pack("!I", len(value)) + value)
+    stream.feed_eof()
+    with pytest.raises(RecordingError) as failure:
+        await worker._read()
+    assert failure.value.code == code and "private" not in repr(failure.value)
 
 
 @pytest.mark.asyncio

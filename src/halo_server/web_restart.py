@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import UUID
 
 from halo_server.media.manager import owned_thread
+from halo_server.operation_history import SeenIds, archive_ids, read_ids
 from halo_server.private_json import PrivateJsonError, PrivateJsonStore
 from halo_server.release_activation import (
     ActivationError,
@@ -79,6 +80,7 @@ class RestartJournal:
     version: int = 1
     revision: int = 0
     operations: tuple[RestartRecord, ...] = ()
+    expired_pages: int = 0
 
     def __post_init__(self):
         if (
@@ -86,6 +88,8 @@ class RestartJournal:
             or self.version != 1
             or type(self.revision) is not int
             or not 0 <= self.revision < 2**53
+            or type(self.expired_pages) is not int
+            or not 0 <= self.expired_pages <= self.revision + 1
             or not isinstance(self.operations, tuple)
             or len(self.operations) > MAX_OPERATIONS
             or any(not isinstance(row, RestartRecord) for row in self.operations)
@@ -98,11 +102,12 @@ class RestartJournal:
             "version": self.version,
             "revision": self.revision,
             "operations": [row.as_dict() for row in self.operations],
+            **({"expired_pages": self.expired_pages} if self.expired_pages else {}),
         }
 
 
 def _decode(value):
-    if set(value) != {"version", "revision", "operations"} or not isinstance(
+    if set(value) - {"expired_pages"} != {"version", "revision", "operations"} or not isinstance(
         value["operations"], list
     ):
         raise PrivateJsonError("Restart journal is invalid")
@@ -111,6 +116,7 @@ def _decode(value):
             value["version"],
             value["revision"],
             tuple(RestartRecord(**row) for row in value["operations"]),
+            value.get("expired_pages", 0),
         )
     except (TypeError, ValueError) as error:
         raise PrivateJsonError("Restart journal is invalid") from error
@@ -152,6 +158,8 @@ class ManagedDaemonRestart:
         self.selection = SelectionStore(self.prefix)
         self.lock = asyncio.Lock()
         self.tasks = {}
+        self.expired = SeenIds()
+        self.expired_pages = 0
         self.closing = False
 
     async def _inspect(self):
@@ -212,10 +220,12 @@ class ManagedDaemonRestart:
                 return await self.get(operation_id)
             if self.closing or any(not task.done() for task in self.tasks.values()):
                 raise ActivationError("Another restart is still owned", code="busy")
-            if len(journal.operations) >= MAX_OPERATIONS:
-                raise ActivationError(
-                    "Restart history is full; use local administration", code="capacity"
-                )
+            while self.expired_pages < journal.expired_pages:
+                keys = await owned_thread(read_ids, self.store.path, self.expired_pages + 1)
+                self.expired.update(keys)
+                self.expired_pages += 1
+            if operation_id in self.expired:
+                raise ActivationError("Restart receipt expired", code="operation_conflict")
             maintenance = InstallLock(self.paths.state_directory, name="release-install.lock")
             try:
                 selected, unit = await self._preflight()
@@ -230,9 +240,30 @@ class ManagedDaemonRestart:
                     selected.active.manifest_sha256,
                     unit.invocation,
                 )
+                if len(journal.operations) >= MAX_OPERATIONS:
+                    expired = [
+                        row.operation_id
+                        for row in journal.operations
+                        if row.status in {"completed", "rejected"}
+                    ][: MAX_OPERATIONS // 2]
+                    if not expired:
+                        raise ActivationError(
+                            "Unresolved restarts require recovery", code="capacity"
+                        )
+                    await owned_thread(
+                        archive_ids, self.store.path, journal.expired_pages + 1, expired
+                    )
+                    journal = replace(
+                        journal,
+                        operations=tuple(
+                            row for row in journal.operations if row.operation_id not in expired
+                        ),
+                        expired_pages=journal.expired_pages + 1,
+                    )
                 await owned_thread(
                     self.store.save, replace(journal, operations=journal.operations + (record,))
                 )
+                self.tasks.clear()
                 task = asyncio.create_task(
                     self._perform(record, maintenance), name="web-daemon-restart"
                 )

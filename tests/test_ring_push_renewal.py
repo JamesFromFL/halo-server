@@ -99,8 +99,20 @@ async def test_one_sdk_task_renews_over_three_days_and_joins_on_stop(owner, cloc
     assert not sdk.started
 
 
-async def test_transient_session_and_registration_errors_preserve_the_timer(owner, clock, caplog):
+async def test_transient_session_and_registration_errors_preserve_the_timer(
+    owner, clock, caplog, monkeypatch
+):
     clock.pause_after = 4
+    observed_delays = []
+    sleep = push.asyncio.sleep
+
+    async def inspect_backoff(delay):
+        if delay in push.RENEWAL_BACKOFF:
+            state = owner.sdk.health.snapshot()
+            observed_delays.append((state["retry_state"], state["next_retry_in_seconds"]))
+        await sleep(delay)
+
+    monkeypatch.setattr(push.asyncio, "sleep", inspect_backoff)
     owner.ring.async_create_session.side_effect = [TimeoutError("private"), None, None]
     success = SimpleNamespace(status_code=204)
     owner.query.side_effect = [success, SimpleNamespace(status_code=500), success, success]
@@ -108,6 +120,7 @@ async def test_transient_session_and_registration_errors_preserve_the_timer(owne
     try:
         await asyncio.wait_for(clock.paused.wait(), timeout=1)
         assert clock.delays == [INTERVAL - 60, 5, 10, INTERVAL]
+        assert observed_delays == [("backoff", 5), ("backoff", 10)]
         assert owner.ring.async_create_session.await_count == 3
         assert owner.query.await_count == 4
         report = owner.sdk.health.snapshot()
@@ -115,6 +128,21 @@ async def test_transient_session_and_registration_errors_preserve_the_timer(owne
         assert report["registration"] == "registered"
         assert not report["retry_exhausted"]
         assert "private" not in caplog.text
+    finally:
+        await owner.sdk.stop()
+
+
+async def test_permanent_renewal_error_requires_account_attention(owner, clock):
+    owner.query.side_effect = [SimpleNamespace(status_code=204), SimpleNamespace(status_code=403)]
+    assert await owner.sdk.start()
+    try:
+        await asyncio.wait_for(owner.sdk.session_refresh_task, timeout=1)
+        assert owner.query.await_count == 2
+        assert clock.delays == [INTERVAL - 60]
+        report = owner.sdk.health.snapshot()
+        assert report["retry_state"] == "account-required"
+        assert report["next_retry_in_seconds"] is None
+        assert report["renewal_failures"] == 1
     finally:
         await owner.sdk.stop()
 

@@ -4,6 +4,7 @@
   import { onMount, tick } from 'svelte';
   import { API, api, ApiError, errorMessage } from './lib/api.ts';
   import { authority, isFresh, readAppearance, validState, when } from './lib/model.ts';
+  import { neededPages, expandPages } from './lib/pages.ts';
   import type { Page, Session, StateEnvelope } from './lib/types.ts';
   import Icon from './components/Icon.svelte';
   import Confirm from './components/Confirm.svelte';
@@ -32,7 +33,8 @@
   let connected = $state(false);
   let starting = $state(true);
   let problem = $state('');
-  let now = $state(Date.now());
+  let now = $state(performance.now());
+  let receivedAt = $state(0);
   let toast = $state('');
   let stream: EventSource | null = null;
   let reconnect: ReturnType<typeof setTimeout> | undefined;
@@ -51,8 +53,78 @@
   let reauthError = $state('');
   let reauthBusy = $state(false);
   let reauthResolve: ((v: boolean) => void) | undefined;
-  const fresh = $derived(isFresh(snapshot, connected, now));
+  const fresh = $derived(isFresh(snapshot, connected, receivedAt, now));
   const generation = $derived(authority(snapshot));
+  let expanded = $state.raw<{ key: string; data: StateEnvelope; began: number } | null>(null);
+  let pagingError = $state(false);
+  let pendingPages: { key: string; request: AbortController; done: Promise<void> } | undefined;
+  const sections = $derived(neededPages(snapshot, page, deviceId));
+  const pagingKey = $derived(
+    JSON.stringify([
+      generation,
+      page,
+      deviceId,
+      sections.map((name) => [name, snapshot?.state?.pages?.[name]]),
+    ]),
+  );
+  const currentPage = $derived(sections.length && expanded?.key === pagingKey ? expanded : null);
+  // Live write admission still comes from the newest summary. A held page
+  // read cannot extend the previous observation's freshness window.
+  const view = $derived(
+    currentPage && snapshot
+      ? { ...currentPage.data, web: snapshot.web, daemon: snapshot.daemon }
+      : snapshot,
+  );
+  const ready = $derived(
+    !sections.length ||
+      (!!currentPage &&
+        !pagingError &&
+        isFresh(currentPage.data, connected, currentPage.began, now)),
+  );
+  function cancelPages() {
+    pendingPages?.request.abort();
+    pendingPages = undefined;
+  }
+  $effect(() => {
+    const summary = snapshot,
+      key = pagingKey,
+      began = receivedAt;
+    if (!summary || !session?.authenticated || !sections.length) {
+      cancelPages();
+      expanded = null;
+      pagingError = false;
+      return;
+    }
+    if (!connected || !summary.daemon.available) {
+      cancelPages();
+      return;
+    }
+    // One read per publication at a time, even when a complete inventory
+    // takes longer than the interval between successive SSE updates.
+    if (pendingPages?.key === key) return;
+    cancelPages();
+    const request = new AbortController();
+    const timer = setTimeout(() => request.abort(), 12000);
+    const done = expandPages(
+      summary,
+      sections,
+      (path, signal) => api.get(path, signal),
+      request.signal,
+    )
+      .then((data) => {
+        if (pendingPages?.request !== request || request.signal.aborted) return;
+        expanded = { key, data, began };
+        pagingError = false;
+      })
+      .catch(() => {
+        if (pendingPages?.request === request) pagingError = true;
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        if (pendingPages?.request === request) pendingPages = undefined;
+      });
+    pendingPages = { key, request, done };
+  });
   let navigationGuard: (() => boolean) | null = null;
   let previousHash = location.hash;
   function setNavigationGuard(guard: (() => boolean) | null) {
@@ -102,7 +174,7 @@
     stateRequest = undefined;
     refreshing = false;
   }
-  function accept(value: unknown, fromFeed = false) {
+  function accept(value: unknown, fromFeed = false, began = performance.now()) {
     if (!validState(value)) {
       connected = false;
       problem = 'Halo returned an invalid state. Refresh to try again.';
@@ -111,10 +183,25 @@
     // A pushed observation supersedes any read begun before it. An old HTTP
     // response must not roll back the current account, policies or device state.
     if (fromFeed) cancelStateRead();
+    now = performance.now();
+    // A repeated cursor must not earn another freshness window.
+    if (
+      snapshot?.web.boot_id === value.web.boot_id &&
+      snapshot.cursor === value.cursor &&
+      snapshot.web.observed_at === value.web.observed_at
+    ) {
+      const previousAge =
+        (snapshot.web.observation_age_seconds ?? Infinity) * 1000 + now - receivedAt;
+      value.web.observation_age_seconds = Math.max(
+        previousAge / 1000,
+        value.web.observation_age_seconds ?? Infinity,
+      );
+      receivedAt = now;
+    } else receivedAt = began;
     snapshot = value;
     connected = !document.hidden;
     problem = '';
-    return isFresh(value, connected);
+    return isFresh(value, connected, receivedAt, now);
   }
   async function refresh() {
     if (disposed || !session?.authenticated) return;
@@ -124,8 +211,10 @@
     stateRequest = request;
     refreshing = true;
     try {
+      const began = performance.now();
       const value = await api.get<StateEnvelope>('state', request.signal);
-      if (!disposed && expected === stateRead && session?.authenticated) accept(value);
+      if (!disposed && expected === stateRead && session?.authenticated)
+        accept(value, false, began);
     } catch (error) {
       if (disposed || expected !== stateRead) return;
       if (error instanceof ApiError && error.status === 401) {
@@ -273,10 +362,12 @@
       const current = await api.reauthenticate(reauthPassword);
       if (disposed) return;
       session = current;
-      const ready = await startFeed();
+      const feedCurrent = await startFeed();
+      await tick();
+      await pendingPages?.done;
       await tick();
       if (reauthResolve !== request) return;
-      if (!ready || !fresh)
+      if (!feedCurrent || !fresh || !ready)
         throw new Error(
           'Halo could not refresh its live status. Wait for it to reconnect, then confirm again.',
         );
@@ -323,7 +414,7 @@
     document.documentElement.dataset.theme = readAppearance();
     route();
     void bootstrap();
-    const interval = setInterval(() => (now = Date.now()), 1000);
+    const interval = setInterval(() => (now = performance.now()), 1000);
     const visibility = () => {
       if (document.hidden) {
         stopFeed();
@@ -342,6 +433,7 @@
     document.addEventListener('visibilitychange', visibility);
     return () => {
       disposed = true;
+      cancelPages();
       stopFeed();
       clearInterval(interval);
       clearTimeout(toastTimer);
@@ -435,7 +527,15 @@
             operations to finish.
           {:else}The local owner can retry the release or restart the web companion to resume
             changes.{/if}
-        </div>{/if}
+        </div>
+      {:else if snapshot?.web.accepting_operations === false}
+        <div class="banner" role="status">
+          Browser changes paused. {snapshot.web.write_blocked_reason === 'capacity'
+            ? 'The operation journal is full.'
+            : 'Halo cannot save operation receipts.'}
+          {snapshot.web.siren_stop_available ? 'Siren Stop remains available.' : ''}
+        </div>
+      {/if}
       {#if !fresh}<div class="banner" role="status">
           {problem ||
             (snapshot?.daemon.available
@@ -443,12 +543,19 @@
               : 'The Halo daemon is unavailable. Recovery tools remain accessible.')}
         </div>{/if}
       <main id="main-content" class="content" tabindex="-1">
+        {#if sections.length && !ready && (!currentPage || pagingError)}
+          <p role="status" class="notice">
+            {pagingError
+              ? 'Some entries are unavailable. Halo will retry with the next update.'
+              : 'Loading remaining entries…'}
+          </p>
+        {/if}
         {#key `${page}:${deviceId}`}
           <svelte:boundary>
             {#if page === 'overview'}<Overview {snapshot} {fresh} />
             {:else if page === 'devices'}<Devices
-                {snapshot}
-                {fresh}
+                snapshot={view}
+                fresh={fresh && ready}
                 {deviceId}
                 {generation}
                 {reauthenticate}
@@ -456,14 +563,14 @@
                 {refresh}
               />
             {:else if page === 'integrations'}<Integrations
-                {snapshot}
-                {fresh}
+                snapshot={view}
+                fresh={fresh && ready}
                 {generation}
                 {reauthenticate}
                 {notify}
                 {refresh}
               />
-            {:else if page === 'activity'}<Activity {snapshot} />
+            {:else if page === 'activity'}<Activity snapshot={view} />
             {:else if page === 'diagnostics'}<Diagnostics {snapshot} {fresh} {notify} />
             {:else if page === 'settings'}<Settings
                 {snapshot}

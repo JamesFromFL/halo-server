@@ -6,10 +6,10 @@ import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { resolve, dirname, extname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const staticRoot = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  '../../src/halo_server/web/static',
-);
+const staticRoot =
+  process.env.HALO_STATIC_ROOT ??
+  resolve(dirname(fileURLToPath(import.meta.url)), '../../src/halo_server/web/static');
+assert.ok(staticRoot.startsWith('/'));
 const output = process.env.HALO_BROWSER_OUTPUT;
 const groupMode = process.env.HALO_LIGHT_KIND === 'group';
 if (output && !output.startsWith('/')) throw new Error('HALO_BROWSER_OUTPUT must be absolute');
@@ -114,7 +114,7 @@ const state = {
 };
 const snapshot = () => ({
   schema: 1,
-  web: { boot_id: 'web-one', observed_at: Date.now() / 1000 },
+  web: { observation_age_seconds: 0, boot_id: 'web-one', observed_at: Date.now() / 1000 },
   daemon: { available: true, stale: false, observed_at: Date.now() / 1000, error: null },
   state: { ...state, observed_at: Date.now() / 1000 },
   cursor: String(Date.now()),

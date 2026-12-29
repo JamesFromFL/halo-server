@@ -170,7 +170,7 @@ async def test_state_coalesces_disconnect_invalidates_and_epoch_resets_replay():
     await hub.get(force=True)
     queue = await hub.subscribe(old_cursor)
     assert (await queue.get())[0] == "resync" and epochs == ["account-b"]
-    assert len(hub.history) == 1
+    assert not hasattr(hub, "history")
     hub.unsubscribe(queue)
     await hub.close()
 
@@ -257,12 +257,55 @@ async def test_mfa_is_bound_to_browser_and_expires_without_leaving_credentials()
         SimpleNamespace(id="one"), "test@example.test", "secret", "account-a"
     )
     original = ring.challenge
+    now[0] += 25
+    with pytest.raises(WebError):
+        await ring.resume(SimpleNamespace(id="two"), challenge["challenge_id"])
+    resumed = await ring.resume(SimpleNamespace(id="one"), challenge["challenge_id"])
+    assert resumed == challenge | {"remaining_seconds": 275}
+    assert ring.challenge is original and not original.attempts
     with pytest.raises(WebError) as error:
         await ring.continue_(SimpleNamespace(id="two"), challenge["challenge_id"], "123456")
     assert error.value.code == "challenge_expired" and ring.challenge is original
     now[0] += 301
     with pytest.raises(WebError):
+        await ring.resume(SimpleNamespace(id="one"), challenge["challenge_id"])
+    with pytest.raises(WebError):
         await ring.continue_(SimpleNamespace(id="one"), challenge["challenge_id"], "123456")
     assert ring.challenge is None and original.password == original.email == ""
     await ring.close()
     await state.close()
+
+
+async def test_server_ages_cached_observations_and_delayed_events_monotonically():
+    clock = [46.0]
+    wall = [130.0]
+    hub = StateHub(StateClient(), RpcPool(), clock=lambda: clock[0], wall_clock=lambda: wall[0])
+    try:
+        first = await hub.get()
+        assert first["web"]["observation_age_seconds"] == 7
+        assert "_observed_monotonic" not in first
+        queued = await hub.subscribe()
+        clock[0] += 1
+        wall[0] -= 60
+        assert (await hub.get())["web"]["observation_age_seconds"] == 8
+        clock[0] += 30
+        _, event = await queued.get()
+        old = hub.snapshot(event)
+        assert "_observed_monotonic" not in old
+        assert old["web"]["observation_age_seconds"] == 38
+    finally:
+        await hub.close()
+
+
+async def test_reconnect_skips_intervening_snapshots():
+    hub = StateHub(StateClient(), RpcPool())
+    try:
+        first = await hub.get()
+        for _ in range(10):
+            latest = await hub.get(force=True)
+        queue = await hub.subscribe(first["cursor"])
+        kind, value = queue.get_nowait()
+        assert kind == "resync" and value["cursor"] == latest["cursor"]
+        assert queue.empty()
+    finally:
+        await hub.close()

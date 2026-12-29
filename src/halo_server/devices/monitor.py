@@ -52,6 +52,7 @@ class DeviceMonitor:
         self._lock = asyncio.Lock()
         self._binding = None
         self._catalog = None
+        self._group_polling = None
         self._generation = 0
         self._state = "disabled"
         self.alarm = AlarmCoordinator(self)
@@ -74,6 +75,22 @@ class DeviceMonitor:
             and not self.service._stop_requested.is_set()
             and self._context() == (binding.client, binding.scope)
         )
+
+    def activity_target(self, params):
+        """Resolve only known, profile-scoped catalog keys, never caller-supplied labels."""
+        binding = self._binding
+        key = params.get("device_id")
+        if (
+            binding is not None
+            and self._current(binding)
+            and self._catalog is not None
+            and params.get("profile_id") == binding.scope.profile_id
+            and params.get("account_generation") == binding.scope.generation
+            and isinstance(key, str)
+            and self._catalog.contains(key)
+        ):
+            return key
+        return None
 
     def invalidate(self):
         """Fence queued callbacks immediately; async retirement follows separately."""
@@ -125,6 +142,9 @@ class DeviceMonitor:
 
         def receive(**batch):
             if binding.active.is_set():
+                status = getattr(binding.provider, "group_polling", None)
+                if callable(status):
+                    batch["group_polling"] = status()
                 with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(self._receive, binding, batch)
 
@@ -164,6 +184,8 @@ class DeviceMonitor:
             lights = batch.pop("lights", ())
             keypads = batch.pop("keypads", ())
             chimes = batch.pop("chimes", ())
+            polling = batch.pop("group_polling", None)
+            previous_mapping = self._catalog.mapping_revision
             self._catalog.apply(**batch)
         except (CatalogError, TypeError, ValueError):
             self._state = "error"
@@ -173,12 +195,22 @@ class DeviceMonitor:
             self.chime.receive(binding, ())
             self.bridge.publisher.notify()
             return
+        self._group_polling = polling
         self._state = "ready" if batch["complete"] else "partial"
         self.alarm.receive(binding, alarms)
         self.light.receive(binding, lights)
         self.keypad.receive(binding, keypads)
         self.chime.receive(binding, chimes)
-        self.bridge.observe(binding.scope, self._catalog.records(present_only=True))
+        if (
+            previous_mapping != self._catalog.mapping_revision
+            or self.bridge._scope != binding.scope
+            or self.bridge._error
+        ):
+            self.bridge.observe(binding.scope, self._catalog.records(present_only=True))
+        else:
+            # Bridge records describe enrollment. The publisher reads fresh
+            # observations from the catalog before each historical frame.
+            self.bridge.publisher.notify()
 
     async def _retire(self):
         binding = self._binding
@@ -190,6 +222,7 @@ class DeviceMonitor:
         self.keypad.invalidate()
         self.chime.invalidate()
         self._catalog = None
+        self._group_polling = None
         self.bridge.invalidate()
 
         async def close():
@@ -295,20 +328,23 @@ class DeviceMonitor:
                 "safety": safety_snapshot(),
             }
 
-    def snapshot(self):
+    def snapshot(self, *, offset=0, limit=256, bridge_offset=0, bridge_limit=256):
+        total = 0
         context = self._context()
         scope = context[1] if context is not None else None
         state = self._state
         inventory = {"revision": 0, "complete": False, "observed_at": None, "devices": []}
         if self._binding is not None and self._current(self._binding) and self._catalog:
-            inventory = self._catalog.snapshot(now=self._clock(), max_age=360.0)
+            total = self._catalog.size
+            inventory = self._catalog.snapshot(
+                now=self._clock(), max_age=360.0, offset=offset, limit=limit
+            )
             if any(row["stale"] for row in inventory["devices"]):
                 inventory["complete"] = False
                 state = "partial"
         elif state != "error":
             state = "disabled" if not self.policy.enabled else "offline"
-        truncated = len(inventory["devices"]) > 256
-        inventory["devices"] = inventory["devices"][:256]
+        truncated = total > len(inventory["devices"])
         for row in inventory["devices"]:
             alarm = self.alarm.view(row)
             if alarm is not None:
@@ -322,15 +358,20 @@ class DeviceMonitor:
             chime = self.chime.view(row)
             if chime is not None:
                 row["chime"] = chime
+        inventory["source_complete"] = inventory["complete"]
         if truncated:
             inventory["complete"] = False
         return {
             "schema": 1,
+            "group_polling": dict(self._group_polling)
+            if self._group_polling is not None and self._binding and self._current(self._binding)
+            else None,
             **inventory,
             "policy_revision": self.policy.revision,
             "enabled": self.policy.enabled,
             "state": state,
             "truncated": truncated,
+            "total": total,
             "scope": {
                 "profile_id": scope.profile_id if scope else None,
                 "account_generation": scope.generation if scope else None,
@@ -345,5 +386,5 @@ class DeviceMonitor:
                     for row in inventory["devices"]
                 )
             },
-            "bridge": self.bridge.snapshot(),
+            "bridge": self.bridge.snapshot(offset=bridge_offset, limit=bridge_limit),
         }

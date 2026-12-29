@@ -82,7 +82,7 @@ class RingLogin:
         if self.challenge is challenge:
             self.clear()
 
-    async def continue_(self, session, identifier, otp):
+    async def _current_challenge(self, session, identifier):
         challenge = self.challenge
         if (
             challenge is None
@@ -99,10 +99,27 @@ class RingLogin:
             raise WebError("busy", "Ring verification is pending", status=429)
         await self.epoch(challenge.epoch)
         if self.closed or self.challenge is not challenge or self.clock() >= challenge.expires_at:
-            self.clear()
+            if self.challenge is challenge:
+                self.clear()
             raise WebError("challenge_expired", "Ring verification expired", status=409)
         if self.task is not None and not self.task.done():
             raise WebError("busy", "Ring verification is pending", status=429)
+        return challenge
+
+    def _view(self, challenge):
+        return {
+            "status": "mfa_required",
+            "challenge_id": challenge.id,
+            "expires_at": challenge.expires_at,
+            "remaining_seconds": max(0, challenge.expires_at - self.clock()),
+        }
+
+    async def resume(self, session, identifier):
+        """Revalidate the original flow without extending it or sending an OTP."""
+        return self._view(await self._current_challenge(session, identifier))
+
+    async def continue_(self, session, identifier, otp):
+        challenge = await self._current_challenge(session, identifier)
         challenge.attempts += 1
         if challenge.attempts > 5:
             self.clear()
@@ -123,11 +140,7 @@ class RingLogin:
                 )
             except AdminClientError as error:
                 if error.code == "two_factor_required" and self.challenge is challenge:
-                    return {
-                        "status": "mfa_required",
-                        "challenge_id": challenge.id,
-                        "expires_at": challenge.expires_at,
-                    }
+                    return self._view(challenge)
                 if (
                     error.code == "authentication_failed"
                     and otp is not None

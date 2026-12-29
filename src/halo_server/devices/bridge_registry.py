@@ -583,7 +583,9 @@ class BridgeRegistryStore(PrivateJsonStore[BridgeRegistry]):
     def _read_locked(self, directory: int) -> BridgeRegistry:
         current = super()._read_locked(directory)
         enrolled = self._marker_present(directory)
-        if enrolled and not current.profiles:
+        # An explicit owner reclamation can leave a committed, empty registry.
+        # A missing primary file returns revision zero and must still fail closed.
+        if enrolled and not current.profiles and not current.revision:
             raise BridgeRegistryError("Enrolled bridge registry is missing")
         if current.profiles and not enrolled:
             raise BridgeRegistryError("Bridge registry enrollment marker is missing")

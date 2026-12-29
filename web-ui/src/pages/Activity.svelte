@@ -5,9 +5,24 @@
   let category = $state('');
   let device = $state('');
   const available = $derived(!!snapshot?.state);
+  const labels = $derived(
+    new Map([
+      ...(snapshot?.state?.devices ?? []).map((d) => ['camera:' + d.camera_id, d.name] as const),
+      ...(snapshot?.state?.noncamera?.devices ?? []).map(
+        (d) => ['device:' + d.id, d.name] as const,
+      ),
+    ]),
+  );
+  function key(item: { camera_id: string | null; device_id?: string }) {
+    return item.device_id
+      ? 'device:' + item.device_id
+      : item.camera_id
+        ? 'camera:' + item.camera_id
+        : '';
+  }
   const entries = $derived(
     (snapshot?.state?.activity.entries ?? [])
-      .filter((v) => (!category || v.category === category) && (!device || v.camera_id === device))
+      .filter((v) => (!category || v.category === category) && (!device || key(v) === device))
       .reverse(),
   );
   const categories = $derived([
@@ -28,8 +43,8 @@
         >{pretty(value)}</option
       >{/each}</select
   ><select aria-label="Filter activity device" bind:value={device} disabled={!available}
-    ><option value="">All devices</option>{#each snapshot?.state?.devices ?? [] as value}<option
-        value={value.camera_id}>{value.name}</option
+    ><option value="">All devices</option>{#each labels as [id, name]}<option value={id}
+        >{name}</option
       >{/each}</select
   >
 </div>
@@ -49,9 +64,14 @@
     <table>
       <thead><tr><th>When</th><th>Activity</th><th>Device</th><th>Outcome</th></tr></thead><tbody
         >{#each entries as item (item.sequence)}<tr
-            ><td>{when(item.at)}</td><td>{pretty(item.action)}</td><td
-              >{snapshot?.state?.devices.find((d) => d.camera_id === item.camera_id)?.name ??
-                (item.camera_id ? 'Device no longer available' : 'Server')}</td
+            ><td>{when(item.at)}</td><td
+              >{item.category === 'owner'
+                ? 'Requested · '
+                : item.category === 'event'
+                  ? 'Observed · '
+                  : ''}{pretty(item.action)}</td
+            ><td
+              >{labels.get(key(item)) ?? (key(item) ? 'Device no longer available' : 'Server')}</td
             ><td>{pretty(item.outcome)}</td></tr
           >{:else}<tr
             ><td colspan="4" class="empty"

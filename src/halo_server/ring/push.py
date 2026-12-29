@@ -17,7 +17,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric import ec
 from firebase_messaging import FcmPushClient, FcmRegisterConfig
 from http_ece import ECEException
-from ring_doorbell import RingEventListener
+from ring_doorbell import AuthenticationError, Requires2FAError, RingEventListener
 from ring_doorbell.const import (
     API_URI,
     API_VERSION,
@@ -207,7 +207,9 @@ class _HaloRingEventListener(RingEventListener):
             json={"device": device},
             raise_for_status=False,
         )
-        if self.current() and response.status_code == 204:
+        if self.current() and response.status_code in {401, 403}:
+            self.health.halt("account-required")
+        elif self.current() and response.status_code == 204:
             if not self._ring.devices_data:
                 await self._ring.async_update_devices()
             self.subscribed = self.current()
@@ -233,6 +235,7 @@ class _HaloRingEventListener(RingEventListener):
         created = False
         for delay in (0, *RENEWAL_BACKOFF):
             if delay:
+                self.health.schedule(delay, probe=False)
                 await asyncio.sleep(delay)
             if not self.started or not self.current():
                 return False
@@ -246,11 +249,16 @@ class _HaloRingEventListener(RingEventListener):
                         return False
                     await self.add_subscription_to_ring(self.fcm_token)
                     success = self.subscribed
+            except (AuthenticationError, Requires2FAError):
+                self.health.halt("account-required")
+                success = False
             except Exception:
                 success = False
             if not self.started or not self.current():
                 return False
             self.health.registered(success, renewal=True)
+            if self.health.halted:
+                return False
             if success:
                 return True
             _log.warning("Ring event registration renewal failed")

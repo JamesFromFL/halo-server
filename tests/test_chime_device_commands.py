@@ -7,7 +7,12 @@ import pytest
 from test_ring_shared_auth import Response, fake_auth
 
 from halo_server.devices.provider import NoncameraProvider
-from halo_server.ring.hub.rest import DEVICES_ENDPOINT, AlarmRestError, RingAlarmRestGateway
+from halo_server.ring.hub.rest import (
+    DEVICES_ENDPOINT,
+    LOCATIONS_ENDPOINT,
+    AlarmRestError,
+    RingAlarmRestGateway,
+)
 from halo_server.ring.json_transport import RingWriteReceipt
 
 PROFILE = "11111111-1111-4111-8111-111111111111"
@@ -158,10 +163,67 @@ async def test_settings_confirm_only_matching_post_send_full_inventory(action, v
         observations = {item.name: item for item in provider.snapshot()[0].observations}
         assert observations["connected"].value is True
         assert observations["volume"].status == "current"
-        assert len(gateway.requests) == 4
+        assert gateway.requests == [DEVICES_ENDPOINT, LOCATIONS_ENDPOINT, DEVICES_ENDPOINT]
     finally:
         await provider.close()
     assert writes.closed and gateway.closed
+
+
+@pytest.mark.asyncio
+async def test_chime_schedule_leaves_location_discovery_on_five_minute_cadence(monkeypatch):
+    now = [0.0]
+    provider, gateway, _, _ = await make(monotonic_clock=lambda: now[0])
+    gateway.requests.clear()
+    active = [True]
+
+    async def advance(wait, timeout):
+        wait.close()
+        assert timeout == 20
+        now[0] += timeout
+        if now[0] > 300:
+            active[0] = False
+
+    provider._admission = lambda: active[0]
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr("halo_server.devices.provider.asyncio.wait_for", advance)
+            await provider._discovery_loop()
+        assert gateway.requests.count(DEVICES_ENDPOINT) == 16
+        assert gateway.requests.count(LOCATIONS_ENDPOINT) == 2
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_chime_only_refresh_requires_current_owner_and_retires_explicit_removals():
+    now = [0.0]
+    provider, gateway, _, _ = await make(monotonic_clock=lambda: now[0])
+    try:
+        gateway.devices["intercoms"] = [{"id": 42, "location_id": "home", "online": True}]
+        await provider.refresh()
+        other = next(row for row in provider.snapshot() if row.family == "intercoms")
+        gateway.devices["chimes"][0]["owned"] = False
+        await provider._refresh_chimes()
+        assert not source(provider)["can_set"]
+        assert next(row for row in provider.snapshot() if row.family == "intercoms") is other
+        gateway.error = AlarmRestError("rate-limited", retry_after=90)
+        await provider._refresh_chimes()
+        assert provider._rest_valid and other.source_health == "online"
+        count = len(gateway.requests)
+        gateway.error = None
+        gateway.devices.pop("chimes")
+        now[0] += 89
+        await provider._refresh_chimes()
+        assert len(gateway.requests) == count
+        now[0] += 1
+        await provider._refresh_chimes()
+        assert source(provider)["reason"] == "source-unavailable"
+        gateway.devices["chimes"] = []
+        await provider._refresh_chimes()
+        assert not provider._chime_commands.snapshots()
+        assert provider.snapshot() == (other,)
+    finally:
+        await provider.close()
 
 
 @pytest.mark.asyncio

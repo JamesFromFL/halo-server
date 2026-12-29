@@ -222,6 +222,131 @@ async def test_snapshot_current_unknown_missing_and_account_fence(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_sensor_burst_reuses_enrollment_and_never_builds_the_owner_inventory(
+    tmp_path, monkeypatch
+):
+    _, _, _, monitor, providers, row = await ready(tmp_path)
+    publisher = monitor.bridge.publisher
+    runtime = publisher.runtime
+    runtime.snapshots.clear()
+    polling = {"total": 41, "fresh": 30, "reports_per_minute": 20, "capacity": 30, "degraded": True}
+    providers[0].group_polling = lambda: polling.copy()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Owner or enrollment snapshot built on a sensor-only update")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(monitor._catalog, "snapshot", forbidden)
+            patch.setattr("halo_server.devices.bridge.bridge_projection", forbidden)
+            for revision, value in enumerate((False, True, False, True), 2):
+                changed = replace(
+                    row, observations=(DeviceObservation("contact_open", value, 100),)
+                )
+                await publish(monitor, providers[0], (changed,), revision=revision)
+            await publisher._step()
+            assert [frame["children"][0]["values"]["contact"] for frame in runtime.snapshots] == [
+                False,
+                True,
+                False,
+                True,
+                True,
+            ]
+        assert monitor.snapshot()["group_polling"] == polling
+        monitor.invalidate()
+        assert monitor.snapshot()["group_polling"] is None
+    finally:
+        await monitor.close()
+
+
+@pytest.mark.asyncio
+async def test_contact_pulses_survive_slow_adapter_but_metadata_stays_current(tmp_path):
+    _, _, _, monitor, providers, row = await ready(tmp_path)
+    publisher = monitor.bridge.publisher
+    runtime = publisher.runtime
+    publish_frame = runtime.publish
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(snapshot, *, admission):
+        entered.set()
+        await release.wait()
+        return await publish_frame(snapshot, admission=admission)
+
+    runtime.publish = slow
+    task = asyncio.create_task(publisher._step())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        for revision, value in enumerate((False, False, True), 2):
+            changed = replace(
+                row,
+                name=f"Door {revision}",
+                observations=(DeviceObservation("contact_open", value, 100),),
+            )
+            await publish(monitor, providers[0], (changed,), revision=revision)
+        release.set()
+        await task
+        runtime.snapshots.clear()
+        await publisher._step()
+        children = [frame["children"][0] for frame in runtime.snapshots]
+        assert [child["values"]["contact"] for child in children] == [False, True, True]
+        assert all(child["name"] == "Door 4" for child in children)
+        assert publisher.snapshot()["sensor_events_dropped"] == 0
+        assert publisher._last_snapshot is runtime.snapshots[-1]
+    finally:
+        release.set()
+        await task
+        await monitor.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss", ["epoch", "offline", "adapter", "delivery", "overflow"])
+async def test_contact_history_retires_and_resyncs_latest_after_loss(tmp_path, loss):
+    from halo_server.devices.publication import ALARM_EVENT_LIMIT
+
+    _, _, _, monitor, providers, row = await ready(tmp_path)
+    publisher = monitor.bridge.publisher
+    runtime = publisher.runtime
+    try:
+        changed = replace(row, observations=(DeviceObservation("contact_open", False, 100),))
+        limit = ALARM_EVENT_LIMIT + 2 if loss == "overflow" else 2
+        for index in range(limit):
+            providers[0].publish((row if index % 2 else changed,), revision=index + 2)
+        await asyncio.sleep(0)
+        if loss == "adapter":
+            runtime.state = "stopped"
+            publisher.notify()
+            runtime.state = "ready"
+        elif loss == "delivery":
+            original = runtime.publish
+
+            async def disconnected(snapshot, *, admission):
+                raise ConnectionError()
+
+            runtime.publish = disconnected
+            await publisher._step()
+            runtime.publish = original
+        elif loss == "epoch":
+            await publish(monitor, providers[0], (replace(row, source_epoch=2),), revision=4)
+        elif loss == "offline":
+            await publish(
+                monitor, providers[0], (replace(row, source_health="offline"),), revision=4
+            )
+            await publish(monitor, providers[0], (row,), revision=5)
+        assert publisher.snapshot()["sensor_events_pending"] <= ALARM_EVENT_LIMIT
+        assert publisher.snapshot()["sensor_events_dropped"] == 2
+        runtime.snapshots.clear()
+        await publisher._step()
+        assert runtime.snapshots[-1]["children"][0]["values"]["contact"] is True
+        assert publisher.snapshot()["sensor_events_pending"] == 0
+        if loss != "overflow":
+            assert not any(
+                frame["children"][0]["values"]["contact"] is False for frame in runtime.snapshots
+            )
+    finally:
+        await monitor.close()
+
+
+@pytest.mark.asyncio
 async def test_pairing_reveal_scope_revision_and_publication_disable(tmp_path):
     service, client, sessions, monitor, providers, row = await ready(tmp_path)
     publisher = monitor.bridge.publisher

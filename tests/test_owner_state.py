@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from dataclasses import replace
 from uuid import uuid4
 
@@ -12,7 +13,7 @@ from halo_server.api.admin import AdminProtocolError
 from halo_server.configuration import ServerMode
 from halo_server.owner_activity import OwnerActivity
 from halo_server.owner_state import MAX_OWNER_STATE_BYTES
-from halo_server.ring.events import EventConnectionState
+from halo_server.ring.events import EventConnectionState, NormalizedRingEvent, RingEventType
 
 
 @pytest.mark.asyncio
@@ -164,3 +165,155 @@ async def test_many_long_device_names_respect_wire_budget(tmp_path):
     )
     assert state["truncated"]
     assert client.submissions == 0
+
+
+async def test_camera_health_summary_is_current_and_never_activates_capture(tmp_path):
+    from test_homekit_selection import selected_bridge
+
+    bridge, boot, scope, service, client, _ = await selected_bridge(tmp_path)
+    try:
+        bridge._broker.recording_trace.trigger(scope, "offered")
+        summary = (await service.handle_admin("owner_state", {}))["devices"][0]
+        assert summary["homekit"]["selected"]
+        assert summary["homekit"]["recording_eligible"] is False
+        assert summary["homekit"]["latest_delivery"] == {"stage": "trigger", "outcome": "offered"}
+        privacy = service.camera_privacy_list()["cameras"]
+        if privacy:
+            assert summary["observed"]["live_allowed"] is privacy[0]["effective_live_allowed"]
+            assert (
+                summary["observed"]["recording_allowed"]
+                is privacy[0]["effective_recording_allowed"]
+            )
+        assert not service._media_sessions and client.submissions == 0
+    finally:
+        await bridge._broker.retired(boot)
+
+
+@pytest.mark.parametrize("kind", [RingEventType.DOORBELL, RingEventType.MOTION])
+def test_activity_counts_physical_events_not_deliveries(tmp_path, kind):
+    service, client, _ = service_fixture(tmp_path)
+    first = NormalizedRingEvent(
+        "first",
+        "42",
+        "Door",
+        "doorbell",
+        kind,
+        "ding",
+        "active",
+        time.time() - 1,
+        time.monotonic(),
+        60,
+        False,
+    )
+    service._process_event(first)
+    service._process_event(first)
+    service._process_event(replace(first, event_id="update", is_update=True))
+    service._process_event(
+        replace(first, event_id="second", occurred_at=time.time(), received_at=time.monotonic())
+    )
+    service._process_event(replace(first, event_id="out-of-order", occurred_at=time.time() - 2))
+    entries = service._owner_activity.snapshot()["entries"]
+    assert [item["action"] for item in entries] == [str(kind)] * 3
+    assert service._event_counts["distinct"] == 3
+    assert service._event_counts["duplicate"] == 1
+    assert not service._media_sessions and client.submissions == 0
+
+
+async def test_activity_resolves_only_current_catalog_keys_across_rename(tmp_path):
+    from test_device_monitor import fixture, preference, record
+
+    service, _, sessions, monitor, providers = fixture(tmp_path)
+    await service.handle_admin("devices_monitoring_set", preference(sessions))
+    try:
+        device = record(sessions)
+        providers[0].publish((device,))
+        await asyncio.sleep(0)
+        for key in (device.key, "0" * 64, "SECRET"):
+            with pytest.raises(AdminProtocolError):
+                await service.handle_admin(
+                    "devices_light_set", preference(sessions) | {"device_id": key}
+                )
+        providers[0].publish((replace(device, name="Renamed"),), revision=2)
+        await asyncio.sleep(0)
+        state = await service.handle_admin("owner_state", {})
+        entries = state["activity"]["entries"][-3:]
+        assert [e.get("device_id") for e in entries] == [device.key, None, None]
+        assert "SECRET" not in json.dumps(entries)
+        assert state["noncamera"]["devices"][0]["name"] == "Renamed"
+        assert state["noncamera"]["devices"][0]["id"] == entries[0]["device_id"]
+    finally:
+        await monitor.close()
+
+
+async def _collect_pages(service, state, resource, rows):
+    page = state["pages"][resource]
+    assert page["next"] == len(rows)
+    while page["next"] is not None:
+        page = await service.handle_admin(
+            "owner_page", dict(resource=resource, offset=page["next"], version=page["version"])
+        )
+        assert page["epoch"] == state["epoch"]
+        assert len(json.dumps(page, separators=(",", ":")).encode()) <= MAX_OWNER_STATE_BYTES
+        rows = page["rows"] + rows if resource == "activity" else rows + page["rows"]
+    assert len(rows) == page["total"]
+    return rows
+
+
+async def test_camera_and_activity_pages_are_complete_and_fenced(tmp_path):
+    service, client, sessions = service_fixture(
+        tmp_path, cameras=[Camera(str(i)) for i in range(256)]
+    )
+    for _ in range(300):
+        service._owner_activity.record(
+            "owner", "configuration_set", "accepted", expected_scope=sessions.active_scope
+        )
+    state = await service.handle_admin("owner_state", {})
+    cameras = await _collect_pages(service, state, "cameras", state["devices"])
+    events = await _collect_pages(service, state, "activity", state["activity"]["entries"])
+    assert {item["id"] for item in cameras} == {str(i) for i in range(256)}
+    assert [item["sequence"] for item in events] == list(range(45, 301))
+    assert len(state["devices"]) <= 16 and len(state["activity"]["entries"]) <= 12
+    assert not client.submissions
+    service._owner_activity.record(
+        "owner", "configuration_set", "accepted", expected_scope=sessions.active_scope
+    )
+    with pytest.raises(AdminProtocolError, match="changed"):
+        await service.handle_admin(
+            "owner_page",
+            dict(resource="activity", version=state["pages"]["activity"]["version"], offset=12),
+        )
+    sessions.active_scope = replace(sessions.active_scope, generation=2)
+    with pytest.raises(AdminProtocolError, match="changed"):
+        await service.handle_admin(
+            "owner_page",
+            dict(resource="cameras", version=state["pages"]["cameras"]["version"], offset=16),
+        )
+
+
+async def test_monitor_and_bridge_are_reachable_past_old_limit(tmp_path):
+    from test_device_monitor import fixture, preference, record
+
+    service, _, sessions, monitor, providers = fixture(tmp_path)
+    await service.handle_admin("devices_monitoring_set", preference(sessions))
+    try:
+        devices = tuple(record(sessions, identifier=str(i), name="門" * 256) for i in range(300))
+        providers[0].publish(devices)
+        await asyncio.sleep(0)
+        state = await service.handle_admin("owner_state", {})
+        for resource in ("noncamera", "bridge"):
+            view = state["noncamera"]
+            if resource == "bridge":
+                view = view["bridge"]
+            rows = await _collect_pages(service, state, resource, view["devices"])
+            assert [row["id"] for row in rows] == sorted(d.key for d in devices)
+        providers[0].publish(devices, revision=2)
+        await asyncio.sleep(0)
+        with pytest.raises(AdminProtocolError, match="changed"):
+            await service.handle_admin(
+                "owner_page",
+                dict(
+                    resource="noncamera", offset=16, version=state["pages"]["noncamera"]["version"]
+                ),
+            )
+    finally:
+        await monitor.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import re
 
 from halo_server.account_scope import AccountScope
@@ -76,6 +77,7 @@ class DeviceBridge:
         self.service = service
         self.store = BridgeRegistryStore(service.paths.homekit_device_registry_file)
         self.registry = BridgeRegistry()
+        self._projection = None
         self._loaded = False
         self._error = False
         self._configuring = False
@@ -180,6 +182,7 @@ class DeviceBridge:
                     return
 
     def invalidate(self):
+        self._projection = None
         self.publisher.invalidate()
         self._pending = None
         self._scope = None
@@ -258,23 +261,35 @@ class DeviceBridge:
                 self._configuring = False
                 self.publisher.notify()
 
-    def snapshot(self):
+    def _cached_projection(self, registry, scope, records):
+        """Share the current immutable enrollment view with the HAP publisher."""
+        cache = self._projection
+        if not cache or cache[0] is not registry or cache[1] is not records or cache[2] != scope:
+            projection = bridge_projection(
+                registry or BridgeRegistry(), scope.profile_id if scope else None, records
+            )
+            self._projection = registry, records, scope, projection
+        else:
+            projection = cache[3]
+        return projection
+
+    def snapshot(self, *, offset=0, limit=256):
         scope = self._context()
         # An error must hide old identity/preferences. The file is preserved for
         # repair, never replaced with a freshly generated bridge.
-        registry = self.registry if self._loaded and not self._error else BridgeRegistry()
+        registry = self.registry if self._loaded and not self._error else None
+        records = self._records if self._scope == scope else ()
         try:
-            projection = bridge_projection(
-                registry,
-                scope.profile_id if scope else None,
-                self._records if self._scope == scope else (),
-            )
+            projection = self._cached_projection(registry, scope, records)
         except BridgeRegistryError:
             # A future catalog classification may be valid for monitoring but
             # unsupported by this registry schema. Keep the owner interface and
             # camera administration usable while bridge preparation is blocked.
             self._failed()
             projection = bridge_projection(BridgeRegistry(), scope.profile_id if scope else None)
+        rows = projection["devices"]
+        projection = copy.deepcopy(projection | {"devices": rows[offset : offset + limit]})
+        projection["total"] = len(rows)
         projection["publication"] = "implemented"
         projection["runtime"] = self.publisher.snapshot()
         projection["status"] = (
@@ -286,6 +301,5 @@ class DeviceBridge:
             if self._loaded
             else "loading"
         )
-        projection["truncated"] = len(projection["devices"]) > 256
-        projection["devices"] = projection["devices"][:256]
+        projection["truncated"] = len(rows) > len(projection["devices"])
         return projection

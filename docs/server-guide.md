@@ -63,27 +63,24 @@ Do not run a foreground daemon and managed service against the same state.
 
 ### From source
 
-Get the repository and pinned [uv release](https://docs.astral.sh/uv/getting-started/installation/):
+On Linux x86_64, clone the project and prepare tools inside the checkout.
+The bootstrap needs Python with venv support, gpgv and network access. It
+leaves system Python and Node installations unchanged.
 
 ```sh
 git clone https://github.com/JamesFromFL/halo-server.git
 cd halo-server
-curl -LsSf https://astral.sh/uv/0.11.24/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+python3 tools/bootstrap_tools.py
+export PATH="$PWD/.halo-tools/bin:$PATH"
 uv --version
-```
-
-Install Node **26.12.1** from the [official distribution](https://nodejs.org/en/download),
-then select the pinned npm:
-
-```sh
-npm install --global --ignore-scripts --no-audit --no-fund npm@12.2.1
 node --version
 npm --version
 ```
 
-Expected output: `v26.12.1` and `12.2.1`. Keep that Node executable on the service's
-`PATH`. Use your distribution's Python 3.11–3.14 for the environment:
+Check for uv 0.11.24, Node v26.12.1 and npm 12.2.1. Restore the PATH entry in
+new development shells. On other architectures, supply the same versions
+for that platform. Keep the selected Node executable on the service's PATH.
+Use the distribution's Python 3.11–3.14 for the runtime environment.
 
 ```sh
 uv venv --python /usr/bin/python3 --system-site-packages
@@ -97,7 +94,7 @@ npm ci --ignore-scripts --no-audit --no-fund
 npm run build
 cd ..
 uv run --frozen halo-server doctor --probe
-uv run --frozen halo-server daemon --mode homekit
+uv run --frozen halo-server daemon
 ```
 
 The build supplies `homekit-adapter/dist/src/main.js` and its device companion.
@@ -108,17 +105,23 @@ as `unverified/not-created`. Halo creates them when needed; do not reset pairing
 or create pairing records by hand. Missing codec or adapter errors still need
 attention before using HomeKit.
 
-Leave the daemon running. In another terminal in the checkout:
+Leave the daemon running. Open the owner console from another terminal in the checkout.
 
 ```sh
-uv run --frozen halo-server config set --mode homekit
 uv run --frozen halo-server tui
 ```
 
-This saves HomeKit mode for future starts. A missing configuration otherwise
-defaults to compatibility mode. The explicit first-launch flag avoids starting
-optional RTSP. In subsequent examples, source users substitute
-`uv run --frozen halo-server` for `halo-server`; managed users use their
+New source installations start in direct HomeKit mode. Halo keeps any saved
+mode on upgrade. If you previously relied on plugin and RTSP listeners **without
+a saved mode**, install the optional packages below and run
+`uv run --frozen halo-server daemon --mode compatibility` for one launch.
+Use `--mode dual` to run both paths. Save your choice with
+`uv run --frozen halo-server config set --mode compatibility` or
+`uv run --frozen halo-server config set --mode dual` and restart the daemon.
+Managed installations retain their separate initial mode requirement.
+
+In subsequent examples, source users substitute
+`uv run --frozen halo-server` for `halo-server`. Managed users use their
 `PREFIX/bin/halo-server` launcher.
 
 ### Optional system media packages
@@ -317,8 +320,15 @@ Live audio is mono Opus; HKSV uses H.264/AAC fragmented MP4.
 
 Update the daemon and console together. If the daemon is older, a new client
 will refuse to enable recording. It can still turn the previous setting off.
-Managed releases that migrate recording settings require a reader 17 recovery
-build. Keep a compatible recovery build available before upgrading.
+The current managed release requires a reader 19 recovery build. It supports
+per-camera audio preferences, compacted journals and intentionally emptied
+registries after retention cleanup. Keep a compatible recovery
+build available before upgrading. A rollback to an older reader is blocked
+once the new build advances the reader floor.
+
+Run [release preflight](managed-releases.md#before-changing-the-host) before
+changing the OS, Python or system libraries. The [local bootstrap](managed-releases.md#rebuilding-offline)
+installs the pinned development tools in this checkout.
 
 ### Camera session limits
 
@@ -486,20 +496,41 @@ separate from sanitized support exports and need deliberate owner handling.
 ```sh
 uv lock --check
 uv run --frozen pytest
-uv run --frozen ruff check --no-cache src tests
-uv run --frozen ruff format --check --no-cache src tests
+uv run --frozen ruff check --no-cache src tests scripts
+uv run --frozen ruff format --check --no-cache src tests scripts
 uv build --out-dir dist
 ```
 
 Run `npm run check`, `npm run build`, `npm test` in `homekit-adapter`, and
-`npm run verify` in `web-ui`. Full Python tests need system media/built adapter;
-browser tests need pinned Playwright browsers. [CI](../.github/workflows/ci.yml)
-checks collected versus reported test counts across four bounded groups and
-also performs advisory and installed-wheel checks. Fixtures/probes do not prove
-every physical model, controller, recording load or notification delivery.
+`npm run verify` in `web-ui`. Full Python tests need the system media packages
+and built adapter. To reproduce the four [CI](../.github/workflows/ci.yml)
+groups from the repository root, use the project virtual environment.
+
+```sh
+(
+  set -e
+  export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+  evidence=$(mktemp -d)
+  echo "$evidence"
+  .venv/bin/python scripts/ci_test_groups.py collect --output-dir "$evidence"
+  for group in group-1 group-2 group-3 group-4; do
+    .venv/bin/python scripts/ci_test_groups.py run --group "$group" --output-dir "$evidence"
+  done
+  .venv/bin/python scripts/ci_test_groups.py verify --output-dir "$evidence"
+)
+```
+
+Each JUnit case carries its exact pytest ID. Full CI requires each collected
+case to pass exactly once. The verifier lists skipped IDs and reasons and fails
+the check if any were skipped. Each group's `*.warnings.json` separates warnings
+reported inside dependency packages from those reported elsewhere.
+CI also checks advisories and runs the [browser suite](web-interface.md#build-and-local-setup)
+against the installed wheel. Physical devices, playback and notifications still
+need separate acceptance checks.
 
 | Document | Details |
 | --- | --- |
+| [Current HomeKit status](direct-homekit-status.md#current-source-and-verification) | Source pins, upgrade gate, local verification and remaining hardware checks |
 | [Owner administration](owner-administration.md) | CLI/TUI, selection, pairing and diagnostics |
 | [Web interface](web-interface.md) | TLS, enrollment, sessions and UI behavior |
 | [Managed releases](managed-releases.md) | Trust, qualification and offline assembly |

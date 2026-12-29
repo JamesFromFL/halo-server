@@ -23,6 +23,10 @@ START_SECONDS = 3.0
 FRAME_SECONDS = 2.0
 STOP_SECONDS = 1.0
 _HEADER = struct.Struct("!cqqI")
+_WORKER_FAILURES = {
+    b"E" + label.encode("ascii"): label
+    for label in ("no_keyframe", "audio_alignment", "cadence", "continuity", "encoder")
+}
 _LOCK = threading.Lock()
 _WORKERS = 0
 _OWNED: set = set()
@@ -219,10 +223,17 @@ class RecordingWorker:
                     self._spawn = None
 
     async def _read(self):
-        count = struct.unpack("!I", await self._process.stdout.readexactly(4))[0]
-        if not 1 <= count <= 2 * MAX_FRAGMENT_BYTES + MAX_INIT_BYTES + 16:
-            raise RecordingError("invalid_output")
-        return await self._process.stdout.readexactly(count)
+        try:
+            count = struct.unpack("!I", await self._process.stdout.readexactly(4))[0]
+            if not 1 <= count <= 2 * MAX_FRAGMENT_BYTES + MAX_INIT_BYTES + 16:
+                raise RecordingError("invalid_output")
+            data = await self._process.stdout.readexactly(count)
+        except (asyncio.IncompleteReadError, OSError):
+            raise RecordingError("transport") from None
+        if data.startswith(b"E"):
+            # Never display untrusted worker text, even on protocol mismatch.
+            raise RecordingError(_WORKER_FAILURES.get(data, "invalid_output"))
+        return data
 
     async def feed(self, sample):
         kind = getattr(sample, "kind", None)
@@ -366,9 +377,11 @@ class RecordingWorker:
                 await self.close()
                 if isinstance(error, (asyncio.CancelledError, RecordingError)):
                     raise
-                raise RecordingError(
-                    "timeout" if isinstance(error, TimeoutError) else "recording_unavailable"
-                ) from None
+                if isinstance(error, TimeoutError):
+                    raise RecordingError("timeout") from None
+                if isinstance(error, (OSError, asyncio.IncompleteReadError)):
+                    raise RecordingError("transport") from None
+                raise RecordingError("invalid_output") from None
 
     async def close(self):
         self._closed = True

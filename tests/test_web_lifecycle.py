@@ -494,3 +494,39 @@ async def test_possibly_sent_restart_reconciles_without_resend(tmp_path, owner_p
     assert restart.store.load().operations[0].status == "unknown"
     assert (await restart.get(identifier))["status"] == "completed"
     assert units.calls == [(UNIT_NAME, "restart")]
+
+
+async def test_restart_archive_survives_recreation_without_permitting_replay(tmp_path, owner_proof):
+    units = FakeUnits(tmp_path)
+    owner_proof["units"] = units
+    selection = SelectionStore(units.prefix).activate(A, expected_revision=0)
+    restart = units.restart()
+    completed = RestartRecord(
+        str(uuid4()),
+        selection.revision,
+        A.release_id,
+        A.manifest_sha256,
+        "1" * 32,
+        status="completed",
+        code="ok",
+    )
+    pending = replace(
+        completed, operation_id=str(uuid4()), status="unknown", code="restart_unverified"
+    )
+    restart.store.update(
+        lambda journal: replace(
+            journal,
+            operations=(completed, pending)
+            + tuple(replace(completed, operation_id=str(uuid4())) for _ in range(254)),
+        )
+    )
+    identifier = str(uuid4())
+    await restart.start(identifier, selection.revision)
+    await restart.tasks[identifier]
+    assert (await restart.get(identifier))["status"] == "completed"
+    newer = units.restart()
+    with pytest.raises(ActivationError) as error:
+        await newer.start(completed.operation_id, selection.revision)
+    assert error.value.code == "operation_conflict"
+    assert any(row.operation_id == pending.operation_id for row in newer.store.load().operations)
+    assert units.calls == [(UNIT_NAME, "restart")]

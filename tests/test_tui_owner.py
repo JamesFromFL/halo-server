@@ -90,7 +90,7 @@ class OwnerClient(FakeAdminClient):
         saved = ServerConfiguration(mode="homekit", revision=4).as_dict()
         self.configuration = {
             "saved": saved,
-            "applied": ServerConfiguration().as_dict(),
+            "applied": ServerConfiguration(mode="compatibility").as_dict(),
             "restart_required": True,
         }
         self.controls = {

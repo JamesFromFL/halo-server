@@ -754,10 +754,21 @@ def _real_sdk_ring(rows):
 
     ring = Ring(SimpleNamespace())
     ring.session = {}
-    state = SimpleNamespace(fail=None, group_entered=None, group_release=None)
+    state = SimpleNamespace(
+        fail=None,
+        get_entered=None,
+        get_release=None,
+        group_entered=None,
+        group_release=None,
+        requests=[],
+    )
 
     async def query(url, **_kwargs):
+        state.requests.append(url)
         if url == DEVICES_ENDPOINT:
+            if state.get_entered is not None:
+                state.get_entered.set()
+                await state.get_release.wait()
             payload = copy.deepcopy({"stickup_cams": rows})
         elif url == DINGS_ENDPOINT:
             if state.fail == "dings":
@@ -827,23 +838,96 @@ async def test_real_sdk_replacement_evidence_allocates_new_wrapper(change):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["dings", "groups"])
-async def test_real_sdk_partial_refresh_cannot_publish_removed_devices(failure):
+@pytest.mark.parametrize("failure", ["dings", "groups", "hanging-groups"])
+async def test_real_sdk_privacy_and_removal_do_not_depend_on_optional_resources(failure):
+    from ring_doorbell.const import DEVICES_ENDPOINT
+
     rows = [_camera_row(1)]
     ring, state = _real_sdk_ring(rows)
     client = RingClient()
     client._ring = ring
-    first = (await client._async_refresh_devices(None, -1))[0]
-    last_update = client._last_device_update_at
-    rows[:] = [_camera_row(2)]
+    await client._async_refresh_devices(None, -1)
+    last_receipt = client._camera_privacy_receipt
+    rows[:] = [_camera_row(2, settings={"live_view_disabled": True})]
     state.fail = failure
-    with pytest.raises(RuntimeError, match="synthetic"):
+    if failure == "hanging-groups":
+        state.group_entered = asyncio.Event()
+        state.group_release = asyncio.Event()
+    async with asyncio.timeout(1):
+        assert [device.id for device in await client._async_refresh_devices(None, -1)] == [2]
+    assert state.requests == [DEVICES_ENDPOINT, DEVICES_ENDPOINT]
+    assert client._camera_privacy_receipt is not last_receipt
+    assert client._camera_privacy_receipt.rows[0].live_allowed is False
+    rows.clear()
+    assert await client._async_refresh_devices(None, -1) == []
+    assert client._camera_privacy_receipt.rows == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {},
+        {"unrecognized": []},
+        {"chimes": []},
+        {"stickup_cams": {}},
+        {"stickup_cams": [], "partial": True},
+        {"stickup_cams": [_camera_row(1), _camera_row(1, description="Duplicate")]},
+        {"stickup_cams": [_camera_row(1)], "doorbots": [_camera_row(1)]},
+    ],
+)
+async def test_raw_inventory_cannot_collapse_duplicates_or_fabricate_removal(invalid):
+    ring, _ = _real_sdk_ring([_camera_row(1)])
+    client = RingClient()
+    client._ring = ring
+    first = await client._async_refresh_devices(None, -1)
+    before = client._camera_privacy_receipt
+
+    async def query(*_args, **_kwargs):
+        return SimpleNamespace(json=lambda: invalid)
+
+    ring._async_query = query
+    with pytest.raises(ValueError, match="inventory"):
         await client._async_refresh_devices(None, -1)
-    assert client.all_devices == [first]
-    assert first.name == "Camera 1"
-    assert client._last_device_update_at == last_update
-    state.fail = None
-    assert [device.id for device in await client._async_refresh_devices(None, -1)] == [2]
+    assert client.all_devices == first
+    assert client._camera_privacy_receipt is before
+
+
+@pytest.mark.asyncio
+async def test_real_sdk_receipt_uses_get_completion_and_retired_refresh_never_publishes(
+    monkeypatch,
+):
+    ring, state = _real_sdk_ring([_camera_row(1)])
+    client = RingClient()
+    client._ring = ring
+    clock = [100]
+    monkeypatch.setattr("halo_server.ring.client.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    query = ring._async_query
+
+    async def timed_query(*args, **kwargs):
+        response = await query(*args, **kwargs)
+
+        def parse():
+            clock[0] += 5
+            return response.json()
+
+        return SimpleNamespace(json=parse)
+
+    ring._async_query = timed_query
+    await client._async_refresh_devices(None, -1)
+    assert client._camera_privacy_receipt.received_at == 100
+    assert client._camera_lighting_receipt.received_at == 100
+    state.get_entered = asyncio.Event()
+    state.get_release = asyncio.Event()
+    updating = asyncio.create_task(client._async_refresh_devices(None, -1))
+    await state.get_entered.wait()
+    client._detach_session()
+    client._ring, _ = _real_sdk_ring([_camera_row(2)])
+    state.get_release.set()
+    with pytest.raises(SessionSupersededError):
+        await updating
+    assert client._camera_privacy_receipt is None
+    assert [device.id for device in await client._async_refresh_devices(None, 8)] == [2]
 
 
 @pytest.mark.asyncio
@@ -854,17 +938,17 @@ async def test_real_sdk_inflight_and_cancelled_refresh_keep_authoritative_old_vi
     client._ring = ring
     first = (await client._async_refresh_devices(None, -1))[0]
     rows[:] = [_camera_row(2)]
-    state.group_entered = asyncio.Event()
-    state.group_release = asyncio.Event()
+    state.get_entered = asyncio.Event()
+    state.get_release = asyncio.Event()
     updating = asyncio.create_task(client._async_refresh_devices(None, -1))
-    await state.group_entered.wait()
+    await state.get_entered.wait()
     assert client.all_devices == [first]
     assert first.name == "Camera 1"
     updating.cancel()
     with pytest.raises(asyncio.CancelledError):
         await updating
     assert client.all_devices == [first]
-    state.group_release.set()
+    state.get_release.set()
     assert [device.id for device in await client._async_refresh_devices(None, -1)] == [2]
 
 
@@ -872,14 +956,16 @@ async def test_real_sdk_inflight_and_cancelled_refresh_keep_authoritative_old_vi
 async def test_real_sdk_inventory_does_not_undo_concurrent_listener_renewal():
     ring, state = _real_sdk_ring([_camera_row(1)])
     ring.session_refresh_time = 10
-    state.group_entered = asyncio.Event()
-    state.group_release = asyncio.Event()
-    refreshing = asyncio.create_task(RingClient._async_update_inventory(ring))
-    await state.group_entered.wait()
+    state.get_entered = asyncio.Event()
+    state.get_release = asyncio.Event()
+    client = RingClient()
+    client._ring = ring
+    refreshing = asyncio.create_task(client._async_refresh_devices(None, -1))
+    await state.get_entered.wait()
     replacement = {"fixture": "new"}
     ring.session = replacement
     ring.session_refresh_time = 20
-    state.group_release.set()
+    state.get_release.set()
     await refreshing
     assert ring.session is replacement
     assert ring.session_refresh_time == 20
@@ -1163,3 +1249,16 @@ async def test_inventory_receipt_preserves_pre_get_lighting_revision_across_cach
     assert client._last_device_update_receipt is second
     client._detach_session()
     assert client._last_device_update_receipt is None
+
+
+@pytest.mark.asyncio
+async def test_inventory_rejects_unqualified_sdk_before_opening_session(monkeypatch):
+    from importlib import metadata
+
+    from ring_doorbell.ring import Ring
+
+    from halo_server.ring.inventory import update_inventory
+
+    monkeypatch.setattr(metadata, "version", lambda name: "0.9.15")
+    with pytest.raises(RuntimeError, match="requires ring-doorbell"):
+        await update_inventory(object.__new__(Ring), check_current=lambda: None, clock=lambda: 1)

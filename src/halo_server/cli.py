@@ -114,6 +114,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_path_arguments(homekit)
     commands = homekit.add_subparsers(dest="homekit_command", required=True)
     commands.add_parser("list", help="List cameras, selection and stable accessory identity")
+    retention = commands.add_parser("retention", help="Review retained identities and limits")
+    retention.add_argument("area", choices=("cameras", "bridge", "catalog"))
+    retention.add_argument("--reclaim", metavar="REVIEW", help="Reclaim the reviewed identities")
+    retention.add_argument("--yes", action="store_true", help="Confirm permanent removal")
     selection = commands.add_parser("select", help="Replace the explicit selected camera set")
     selection.add_argument("camera_ids", nargs="*")
     selection.add_argument("--none", action="store_true", help="Explicitly deselect every camera")
@@ -232,6 +236,12 @@ def main(argv: list[str] | None = None) -> int:
             and bool(args.camera_ids) == args.none
         ):
             parser.error("select requires camera IDs or --none")
+        if (
+            args.command == "homekit"
+            and args.homekit_command == "retention"
+            and (args.reclaim is not None) != args.yes
+        ):
+            parser.error("reclamation requires --reclaim REVIEW and --yes together")
         if (
             args.command == "homekit"
             and args.homekit_command == "pairing"
@@ -477,6 +487,10 @@ async def _homekit_command(client, args: argparse.Namespace):
 
     if args.homekit_command == "list":
         return await client.homekit_cameras()
+    if args.homekit_command == "retention":
+        if args.reclaim is not None:
+            return await client.identity_reclaim(args.area, args.reclaim)
+        return await client.identity_review(args.area)
     if args.homekit_command == "select":
         page = await client.homekit_cameras()
         if len(set(args.camera_ids)) != len(args.camera_ids):

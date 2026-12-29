@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import math
 from collections.abc import Callable
 from importlib import metadata
 
-_VERSIONS = frozenset({"0.9.14"})
+from halo_server.ring import webrtc
+
 _POLL_SECONDS = 0.01
 DEFAULT_TIMEOUT = 5.0
 
@@ -27,26 +27,15 @@ class RingStreamOptionsError(RuntimeError):
 
 
 def _validate_sdk():
-    from ring_doorbell.webrtcstream import RingWebRtcStream
-
     try:
         version = metadata.version("ring-doorbell")
     except metadata.PackageNotFoundError:
         version = None
-    activate = RingWebRtcStream._activate
-    code = getattr(activate, "__code__", None)
-    names = set(getattr(code, "co_names", ()))
-    if (
-        version not in _VERSIONS
-        or not inspect.iscoroutinefunction(activate)
-        or getattr(code, "co_varnames", ())[:1] != ("self",)
-        or not {"get_session_message", "send", "ping_task", "pinger"}.issubset(names)
-        or "activate_session" not in getattr(code, "co_consts", ())
-    ):
+    if not webrtc.activation_supported(version):
         raise RingStreamOptionsError(
             "Ring activation contract is not validated", code="unsupported"
         )
-    return RingWebRtcStream
+    return webrtc.RingWebRtcStream
 
 
 class RingStreamOptions:
@@ -79,7 +68,7 @@ class RingStreamOptions:
     def _check(self, registry, stream) -> None:
         if (
             not self._admitted()
-            or getattr(self._device, "_webrtc_streams", None) is not registry
+            or webrtc.stream_registry(self._device) is not registry
             or registry.get(self._session_id) is not stream
             or not getattr(stream, "is_alive", False)
         ):
@@ -93,7 +82,7 @@ class RingStreamOptions:
             async with asyncio.timeout(timeout) as deadline:
                 async with self._lock:
                     stream_type = _validate_sdk()
-                    registry = getattr(self._device, "_webrtc_streams", None)
+                    registry = webrtc.stream_registry(self._device)
                     if not isinstance(registry, dict):
                         raise RingStreamOptionsError("Ring stream registry is unavailable")
                     stream = registry.get(self._session_id)
@@ -104,8 +93,7 @@ class RingStreamOptions:
                             "Ring stream options authority ended", code="retired"
                         )
                     self._stream = stream
-                    offered = getattr(stream, "_offered_event", None)
-                    answered = getattr(stream, "_sdp_answer_event", None)
+                    offered, answered = webrtc.activation_events(stream)
                     if not isinstance(offered, asyncio.Event) or not isinstance(
                         answered, asyncio.Event
                     ):

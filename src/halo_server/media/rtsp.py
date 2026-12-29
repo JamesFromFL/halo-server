@@ -88,9 +88,13 @@ class RtspMediaGateway:
         self._thread: threading.Thread | None = None
         self._factories: dict[str, _BufferedCameraFactory] = {}
         self._lock = threading.RLock()
+        # Serialize lifecycle calls made by gateway workers. Descriptors never
+        # acquire this lock, so an event-loop callback can release a consumer
+        # while another thread is waiting for that consumer to exit.
+        self._lifecycle = threading.Lock()
 
     def start(self, camera_ids: list[str] | tuple[str, ...] = ()) -> None:
-        with self._lock:
+        with self._lifecycle, self._lock:
             if self._thread is not None:
                 return
             Gst.init(None)
@@ -131,27 +135,37 @@ class RtspMediaGateway:
                 name="halo-rtsp",
                 daemon=True,
             )
+            try:
+                thread.start()
+            except BaseException:
+                source = context.find_source_by_id(source_id)
+                if source is not None:
+                    source.destroy()
+                self._clear_locked()
+                raise
             self._thread = thread
-            thread.start()
 
     def stop(self) -> None:
+        with self._lifecycle:
+            self._stop()
+
+    def _stop(self) -> None:
         with self._lock:
             thread = self._thread
             loop = self._loop
             context = self._context
             source_id = self._source_id
             factories = tuple(self._factories.values())
-            self._thread = None
-            self._source_id = None
             self.bound_port = None
         for factory in factories:
-            factory.stop_workers()
+            factory.retire()
         if source_id is not None and context is not None:
             source = context.find_source_by_id(source_id)
             if source is not None:
                 source.destroy()
         if loop is not None:
             loop.quit()
+        _join_factories(factories)
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=WORKER_STOP_TIMEOUT)
             if thread.is_alive():
@@ -161,29 +175,41 @@ class RtspMediaGateway:
 
     def sync_cameras(self, camera_ids: list[str] | tuple[str, ...]) -> None:
         normalized = {_validate_camera_id(camera_id) for camera_id in camera_ids}
+        removed = []
 
         def apply() -> None:
             with self._lock:
                 for camera_id in set(self._factories) - normalized:
-                    self._remove_camera_locked(camera_id)
+                    removed.append(self._remove_camera_locked(camera_id))
                 for camera_id in normalized - set(self._factories):
                     self._add_camera_locked(camera_id)
 
-        self._invoke(apply)
+        with self._lifecycle:
+            try:
+                self._invoke(apply)
+            finally:
+                _join_factories(removed)
 
     def rotate_credentials(self) -> None:
         password = secrets.token_urlsafe(24)
+        removed = []
 
         def apply() -> None:
             with self._lock:
                 self._password = password
                 if self._server is not None:
                     _install_digest_auth(self._server, self.username, password)
-                factories = tuple(self._factories.values())
-            for factory in factories:
-                factory.stop_workers()
+                # A pending configure callback on the former mount cannot
+                # start a new worker after credentials have changed.
+                for camera_id in tuple(self._factories):
+                    removed.append(self._remove_camera_locked(camera_id))
+                    self._add_camera_locked(camera_id)
 
-        self._invoke(apply)
+        with self._lifecycle:
+            try:
+                self._invoke(apply)
+            finally:
+                _join_factories(removed)
 
     def stream_descriptor(self, camera_id: str) -> dict | None:
         normalized = _validate_camera_id(camera_id)
@@ -255,13 +281,12 @@ class RtspMediaGateway:
         self._mounts.add_factory(_mount_path(camera_id), factory)
         self._factories[camera_id] = factory
 
-    def _remove_camera_locked(self, camera_id: str) -> None:
-        factory = self._factories.pop(camera_id, None)
-        if factory is None:
-            return
-        factory.stop_workers()
+    def _remove_camera_locked(self, camera_id: str) -> _BufferedCameraFactory:
+        factory = self._factories.pop(camera_id)
+        factory.retire()
         if self._mounts is not None:
             self._mounts.remove_factory(_mount_path(camera_id))
+        return factory
 
     def _clear_locked(self) -> None:
         self._factories.clear()
@@ -285,6 +310,7 @@ class _BufferedCameraFactory(GstRtspServer.RTSPMediaFactory):
         self._open_consumer = open_consumer
         self._workers: dict[threading.Thread, threading.Event] = {}
         self._worker_lock = threading.Lock()
+        self._retired = False
         self.set_launch(_passthrough_launch())
         # Scrypted's direct RTSP parser prefers UDP unless the server rejects it.
         # Large Ring IDR frames span hundreds of FU-A packets, where even one
@@ -320,8 +346,21 @@ class _BufferedCameraFactory(GstRtspServer.RTSPMediaFactory):
             daemon=True,
         )
         with self._worker_lock:
-            self._workers[worker] = stop
-        worker.start()
+            if not self._retired and not stop.is_set():
+                self._workers[worker] = stop
+                try:
+                    worker.start()
+                except RuntimeError:
+                    del self._workers[worker]
+                    _log.exception("Could not start RTSP worker")
+                else:
+                    return
+        stop.set()
+        for source in (video_source, audio_source):
+            try:
+                source.emit("end-of-stream")
+            except Exception:
+                _log.exception("Could not end retired RTSP source")
 
     def _prepare_and_stream(
         self,
@@ -331,7 +370,8 @@ class _BufferedCameraFactory(GstRtspServer.RTSPMediaFactory):
     ) -> None:
         consumer: BufferedMediaConsumer | None = None
         try:
-            consumer = self._open_consumer(self._camera_id)
+            if not stop.is_set():
+                consumer = self._open_consumer(self._camera_id)
         except Exception:
             _log.exception("Could not open RTSP media for camera %s", self._camera_id)
             stop.set()
@@ -414,7 +454,7 @@ class _BufferedCameraFactory(GstRtspServer.RTSPMediaFactory):
                 MediaStreamKind.AUDIO: media_read.resynchronized,
             }
             for packet in media_read.packets:
-                if not consumer.is_current():
+                if stop.is_set() or not consumer.is_current():
                     stop.set()
                     break
                 is_video = packet.stream is MediaStreamKind.VIDEO
@@ -441,19 +481,26 @@ class _BufferedCameraFactory(GstRtspServer.RTSPMediaFactory):
                     stop.set()
                     break
                 after_sequence = packet.sequence
-            if time.monotonic() >= next_renewal:
+            if not stop.is_set() and time.monotonic() >= next_renewal:
                 if not consumer.renew():
                     stop.set()
                     break
                 next_renewal = time.monotonic() + LEASE_RENEW_INTERVAL
 
-    def stop_workers(self) -> None:
+    def retire(self) -> None:
+        """Fence registration before releasing a mount. Never wait for a join."""
         with self._worker_lock:
-            workers = tuple(self._workers.items())
-        for _worker, stop in workers:
-            stop.set()
-        deadline = time.monotonic() + WORKER_STOP_TIMEOUT
-        for worker, _stop in workers:
+            self._retired = True
+            for stop in self._workers.values():
+                stop.set()
+
+    def stop_workers(self, *, deadline=None) -> None:
+        self.retire()
+        with self._worker_lock:
+            workers = tuple(self._workers)
+        if deadline is None:
+            deadline = time.monotonic() + WORKER_STOP_TIMEOUT
+        for worker in workers:
             if worker is threading.current_thread():
                 continue
             worker.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -463,6 +510,12 @@ class _BufferedCameraFactory(GstRtspServer.RTSPMediaFactory):
                     worker.name,
                     WORKER_STOP_TIMEOUT,
                 )
+
+
+def _join_factories(factories):
+    deadline = time.monotonic() + WORKER_STOP_TIMEOUT
+    for factory in factories:
+        factory.stop_workers(deadline=deadline)
 
 
 def _passthrough_launch() -> str:

@@ -90,35 +90,80 @@ and inherited adapter/native/helper children; a vanished parent PID is not
 retirement proof. A managed launcher cannot stop someone manually executing an
 unmanaged legacy program outside this path.
 
-## Rebuilding offline
+## Before changing the host
 
-Preparation is a separate, explicit network-enabled task. The preparer reads
-`uv.lock`, selects only compatible runtime wheels, verifies locked hashes/sizes,
-and writes `wheel-inputs.json` plus hash-required requirements. The source-only
-`http-ece==1.1.0` exception needs a separately reviewed build receipt matching the
-locked sdist hash, two byte-identical offline wheel builds, and the wheel hash.
-The assembler never builds this sdist. Record the build tool versions and
-`SOURCE_DATE_EPOCH=1793145600` in that receipt.
-
-Prepare the official Node archive, signed SHASUMS, and official release keyring.
-The assembler pins the archive and keyring hashes and requires the expected
-GnuPG `VALIDSIG` fingerprint. Node's bundled npm is not the selected build tool:
-prepare the separately pinned npm 12.2.1 archive/tree and populate its cache with
-the exact production lock using lifecycle scripts disabled.
-
-Build the adapter with its pinned development toolchain **before** assembly.
-The assembler takes the resulting `dist/src`, production package lock, vendored
-HAP archive, application wheel and its explicit SHA-256, prepared wheelhouse,
-Node inputs, npm tool, and populated cache:
+Run this read-only check while the current interpreter and libraries still
+work. Supply the optional candidate arguments to include a staged recovery
+build in the check.
 
 ```sh
-BUILD_PYTHON -B tools/build_release.py \
-  --wheel APP.whl --wheel-sha256 APP_SHA256 --wheelhouse WHEELHOUSE \
-  --adapter BUILT_ADAPTER --node-inputs NODE_INPUTS \
-  --npm-tool NPM_12_2_1_TREE --npm-cache PREPARED_NPM_CACHE \
-  --destination '/absolute/staging/releases' \
-  --archive-directory '/absolute/staging/archives' --source-revision REVISION
+PREFIX/bin/halo-release --prefix /absolute/prefix \
+  --state-directory /absolute/state preflight \
+  --release-id RECOVERY_ID --manifest-sha256 RECOVERY_MANIFEST_SHA256
 ```
+
+A ready result requires a verified active release and a distinct compatible
+recovery choice. Check `minimum_reader`, `shared_host_files` and
+`active_can_read_after_candidate`. Reader 19 understands committed empty
+registries after owner reclamation. After advancement to 19, recovery also
+requires at least 19.
+
+Preflight measures the current host. An OS update can replace a shared
+interpreter or library and invalidate both installed releases. Rehearse the
+update on a disposable copy of the target OS first. Build the intended and
+recovery revisions there with the instructions below. Verify each launch and
+run preflight again with a disposable selection and state. Keep both sets of
+qualified artifacts until the transition succeeds. If the old launcher no
+longer works, use the verified distribution installer with a build qualified
+for the new host and the existing reader floor. Preserve the state directory,
+policy and enrollment marker. Never lower the floor or edit the hashes.
+
+## Rebuilding offline
+
+Prepare inputs on a connected Linux x64 build host. The bootstrap creates
+a project-local virtual environment with uv 0.11.24, Hatchling 1.33.0,
+Node 26.12.1 and npm 12.2.1. It verifies the official Node archive with
+the pinned keyring and signer, and verifies npm against the pinned archive.
+Use a Python with venv support and install gpgv on the build host.
+
+```sh
+python3 tools/bootstrap_tools.py
+export PATH="$PWD/.halo-tools/bin:$PATH"
+export TOOLS="$PWD/.halo-tools"
+for project in homekit-adapter web-ui; do
+  (cd "$project" && npm ci --ignore-scripts --no-audit --no-fund --cache "$TOOLS/cache")
+done
+python tools/prepare_release_wheels.py --lock uv.lock \
+  --built-wheels REVIEWED_BUILDS --destination "$TOOLS/wheelhouse"
+```
+
+The wheel preparer selects compatible runtime wheels from `uv.lock`, verifies
+hashes and sizes, and writes `wheel-inputs.json` and the frozen requirements.
+For the source-only `http-ece==1.1.0` dependency, supply the reviewed wheel
+and `http_ece-1.1.0.build.json` in REVIEWED_BUILDS. Record the source URL,
+source and wheel SHA-256 values, build tool versions and two byte-identical
+offline builds using `SOURCE_DATE_EPOCH=1793145600`.
+
+Start offline assembly from a clean committed checkout. Keep the destination
+and archives outside it, in an owner-controlled path. The assembler resolves
+HEAD, exports that commit to a temporary directory and builds the browser
+assets, adapter and application wheel together. It rejects dirty source,
+supplied revision labels and prebuilt application inputs. It checks the
+wheelhouse against the exported lock and records the Git revision, tool
+versions, lock digests and component output digests in the manifest.
+
+```sh
+python -I -B tools/build_release.py \
+  --wheelhouse "$TOOLS/wheelhouse" --node-inputs "$TOOLS/inputs" \
+  --npm-tool "$TOOLS/inputs/package" --npm-cache "$TOOLS/cache" \
+  --destination '/absolute/staging/releases' \
+  --archive-directory '/absolute/staging/archives'
+```
+
+Before publishing, the builder runs `--help` via a disposable selection and
+the verified launcher. The output includes the elapsed `verified_cli_launch_ms`
+for this host, outside the reproducible manifest. No live selection or units
+are changed.
 
 Assembly uses `pip --no-index --only-binary=:all: --require-hashes` and
 `npm ci --offline --ignore-scripts --omit=dev`. It verifies the exact production

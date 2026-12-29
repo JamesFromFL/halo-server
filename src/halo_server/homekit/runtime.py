@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from halo_server.homekit.controller import CONTROL_SECONDS
 from halo_server.homekit.ipc import (
     KINDS,
     REPLY_KINDS,
@@ -74,6 +75,24 @@ _PROTOCOL_REASONS = {
 }
 MAX_PENDING_REQUESTS = 32
 MAX_CHILD_REQUESTS = 16
+# The adapter can have eight stops in flight plus snapshot cancellation and
+# late HDS receipts. These cannot wait behind the pulls they are retiring.
+MAX_CHILD_CLEANUP = 16
+MAX_RETIRING_REQUESTS = 16
+
+
+def _retirement(message):
+    kind = message["kind"]
+    return kind in {
+        "video_stop",
+        "lease_stop",
+        "snapshot_cancel",
+        "recording_stop",
+        "recording_transport",
+        "transfer_cancel",
+    } or (kind == "talkback_request" and message["payload"]["action"] == "stop")
+
+
 # These notices are replaceable observations, not requests that acquire media.
 # One consumer owns at most one in-flight callback plus the latest of each kind.
 _PASSIVE_NOTICE_KINDS = frozenset({"status", "error", "accessory_status"})
@@ -104,6 +123,14 @@ class _PendingRequest:
     envelope: dict[str, Any]
     expected: str
     future: asyncio.Future
+
+
+@dataclass
+class _ChildRequest:
+    lane: str
+    kind: str
+    job: str | None
+    scope: dict | None
 
 
 class HomeKitRuntime:
@@ -155,7 +182,7 @@ class HomeKitRuntime:
         self._reader_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
-        self._child_tasks: set[asyncio.Task] = set()
+        self._child_tasks: dict[asyncio.Task, _ChildRequest] = {}
         self._notice_task: asyncio.Task | None = None
         self._notice_kind = "unknown"
         self._notice_queue: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -286,7 +313,12 @@ class HomeKitRuntime:
             cleanup_reply = (
                 retirement_reply
                 and envelope["kind"]
-                in {"video_stop_result", "lease_stop_result", "recording_stop_result"}
+                in {
+                    "video_stop_result",
+                    "lease_stop_result",
+                    "recording_stop_result",
+                    "talkback_result",
+                }
                 and envelope["request_id"] in self._active_child_ids
             )
             cleanup_bulk = retirement_bulk and envelope["kind"] in {
@@ -356,6 +388,8 @@ class HomeKitRuntime:
                 future.cancel()
 
     async def _run(self) -> None:
+        consecutive = 0
+        clock = asyncio.get_running_loop().time
         try:
             while not self._stopping.is_set():
                 self.state, self.reason = "starting", None
@@ -365,10 +399,15 @@ class HomeKitRuntime:
                     if self._stopping.is_set():
                         break
                     self.state = "ready"
+                    ready_since = clock()
                     if self._first_ready is not None and not self._first_ready.done():
                         self._first_ready.set_result(None)
                     assert self._process is not None
                     exit_code = await self._process.wait()
+                    # Five healthy minutes replenish the crash budget. Startup
+                    # and retirement time never count as service.
+                    if clock() - ready_since >= 300:
+                        consecutive = 0
                     if not self._stopping.is_set():
                         LOGGER.error("HomeKit adapter process exited exit_code=%s", exit_code)
                     self.reason = "adapter_exited"
@@ -396,10 +435,11 @@ class HomeKitRuntime:
                 if retirement_failed or self._stopping.is_set():
                     break
                 self.state = "degraded"
-                if self.restart_count >= self._max_restarts:
+                if consecutive >= self._max_restarts:
                     self.state = "failed"
                     break
-                delay = min(2**self.restart_count, 30)
+                delay = min(2**consecutive, 30)
+                consecutive += 1
                 self.restart_count += 1
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stopping.wait(), delay)
@@ -648,22 +688,42 @@ class HomeKitRuntime:
         ):
             self._run_notice_consumer()
 
+    def _admit_child(self, message):
+        lane = "cleanup" if _retirement(message) else "active"
+        limit = MAX_CHILD_CLEANUP if lane == "cleanup" else MAX_CHILD_REQUESTS
+        active = [item for task, item in self._child_tasks.items() if not task.done()]
+        if sum(item.lane == lane for item in active) >= limit:
+            raise HomeKitProtocolError("too many HomeKit adapter requests")
+        data = message["payload"]
+        child = _ChildRequest(lane, message["kind"], data.get("job_id"), data.get("scope"))
+        targets = {
+            "recording_stop": {"recording_open", "recording_next"},
+            "snapshot_cancel": {"snapshot_request"},
+        }.get(child.kind)
+        if targets:
+            # Match the full owner before releasing its ordinary request
+            # capacity. Cancellation still belongs to the broker. The old
+            # handler and its request ID remain owned until it actually exits.
+            retiring = sum(item.lane == "retiring" for item in active)
+            for item in active:
+                if (
+                    retiring < MAX_RETIRING_REQUESTS
+                    and item.lane == "active"
+                    and item.kind in targets
+                    and (item.job, item.scope) == (child.job, child.scope)
+                ):
+                    item.lane = "retiring"
+                    retiring += 1
+        return child
+
     def _start_child_task(self, message: dict[str, Any], operation: Awaitable[None]) -> None:
         request_id = message["request_id"]
         try:
-            if self._stopping.is_set() and message["kind"] not in {
-                "video_stop",
-                "lease_stop",
-                "snapshot_cancel",
-                "recording_stop",
-                "recording_transport",
-                "transfer_cancel",
-            }:
+            if self._stopping.is_set() and not _retirement(message):
                 raise HomeKitProtocolError("HomeKit adapter is stopping")
             if request_id in self._child_history or request_id in self._active_child_ids:
                 raise HomeKitProtocolError("duplicate HomeKit adapter request")
-            if len(self._child_tasks) >= MAX_CHILD_REQUESTS:
-                raise HomeKitProtocolError("too many HomeKit adapter requests")
+            child = self._admit_child(message)
             # Recent wire IDs catch duplicate delivery without eventually
             # exhausting a daemon through ordinary polling, renewals or audio.
             # Resource/actuator operation IDs retain their separate broker-owned
@@ -676,7 +736,7 @@ class HomeKitRuntime:
             if hasattr(operation, "close"):
                 operation.close()
             raise
-        self._child_tasks.add(task)
+        self._child_tasks[task] = child
         task.add_done_callback(
             lambda completed: self._child_done(completed, request_id, message["kind"])
         )
@@ -690,20 +750,14 @@ class HomeKitRuntime:
 
     async def _dispatch(self, message: dict[str, Any]) -> None:
         deadline = {
+            "control_request": CONTROL_SECONDS + REQUEST_SECONDS,
             "snapshot_request": SNAPSHOT_REQUEST_SECONDS,
             "recording_open": RECORDING_OPEN_SECONDS,
             "recording_next": RECORDING_PULL_SECONDS,
             "recording_stop": RECORDING_STOP_SECONDS,
         }.get(message["kind"], REQUEST_SECONDS)
         async with asyncio.timeout(deadline):
-            if self._stopping.is_set() and message["kind"] not in {
-                "video_stop",
-                "lease_stop",
-                "snapshot_cancel",
-                "recording_stop",
-                "recording_transport",
-                "transfer_cancel",
-            }:
+            if self._stopping.is_set() and not _retirement(message):
                 raise HomeKitProtocolError("HomeKit adapter is stopping")
             if message["kind"] not in REPLY_KINDS:
                 if self._on_notice is None:
@@ -714,7 +768,24 @@ class HomeKitRuntime:
                 return
             if self._on_request is None:
                 raise HomeKitProtocolError("unsupported HomeKit adapter request")
-            result = await self._on_request(message)
+            if message["kind"] == "control_request":
+                # The command clock starts before admission. A slow setter can
+                # have reached Ring, so never retry or treat its timeout as a
+                # dead adapter. Keep reply validation and transport separately
+                # bounded, including a failed write to the adapter.
+                try:
+                    async with asyncio.timeout(CONTROL_SECONDS):
+                        result = await self._on_request(message)
+                except TimeoutError:
+                    data = message["payload"]
+                    result = {
+                        "scope": data["scope"],
+                        "operation_id": data["operation_id"],
+                        "status": "unknown",
+                        "code": "timeout",
+                    }
+            else:
+                result = await self._on_request(message)
             if not isinstance(result, dict):
                 raise HomeKitProtocolError("invalid HomeKit request handler result")
             if set(result) == {"v", "kind", "boot_id", "request_id", "payload"}:
@@ -732,14 +803,14 @@ class HomeKitRuntime:
                 validate_reply(message, reply)
             await self._send_envelope(
                 reply,
-                retirement_reply=message["kind"] in {"video_stop", "lease_stop", "recording_stop"},
+                retirement_reply=_retirement(message),
             )
             if self._on_replied is not None:
                 await self._on_replied(message, reply)
 
     def _child_done(self, task: asyncio.Task, request_id: str, kind: str) -> None:
         self._active_child_ids.discard(request_id)
-        self._child_tasks.discard(task)
+        self._child_tasks.pop(task, None)
         self._cancelling_tasks.discard(task)
         if task.cancelled():
             return

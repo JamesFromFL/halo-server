@@ -7,6 +7,10 @@ const settings = (value: AccessoryAudio): AudioSettings => ({microphone_muted: v
 const equalSettings = (left: AudioSettings, right: AudioSettings): boolean =>
   left.microphone_muted === right.microphone_muted && left.speaker_muted === right.speaker_muted &&
   left.microphone_volume === right.microphone_volume && left.speaker_volume === right.speaker_volume;
+const changesAuthority = (left: AudioSettings, right: AudioSettings): boolean =>
+  left.microphone_muted !== right.microphone_muted || left.speaker_muted !== right.speaker_muted ||
+  (left.microphone_volume === 0) !== (right.microphone_volume === 0) ||
+  (left.speaker_volume === 0) !== (right.speaker_volume === 0);
 
 export interface AudioControlOptions {
   fence: () => Promise<void>;
@@ -85,7 +89,7 @@ export class AudioControls {
     if (value.microphone !== this.state.microphone || value.speaker !== this.state.speaker ||
       value.revision === this.state.revision && !equalSettings(value, this.state)) throw new ProtocolError("audio-settings-conflict");
     const changed = !equalSettings(value, this.state);
-    if (changed) this.startFence();
+    if (changesAuthority(value, this.state)) this.startFence();
     if (this.token && changed && !(this.inFlight && value.revision === this.inFlight.expected + 1 &&
         equalSettings(value, this.inFlight.next))) {
       // An independently changed durable row supersedes the entire pending
@@ -116,12 +120,12 @@ export class AudioControls {
     if (this.token) {
       // A newly revoking intent fences synchronously, even while the previous
       // durable state is being installed into aggregate camera policy.
-      if (!equalSettings(this.desired, this.state) && !this.blocked) this.startFence();
+      if (changesAuthority(this.desired, this.state) && !this.blocked) this.startFence();
       return this.pending!;
     }
     if (equalSettings(this.desired, this.state) && !this.blocked) return Promise.resolve();
     this.forcePersist = this.blocked;
-    this.startFence();
+    if (this.blocked || changesAuthority(this.desired, this.state)) this.startFence();
     const token = {}; this.token = token;
     let timer: NodeJS.Timeout | undefined;
     const deadline = new Promise<never>((_resolve, reject) => {
@@ -136,7 +140,9 @@ export class AudioControls {
       () => { if (this.owned === operation) this.owned = null; });
     const pending = Promise.race([operation, deadline, cancelled]).catch(error => {
       if (this.token === token) {
-        this.token = null; this.blocked = true; this.desired = settings(this.state);
+        // A rejected positive gain keeps the preceding durable gain in force.
+        // A permission transition stays fenced through policy synchronization.
+        this.token = null; this.blocked ||= this.stage === "policy-failed"; this.desired = settings(this.state);
       }
       this.report(error instanceof ProtocolError && error.code === "audio-settings-timeout" ? "timeout" :
         error instanceof ProtocolError && error.code === "audio-settings-retired" ? "retired" :

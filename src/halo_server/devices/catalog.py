@@ -24,11 +24,73 @@ class CatalogError(ValueError):
     """A discovery batch was rejected without changing the catalog."""
 
 
+class _ObservationView:
+    """Reuse a record's normalized fields until a freshness boundary is crossed."""
+
+    def __init__(self, record):
+        self.location_key = record.identity.location_key
+        self._window = None
+
+    def fields(self, record, now, max_age, stale):
+        if self._window is not None:
+            start, until, age, forced, fields = self._window
+            if start <= now <= until and age == max_age and forced == stale:
+                return fields
+        until = now + max_age
+        details = {}
+        for item in record.observations:
+            detail = item.as_dict(now=now, max_age=max_age, stale=stale)
+            details[item.name] = detail
+            if detail["status"] == "current":
+                until = min(until, item.observed_at + max_age)
+            elif item.observed_at is not None and item.observed_at > now:
+                # A clock correction can make future observations valid.
+                until = now
+        fields = (
+            details,
+            {name: value["value"] for name, value in details.items()},
+            any(value["status"] == "stale" for value in details.values()),
+        )
+        self._window = (now, until, max_age, stale, fields)
+        return fields
+
+
 @dataclass(frozen=True)
 class _Entry:
     record: DeviceRecord
     seen_at: float
+    source: DeviceRecord
+    view: _ObservationView
     present: bool = True
+
+    def reusable(self, source):
+        # Keep a separately validated copy. A forged change to an otherwise
+        # frozen provider object must still pass normal validation.
+        return (
+            self.source is source
+            and source == self.record
+            and source.supported is self.record.supported
+            and source.account_generation is self.record.account_generation
+            and source.provider_generation is self.record.provider_generation
+            and source.source_epoch is self.record.source_epoch
+            and all(
+                new.value is old.value and new.observed_at is old.observed_at
+                for new, old in zip(source.observations, self.record.observations, strict=True)
+            )
+        )
+
+
+def _bridge_metadata(record):
+    return (
+        record.identity,
+        record.family,
+        record.kind,
+        record.model,
+        record.capabilities,
+        record.capability_evidence,
+        record.supported,
+        record.source_health == "unavailable",
+    )
 
 
 class DeviceCatalog:
@@ -43,9 +105,14 @@ class DeviceCatalog:
         self.account_generation = account_generation
         self.provider_generation = provider_generation
         self.revision = 0
+        self.mapping_revision = 0
         self.complete = False
         self.observed_at: float | None = None
         self._entries: dict[str, _Entry] = {}
+
+    @property
+    def size(self):
+        return len(self._entries)
 
     def apply(
         self,
@@ -84,17 +151,31 @@ class DeviceCatalog:
             or len(set(source_keys)) != len(source_keys)
         ):
             raise CatalogError("invalid discovery source scope")
-        validated: dict[str, DeviceRecord] = {}
-        for record in records:
-            if not isinstance(record, DeviceRecord):
+        validated: dict[str, _Entry] = {}
+        previous = {id(entry.source): (key, entry) for key, entry in self._entries.items()}
+        mapping_changed = False
+        for source in records:
+            if not isinstance(source, DeviceRecord):
                 raise CatalogError("invalid device record")
-            # Reconstruct nested immutable DTOs to reject forged frozen instances.
             try:
-                identity = DeviceIdentity(**vars(record.identity))
-                observations = tuple(
-                    DeviceObservation(**vars(item)) for item in record.observations
-                )
-                record = replace(record, identity=identity, observations=observations)
+                cached = previous.get(id(source))
+                if cached and cached[1].reusable(source):
+                    key, old = cached
+                    record, view = old.record, old.view
+                    mapping_changed |= not old.present
+                else:
+                    identity = DeviceIdentity(**vars(source.identity))
+                    observations = tuple(
+                        DeviceObservation(**vars(item)) for item in source.observations
+                    )
+                    record = replace(source, identity=identity, observations=observations)
+                    key, view = record.key, _ObservationView(record)
+                    old = self._entries.get(key)
+                    mapping_changed |= (
+                        old is None
+                        or not old.present
+                        or _bridge_metadata(old.record) != _bridge_metadata(record)
+                    )
             except (TypeError, ValueError, AttributeError) as exc:
                 raise CatalogError("invalid device record") from exc
             if (
@@ -103,11 +184,11 @@ class DeviceCatalog:
                 or record.provider_generation != self.provider_generation
             ):
                 raise CatalogError("device inventory scope changed")
-            if record.key in validated:
+            if key in validated:
                 raise CatalogError("duplicate device identity")
             if source_keys is not None and record.identity.source_key not in source_keys:
                 raise CatalogError("device outside discovery source scope")
-            validated[record.key] = record
+            validated[key] = _Entry(record, observed_at, source, view)
         if len(set(self._entries).union(validated)) > MAX_DEVICES:
             raise CatalogError("device catalog capacity reached")
         entries = dict(self._entries)
@@ -116,14 +197,58 @@ class DeviceCatalog:
                 if key not in validated and (
                     source_keys is None or entry.record.identity.source_key in source_keys
                 ):
+                    mapping_changed |= entry.present
                     entries[key] = replace(entry, present=False)
-        for key, record in validated.items():
-            entries[key] = _Entry(record, observed_at)
+        entries.update(validated)
         self._entries = entries
+        if mapping_changed:
+            self.mapping_revision += 1
         self.revision = revision
         # Scoped discovery cannot establish whole-account completeness.
         self.complete = complete if source_keys is None else False
         self.observed_at = observed_at
+
+    def contains(self, device_id: str) -> bool:
+        return device_id in self._entries
+
+    def absent_ids(self) -> frozenset[str]:
+        """Absence requires explicit reconciliation. Stale or offline is insufficient."""
+        return frozenset(key for key, entry in self._entries.items() if not entry.present)
+
+    def reclaim_absent(self, keys: frozenset[str]) -> None:
+        if not keys <= self.absent_ids():
+            raise CatalogError("device catalog changed")
+        for key in keys:
+            del self._entries[key]
+        # Keep the upstream revision unchanged so the next batch remains admissible.
+
+    def source_epoch(self, device_id: str) -> int | None:
+        """Connection identity for pending notifications, never a freshness receipt."""
+        entry = self._entries.get(device_id)
+        return entry.record.source_epoch if entry and entry.present else None
+
+    def bridge_row(self, key, *, now, max_age, fields):
+        """Project one selected accessory without materializing the owner inventory."""
+        if not valid_timestamp(now) or not valid_timestamp(max_age) or max_age == 0:
+            raise CatalogError("invalid catalog freshness clock")
+        entry = self._entries.get(key)
+        if entry is None or not entry.present:
+            return {}
+        record = entry.record
+        health = record.source_health if 0 <= now - entry.seen_at <= max_age else "stale"
+        details = {}
+        if health == "online":
+            values, _, _ = entry.view.fields(record, now, max_age, False)
+            details = {name: values[name].copy() for name in fields if name in values}
+        return {
+            "id": key,
+            "name": record.name,
+            "kind": record.kind,
+            "model": record.model,
+            "location_id": entry.view.location_key,
+            "source_health": health,
+            "observation_details": details,
+        }
 
     def records(self, *, present_only: bool = False) -> tuple[DeviceRecord, ...]:
         """Validated identity metadata for durable enrollment, never live state.
@@ -137,11 +262,19 @@ class DeviceCatalog:
             if not present_only or entry.present
         )
 
-    def snapshot(self, *, now: float, max_age: float = 300.0) -> dict[str, Any]:
+    def snapshot(
+        self, *, now: float, max_age: float = 300.0, offset: int = 0, limit: int | None = None
+    ) -> dict[str, Any]:
         if not valid_timestamp(now) or not valid_timestamp(max_age) or max_age == 0:
             raise CatalogError("invalid catalog freshness clock")
+        if not valid_generation(offset, zero=True) or (
+            limit is not None and not valid_generation(limit, zero=True)
+        ):
+            raise CatalogError("invalid catalog page")
         rows = []
-        for key, entry in sorted(self._entries.items()):
+        keys = sorted(self._entries)
+        for key in keys[offset : None if limit is None else offset + limit]:
+            entry = self._entries[key]
             record = entry.record
             expired = now < entry.seen_at or now - entry.seen_at > max_age
             stale = (
@@ -154,11 +287,8 @@ class DeviceCatalog:
                     "unavailable",
                 }
             )
-            details = {
-                item.name: item.as_dict(now=now, max_age=max_age, stale=stale)
-                for item in record.observations
-            }
-            stale = stale or any(value["status"] == "stale" for value in details.values())
+            details, observed, stale_field = entry.view.fields(record, now, max_age, stale)
+            stale = stale or stale_field
             available = None
             if not entry.present or record.source_health in {"offline", "unavailable"}:
                 available = False
@@ -177,12 +307,12 @@ class DeviceCatalog:
                     "family": record.family,
                     "kind": record.kind,
                     "model": record.model,
-                    "location_id": record.identity.location_key,
+                    "location_id": entry.view.location_key,
                     "location_name": record.location_name,
                     "capabilities": list(record.capabilities),
                     "capability_evidence": list(record.capability_evidence),
-                    "observed": {name: value["value"] for name, value in details.items()},
-                    "observation_details": details,
+                    "observed": observed.copy(),
+                    "observation_details": {name: value.copy() for name, value in details.items()},
                     "available": available,
                     "stale": stale,
                     "observed_at": entry.seen_at,

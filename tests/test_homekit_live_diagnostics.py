@@ -34,6 +34,8 @@ async def test_start_first_complete_frame_and_stop_are_logged_once_without_ident
         assert "bitrate_kbps=300 mtu=1200" in trace[0]
         assert "HomeKit live first_frame mode=copy keyframe=True" in trace[1]
         assert "stage=stop reason=stop_request" in trace[2] and "first_frame=True" in trace[2]
+        trace_id = manager.diagnostics()["recent"][0]["trace_id"]
+        assert len(trace_id) == 12 and all(f"trace_id={trace_id}" in line for line in trace)
         for private in (
             KEY.hex(),
             SALT.hex(),
@@ -73,6 +75,7 @@ async def test_automatic_failure_keeps_original_outcome_but_only_logs_exception_
         assert len(trace) == 1
         assert "stage=video_send reason=media_failed" in trace[0]
         assert "error_class=ConnectionRefusedError" in trace[0] and "errno=111" in trace[0]
+        assert "error_code=transport" in trace[0]
         assert "video_packets=0 video_octets=0" in trace[0]
         assert all(
             value not in trace[0] for value in (secret, KEY.hex(), "192.0.2.44", "injected log")

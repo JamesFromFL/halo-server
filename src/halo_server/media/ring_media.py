@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fractions
-import functools
 import logging
 import math
 import queue
@@ -30,6 +29,7 @@ from importlib import metadata as importlib_metadata
 from aiortc.mediastreams import AudioStreamTrack, MediaStreamError
 from av import AudioFrame
 
+from halo_server.media import aiortc_compat as rtc
 from halo_server.media.buffer import h264_nal_types
 from halo_server.media.diagnostic_ingress import ScopedDiagnosticTrace, trace_frame
 from halo_server.media.keyframes import SourceKeyframes
@@ -38,17 +38,10 @@ from halo_server.media.ring_speaker import (
     activate_ring_camera_speaker,
 )
 from halo_server.media.ring_stream_options import RingStreamOptions, RingStreamOptionsError
+from halo_server.ring import webrtc
+from halo_server.sdk_contracts import RING_VERSION
 
 _log = logging.getLogger(__name__)
-
-_ENCODED_FRAME_AIORTC_VERSIONS = frozenset({"1.15.0"})
-_RING_DOORBELL_WEBRTC_CLOSE_VERSIONS = frozenset({"0.9.14"})
-_DECODER_QUEUE_ATTRIBUTE = "_RTCRtpReceiver__decoder_queue"
-_DECODER_THREAD_ATTRIBUTE = "_RTCRtpReceiver__decoder_thread"
-_ACTIVE_SSRC_ATTRIBUTE = "_RTCRtpReceiver__active_ssrc"
-_RTX_SSRC_ATTRIBUTE = "_RTCRtpReceiver__rtx_ssrc"
-_TIMESTAMP_MAPPER_ATTRIBUTE = "_RTCRtpReceiver__timestamp_mapper"
-_REMOTE_STREAMS_ATTRIBUTE = "_RTCRtpReceiver__remote_streams"
 
 
 def _diagnostic_notify(callback, *args):
@@ -165,7 +158,7 @@ async def observe_receiver_statistics(
         except BaseException:
             pass
         if not stop.is_set() and not terminal.is_set():
-            assembler = getattr(video_receiver, "_RTCRtpReceiver__jitter_buffer", None)
+            assembler = getattr(video_receiver, rtc.JITTER, None)
             assembly_snapshot = getattr(assembler, "snapshot", None)
             if callable(assembly_snapshot):
                 if snapshot is None:
@@ -283,32 +276,15 @@ def install_source_clock_observer(
     origin for each receiver. Raw SR values must never be relabelled as that
     domain. The returned hook maps only an actual, recent, known-source report.
     """
-    import aiortc
-    from aiortc.rtcrtpreceiver import TimestampMapper
     from aiortc.rtp import RtcpSrPacket
 
-    original = getattr(receiver, "_handle_rtcp_packet", None)
-    code = getattr(getattr(type(receiver), "_handle_rtcp_packet", None), "__code__", None)
-    mapper = getattr(receiver, _TIMESTAMP_MAPPER_ATTRIBUTE, None)
-    streams = getattr(receiver, _REMOTE_STREAMS_ATTRIBUTE, None)
-    active = getattr(receiver, _ACTIVE_SSRC_ATTRIBUTE, None)
-    rtx = getattr(receiver, _RTX_SSRC_ATTRIBUTE, None)
-    if (
-        str(getattr(aiortc, "__version__", "")) not in _ENCODED_FRAME_AIORTC_VERSIONS
-        or kind not in _ENCODED_MIME_TYPES
-        or not callable(original)
-        or not {"RtcpSrPacket", "sender_info", "ntp_timestamp"}.issubset(
-            set(getattr(code, "co_names", ()))
-        )
-        or type(mapper) is not TimestampMapper
-        or not hasattr(mapper, "_origin")
-        or not hasattr(mapper, "_last")
-        or not isinstance(streams, dict)
-        or not isinstance(active, dict)
-        or not isinstance(rtx, dict)
-        or "_handle_rtcp_packet" in receiver.__dict__
-    ):
+    if kind not in _ENCODED_MIME_TYPES or not rtc.clock_supported(receiver, kind):
         raise EncodedFrameAdapterError("Source clock observer contract changed")
+    original = receiver._handle_rtcp_packet
+    mapper = getattr(receiver, rtc.MAPPER)
+    streams = getattr(receiver, rtc.REMOTE)
+    active = getattr(receiver, rtc.ACTIVE)
+    rtx = getattr(receiver, rtc.RTX)
     latest = None
     published = False
 
@@ -387,45 +363,7 @@ def patch_ring_doorbell_webrtc_close() -> bool:
         _log.debug("Could not apply ring-doorbell WebRTC close patch: package not installed")
         return False
 
-    if version not in _RING_DOORBELL_WEBRTC_CLOSE_VERSIONS:
-        _log.debug(
-            "Skipping ring-doorbell WebRTC close patch for unvalidated version %s",
-            version,
-        )
-        return False
-
-    from ring_doorbell.webrtcstream import RingWebRtcStream
-
-    if getattr(RingWebRtcStream, "_halo_reader_self_await_patch_applied", False):
-        return True
-
-    original_close = RingWebRtcStream._close
-    code = getattr(original_close, "__code__", None)
-    names = set(getattr(code, "co_names", ()))
-    varnames = tuple(getattr(code, "co_varnames", ()))
-    required_names = {"_on_close_callback", "done", "read_task", "websocket"}
-    if (
-        code is None
-        or not required_names.issubset(names)
-        or varnames[:2] != ("self", "closed_by_self")
-    ):
-        _log.warning(
-            "ring-doorbell %s WebRTC close contract changed; "
-            "natural stream renewal cleanup is unpatched",
-            version,
-        )
-        return False
-
-    @functools.wraps(original_close)
-    async def _close_without_self_await(self, *, closed_by_self: bool) -> None:
-        if getattr(self, "read_task", None) is asyncio.current_task():
-            self.read_task = None
-        await original_close(self, closed_by_self=closed_by_self)
-
-    RingWebRtcStream._close = _close_without_self_await
-    RingWebRtcStream._halo_reader_self_await_patch_applied = True
-    _log.debug("Applied ring-doorbell WebRTC reader self-await patch")
-    return True
+    return webrtc.patch_close(version)
 
 
 class _EncodedFrameQueue(queue.Queue):
@@ -523,25 +461,20 @@ def install_encoded_frame_adapter(
     import aiortc
 
     version = str(getattr(aiortc, "__version__", "unknown"))
-    if version not in _ENCODED_FRAME_AIORTC_VERSIONS:
+    if not rtc.supported():
         raise EncodedFrameAdapterError(
             f"aiortc {version} is not validated for encoded H.264/Opus access"
         )
     if kind not in _ENCODED_MIME_TYPES:
         raise EncodedFrameAdapterError(f"unsupported encoded receiver kind: {kind}")
-    if not hasattr(receiver, _DECODER_QUEUE_ATTRIBUTE) or not hasattr(
-        receiver, _DECODER_THREAD_ATTRIBUTE
-    ):
+    if not hasattr(receiver, rtc.DECODER_QUEUE) or not hasattr(receiver, rtc.DECODER_THREAD):
         raise EncodedFrameAdapterError("aiortc receiver no longer exposes the validated queue")
-    packet_handler = getattr(type(receiver), "_handle_rtp_packet", None)
-    code = getattr(packet_handler, "__code__", None)
-    names = set(getattr(code, "co_names", ()))
-    if _DECODER_QUEUE_ATTRIBUTE not in names or "put" not in names:
+    if not rtc.rtp_supported(receiver, kind):
         raise EncodedFrameAdapterError("aiortc encoded-frame delivery contract changed")
-    if getattr(receiver, _DECODER_THREAD_ATTRIBUTE) is not None:
+    if getattr(receiver, rtc.DECODER_THREAD) is not None:
         raise EncodedFrameAdapterError("encoded adapter must be installed before decoding starts")
 
-    current_queue = getattr(receiver, _DECODER_QUEUE_ATTRIBUTE)
+    current_queue = getattr(receiver, rtc.DECODER_QUEUE)
     if not isinstance(current_queue, queue.Queue) or isinstance(current_queue, _EncodedFrameQueue):
         raise EncodedFrameAdapterError("aiortc receiver decoder queue contract changed")
 
@@ -555,7 +488,7 @@ def install_encoded_frame_adapter(
         diagnostic_trace=diagnostic_trace,
         opus_release=opus_release,
     )
-    setattr(receiver, _DECODER_QUEUE_ATTRIBUTE, adapter)
+    setattr(receiver, rtc.DECODER_QUEUE, adapter)
     return adapter
 
 
@@ -606,7 +539,7 @@ async def request_startup_keyframes(
 def patch_aiortc_h264() -> bool:
     """Monkey-patch aiortc for H264 and RTP receiver compatibility with Ring cameras.
 
-    Three patches are applied at module import time so they take effect before
+    Four patches are applied at module import time so they take effect before
     any RTCPeerConnection or H264Decoder is created.
 
     Patch 1 — bounded H.264 video assembly
@@ -639,6 +572,8 @@ def patch_aiortc_h264() -> bool:
         are not actionable in the terminal. We keep the failure count in debug
         logging instead of flooding stderr.
     """
+    if not rtc.supported():
+        return False
     try:
         import av
         from aiortc.codecs import CODECS
@@ -656,7 +591,7 @@ def patch_aiortc_h264() -> bool:
             def _patched_receiver_init(self, kind: str, transport) -> None:
                 _orig_receiver_init(self, kind, transport)
                 if kind == "video":
-                    self._RTCRtpReceiver__jitter_buffer = VideoJitterBuffer(self)
+                    setattr(self, rtc.JITTER, VideoJitterBuffer(self))
 
             RTCRtpReceiver.__init__ = _patched_receiver_init
             RTCRtpReceiver._halo_jitter_buffer_patch_applied = True
@@ -754,12 +689,13 @@ def validate_media_compatibility() -> None:
     from aiortc.codecs import CODECS
     from aiortc.codecs.h264 import H264Decoder
     from aiortc.rtcrtpreceiver import RTCRtpReceiver
-    from ring_doorbell.webrtcstream import RingWebRtcStream
 
     errors: list[str] = []
     aiortc_version = str(getattr(aiortc, "__version__", "unknown"))
-    if aiortc_version not in _ENCODED_FRAME_AIORTC_VERSIONS:
+    if not rtc.supported():
         errors.append(f"aiortc {aiortc_version} is not validated")
+    if not rtc.connect_supported():
+        errors.append("aiortc connection task contract changed")
     if not getattr(RTCRtpReceiver, "_halo_jitter_buffer_patch_applied", False):
         errors.append("aiortc video jitter-buffer patch is missing")
     if not getattr(H264Decoder, "_halo_output_corrupt_patch_applied", False):
@@ -788,9 +724,11 @@ def validate_media_compatibility() -> None:
         ring_version = importlib_metadata.version("ring-doorbell")
     except importlib_metadata.PackageNotFoundError:
         ring_version = "missing"
-    if ring_version not in _RING_DOORBELL_WEBRTC_CLOSE_VERSIONS:
+    if ring_version != RING_VERSION:
         errors.append(f"ring-doorbell {ring_version} is not validated")
-    if not getattr(RingWebRtcStream, "_halo_reader_self_await_patch_applied", False):
+    if not webrtc.activation_supported(ring_version):
+        errors.append("ring-doorbell activation contract changed")
+    if not webrtc.close_patched():
         errors.append("ring-doorbell WebRTC close patch is missing")
 
     if errors:
@@ -814,23 +752,6 @@ class _QueuedMicrophoneFrame:
     queued_at: float
     generation: int | None
     admission: Callable[[], bool] | None
-
-
-def retain_aiortc_connect_tasks(peer_connection, retain) -> None:
-    """Retain aiortc's untracked private connection task for one peer."""
-    for task in asyncio.all_tasks():
-        if task.done():
-            continue
-        coro = task.get_coro()
-        frame = getattr(coro, "cr_frame", None)
-        code = getattr(coro, "cr_code", None)
-        if (
-            frame is not None
-            and code is not None
-            and code.co_name == "__connect"
-            and frame.f_locals.get("self") is peer_connection
-        ):
-            retain(task, "aiortc connection")
 
 
 def audio_frame_to_s16le_interleaved(frame) -> tuple[bytes, int, int, int]:
@@ -1704,8 +1625,6 @@ class RingStreamReceiver:
                     _diagnostic_value(exc),
                 )
                 terminal.set()
-            finally:
-                retain_aiortc_connect_tasks(pc, retain)
 
         async def on_cand(cand) -> None:
             try:
@@ -1776,6 +1695,7 @@ class RingStreamReceiver:
                 pc = RTCPeerConnection(
                     RTCConfiguration(iceServers=[RTCIceServer(urls=self._device.get_ice_servers())])
                 )
+                rtc.install_connect_owner(pc, retain)
                 video_transceiver = pc.addTransceiver("video", direction="recvonly")
                 mic_track = MicrophoneTrack(self._microphone_source)
                 audio_transceiver = pc.addTransceiver(mic_track, direction="sendrecv")
@@ -1932,7 +1852,6 @@ class RingStreamReceiver:
                     session_reference,
                     summarize_sdp_codecs(pc.localDescription.sdp),
                 )
-                retain_aiortc_connect_tasks(pc, retain)
                 signaling = asyncio.create_task(submit_offer())
                 try:
                     async with asyncio.timeout(WEBRTC_SIGNALING_TIMEOUT):

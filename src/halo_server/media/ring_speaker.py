@@ -7,7 +7,10 @@ import json
 from functools import cache
 from importlib import metadata as importlib_metadata
 
-RING_DOORBELL_SPEAKER_VERSIONS = frozenset({"0.9.14"})
+from halo_server.ring import webrtc
+from halo_server.sdk_contracts import RING_VERSION
+
+RING_DOORBELL_SPEAKER_VERSIONS = frozenset({RING_VERSION})
 VALIDATED_INTERCOM_VIDEO_KINDS = frozenset({"stickup_cam_mini_v3"})
 DEFAULT_SPEAKER_TIMEOUT = 5.0
 _SESSION_POLL_SECONDS = 0.01
@@ -60,15 +63,14 @@ async def activate_ring_camera_speaker(
             f"ring-doorbell {version} is not validated for camera speaker control"
         )
 
-    streams = getattr(device, "_webrtc_streams", None)
+    streams = webrtc.stream_registry(device)
     if not isinstance(streams, dict):
         raise RingSpeakerControlError("Ring camera WebRTC stream registry is unavailable")
     stream = streams.get(halo_session_id)
     if stream is None:
         raise RingSpeakerControlError("Ring camera WebRTC stream is unavailable")
 
-    offered = getattr(stream, "_offered_event", None)
-    answered = getattr(stream, "_sdp_answer_event", None)
+    offered, answered = webrtc.activation_events(stream)
     get_session_message = getattr(stream, "get_session_message", None)
     if (
         offered is None

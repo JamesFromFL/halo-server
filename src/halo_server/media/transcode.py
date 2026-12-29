@@ -357,6 +357,10 @@ class AccessUnitAdapter:
         return self._mode
 
     @property
+    def waiting_for_keyframe(self):
+        return self._waiting_idr and self._mode != "adapt"
+
+    @property
     def source_format(self):
         return self._source
 
@@ -613,6 +617,7 @@ class AccessUnitAdapter:
                     ),
                 )
             if self._mode != "adapt" and not keyframe:
+                self._adapt_requested = True
                 self._waiting_idr = True
                 return ()
             self._mode = "adapt"

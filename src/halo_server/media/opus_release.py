@@ -11,6 +11,7 @@ import time
 
 from aiortc.jitterbuffer import MAX_MISORDER, JitterBuffer, JitterFrame
 
+from halo_server.media import aiortc_compat as rtc
 from halo_server.media.opus import OpusError, parse_opus
 
 
@@ -31,7 +32,7 @@ class CompleteOpusBuffer(JitterBuffer):
             self._origin = None
             self._started = False
             self._payload_type = packet.payload_type
-        codec = self._receiver._RTCRtpReceiver__codecs.get(packet.payload_type)
+        codec = getattr(self._receiver, rtc.CODECS).get(packet.payload_type)
         self._opus = codec is not None and codec.mimeType.lower() == "audio/opus"
         if self._opus:
             try:
@@ -92,7 +93,7 @@ class CompleteOpusBuffer(JitterBuffer):
         """At most three extra packets: four source packets per receiver call."""
         if codec.mimeType.lower() != "audio/opus":
             return
-        mapper = self._receiver._RTCRtpReceiver__timestamp_mapper
+        mapper = getattr(self._receiver, rtc.MAPPER)
         for _ in range(3):
             frame = self.take()
             if frame is None:
@@ -102,11 +103,9 @@ class CompleteOpusBuffer(JitterBuffer):
 
 
 def install_complete_opus_buffer(receiver, *, clock=time.monotonic):
-    import aiortc
-
-    original = receiver._RTCRtpReceiver__jitter_buffer
+    original = getattr(receiver, rtc.JITTER, None)
     if (
-        aiortc.__version__ != "1.15.0"
+        not rtc.supported()
         or type(original) is not JitterBuffer
         or original.capacity != 16
         or original._prefetch != 4
@@ -114,5 +113,5 @@ def install_complete_opus_buffer(receiver, *, clock=time.monotonic):
     ):
         raise RuntimeError("Complete Opus release requires the unused pinned audio receiver")
     buffer = CompleteOpusBuffer(receiver, clock=clock)
-    receiver._RTCRtpReceiver__jitter_buffer = buffer
+    setattr(receiver, rtc.JITTER, buffer)
     return buffer

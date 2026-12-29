@@ -87,7 +87,7 @@ function snapshot() {
   return {
     schema: 1,
     cursor: String(Date.now()),
-    web: { boot_id: 'web-fixture', observed_at: now },
+    web: { observation_age_seconds: 0, boot_id: 'web-fixture', observed_at: now },
     daemon: { available, stale: !available, observed_at: available ? now : null, error: null },
     state: !available
       ? null

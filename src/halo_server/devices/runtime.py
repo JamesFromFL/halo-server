@@ -26,6 +26,7 @@ from halo_server.devices.ipc import (
 from halo_server.homekit.storage_owner import PairingDirectoryOwner
 from halo_server.homekit.text import literal_text
 from halo_server.media.manager import settle_owned
+from halo_server.operation_history import SeenIds
 from halo_server.release_guard import inherited_guard_environment, inherited_guard_fds
 
 MAX_PENDING_REQUESTS = 8
@@ -117,7 +118,7 @@ class DeviceBridgeRuntime:
         self._publication = None
         self._command_epochs = {}
         self._command_tasks: dict[str, asyncio.Task] = {}
-        self._command_seen: set[str] = set()
+        self._command_seen = SeenIds(MAX_COMMAND_HISTORY)
         self._command_devices: set[str] = set()
         self._supervisor: asyncio.Task | None = None
         self._first_ready: asyncio.Future | None = None
@@ -288,6 +289,8 @@ class DeviceBridgeRuntime:
                 future.cancel()
 
     async def _run(self):
+        consecutive = 0
+        clock = asyncio.get_running_loop().time
         try:
             while not self._stopping.is_set():
                 self.state, self.reason = "starting", None
@@ -298,10 +301,15 @@ class DeviceBridgeRuntime:
                     if self._stopping.is_set():
                         break
                     self.state = "ready"
+                    ready_since = clock()
                     if self._first_ready is not None and not self._first_ready.done():
                         self._first_ready.set_result(None)
                     assert self._process is not None
                     await self._process.wait()
+                    # Five healthy minutes replenish the crash budget. Startup
+                    # and retirement time never count as service.
+                    if clock() - ready_since >= 300:
+                        consecutive = 0
                     self.reason = "device_adapter_exited"
                 except _ArtifactsUnavailable:
                     self.reason = "device_adapter_artifacts_unavailable"
@@ -316,15 +324,12 @@ class DeviceBridgeRuntime:
                         retirement_failed = True
                 if self._stopping.is_set():
                     break
-                if (
-                    artifacts_missing
-                    or retirement_failed
-                    or self.restart_count >= self._max_restarts
-                ):
+                if artifacts_missing or retirement_failed or consecutive >= self._max_restarts:
                     self.state = "failed"
                     break
                 self.state = "degraded"
-                delay = min(2**self.restart_count, 30)
+                delay = min(2**consecutive, 30)
+                consecutive += 1
                 self.restart_count += 1
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stopping.wait(), delay)
@@ -564,7 +569,6 @@ class DeviceBridgeRuntime:
             not self._handshake_complete
             or request_id in self._command_seen
             or request_id in self._pending
-            or len(self._command_seen) >= MAX_COMMAND_HISTORY
         ):
             raise DeviceBridgeProtocolError("Duplicate or unowned device command")
         self._command_seen.add(request_id)

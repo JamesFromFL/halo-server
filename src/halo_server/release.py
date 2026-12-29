@@ -19,7 +19,7 @@ from pathlib import Path
 
 MANIFEST_VERSION = 1
 LAUNCHER_VERSION = 1
-READER_VERSION = 17
+READER_VERSION = 19
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_FILES = 16384
 MAX_RELEASE_BYTES = 2 * 1024 * 1024 * 1024
@@ -127,7 +127,8 @@ def _open_directory(path: Path, *, immutable=False):
         raise
 
 
-def _read_at(directory, name, *, limit, mode=None, host=False):
+def _read_at(directory, name, *, limit, mode=None, host=False, digest_only=False):
+    """Read a bounded metadata file or stream a digest without retaining payload bytes."""
     descriptor = os.open(
         name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory
     )
@@ -143,29 +144,37 @@ def _read_at(directory, name, *, limit, mode=None, host=False):
             and stat.S_IMODE(before.st_mode) != mode
         ):
             raise ReleaseError("unsafe_file")
-        chunks, remaining = [], limit + 1
-        while remaining:
-            body = os.read(descriptor, min(remaining, 1024 * 1024))
+        digest = hashlib.sha256() if digest_only else None
+        chunks = []
+        size = 0
+        while size <= limit:
+            body = os.read(descriptor, min(limit + 1 - size, 1024 * 1024))
             if not body:
                 break
-            chunks.append(body)
-            remaining -= len(body)
+            if digest is None:
+                chunks.append(body)
+            else:
+                digest.update(body)
+            size += len(body)
         after = os.fstat(descriptor)
-        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_ctime_ns,
+        if (
+            before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+            or before.st_mode != after.st_mode
+            or before.st_uid != after.st_uid
+            or before.st_nlink != after.st_nlink
+            or not os.path.samestat(before, os.stat(name, dir_fd=directory, follow_symlinks=False))
         ):
             raise ReleaseError("changed_file")
-        body = b"".join(chunks)
-        if len(body) > limit or len(body) != before.st_size:
+        if size > limit or size != before.st_size:
             raise ReleaseError("file_limit")
-        return body, before
+        return (digest.hexdigest() if digest is not None else b"".join(chunks)), before
     finally:
         os.close(descriptor)
 
 
-def _read_relative(root_fd, path, *, limit, mode=None):
+def _read_relative(root_fd, path, *, limit, mode=None, digest_only=False):
     parent = os.dup(root_fd)
     try:
         for part in path.parts[:-1]:
@@ -177,7 +186,7 @@ def _read_relative(root_fd, path, *, limit, mode=None):
             info = os.fstat(parent)
             if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o555:
                 raise ReleaseError("unsafe_release")
-        return _read_at(parent, path.name, limit=limit, mode=mode)
+        return _read_at(parent, path.name, limit=limit, mode=mode, digest_only=digest_only)
     finally:
         os.close(parent)
 
@@ -288,10 +297,10 @@ def _verify_release(root, expected, minimum_reader):
             total += _number(record["size"], MAX_FILE_BYTES)
             if total > MAX_RELEASE_BYTES or record["mode"] not in {0o444, 0o555}:
                 raise ReleaseError("file_limit")
-            raw, info = _read_relative(directory, path, limit=record["size"], mode=record["mode"])
-            if info.st_size != record["size"] or hashlib.sha256(raw).hexdigest() != _hex(
-                record["sha256"]
-            ):
+            digest, info = _read_relative(
+                directory, path, limit=record["size"], mode=record["mode"], digest_only=True
+            )
+            if info.st_size != record["size"] or digest != _hex(record["sha256"]):
                 raise ReleaseError("file_mismatch")
             if str(path) == ENTRIES["node"] and record["mode"] != 0o555:
                 raise ReleaseError("node_not_executable")
@@ -341,10 +350,12 @@ def _verify_release(root, expected, minimum_reader):
             path = Path(record["path"])
             parent = _open_directory(path.parent)
             try:
-                raw, _ = _read_at(parent, path.name, limit=512 * 1024 * 1024, host=True)
+                digest, _ = _read_at(
+                    parent, path.name, limit=512 * 1024 * 1024, host=True, digest_only=True
+                )
             finally:
                 os.close(parent)
-            if hashlib.sha256(raw).hexdigest() != _hex(record["sha256"]):
+            if digest != _hex(record["sha256"]):
                 raise ReleaseError("host_file_mismatch")
         if Path(os.path.realpath(sys.executable)) != Path(interpreter["path"]):
             raise ReleaseError("interpreter_mismatch")
@@ -425,7 +436,8 @@ def read_protected_json(path: Path):
         raise ReleaseError("unsafe_selection") from error
 
 
-def selected_release(prefix: Path, state_directory: Path) -> VerifiedRelease:
+def installed_selection(prefix: Path, state_directory: Path):
+    """Read and validate the selected release references and the protected reader floor."""
     selection = read_protected_json(prefix / "selection.json")
     _keys(selection, {"version", "revision", "active", "previous"})
     if type(selection["version"]) is not int or selection["version"] != 1:
@@ -446,9 +458,16 @@ def selected_release(prefix: Path, state_directory: Path) -> VerifiedRelease:
     floor = _number(policy["minimum_reader"])
     if floor < 14:
         raise ReleaseError("invalid_reader_floor")
+    return selection, policy
+
+
+def selected_release(prefix: Path, state_directory: Path) -> VerifiedRelease:
+    selection, policy = installed_selection(prefix, state_directory)
     active = selection["active"]
     return verify_release(
-        prefix / "releases" / active["release_id"], active["manifest_sha256"], minimum_reader=floor
+        prefix / "releases" / active["release_id"],
+        active["manifest_sha256"],
+        minimum_reader=policy["minimum_reader"],
     )
 
 

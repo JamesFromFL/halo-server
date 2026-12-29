@@ -118,6 +118,7 @@ def test_each_distinct_fresh_trigger_offers_permission_once(tmp_path, kind, age,
     assert len(offers) == 2 * int(allowed)
     if allowed:
         camera_id, grant = offers[0]
+        assert grant["received_at"] == event.received_at
         assert (
             camera_id == "42" and grant["started_at"] < grant["expires"] <= event.received_at + 12
         )

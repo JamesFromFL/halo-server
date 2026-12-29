@@ -8,6 +8,8 @@ import time
 
 from aiortc.jitterbuffer import JitterBuffer
 
+from halo_server.media import aiortc_compat as rtc
+
 
 class ScopedDiagnosticTrace:
     """Fence retained callbacks without closing the shared capture owner."""
@@ -79,7 +81,7 @@ def trace_rtp(trace, kind, packet, receiver=None):
             "payload_bytes": len(packet.payload),
         }
         if receiver is not None:
-            codec = receiver._RTCRtpReceiver__codecs.get(packet.payload_type)
+            codec = getattr(receiver, rtc.CODECS).get(packet.payload_type)
             if codec is not None and codec.mimeType.lower() in {"audio/opus", "video/h264"}:
                 fields["codec"] = codec.mimeType.lower().split("/")[1]
         trace.event("source_rtp", kind, **fields)
@@ -135,7 +137,7 @@ def install_audio_jitter_trace(receiver, trace, *, clock=time.monotonic):
         return False
     from halo_server.media.opus_release import CompleteOpusBuffer
 
-    buffer = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
+    buffer = getattr(receiver, rtc.JITTER, None)
     if (
         type(buffer) not in {JitterBuffer, CompleteOpusBuffer}
         or buffer.capacity != 16

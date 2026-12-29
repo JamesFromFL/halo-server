@@ -31,7 +31,7 @@ spec = importlib.util.spec_from_file_location(
 wire = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = wire
 spec.loader.exec_module(wire)
-HEADER = struct.Struct("!cqI")
+HEADER = wire.AUDIO_WORKER_REQUEST
 MAX_RESPONSE = 16 * 12000
 
 
@@ -108,7 +108,7 @@ class Converter:
             if self.encoder.options:
                 raise ValueError("Unused fixed codec options")
 
-    def feed(self, payload, timestamp, *, flush=False):
+    def feed(self, payload, timestamp, *, gain, flush=False):
         if self.origin is None:
             self.origin = timestamp
         result = []
@@ -139,8 +139,8 @@ class Converter:
         while self.fifo.samples >= unit_samples:
             frame = self.fifo.read(unit_samples)
             data = bytes(frame.planes[0])[: unit_samples * 2]
-            if self.configuration.gain != 100:
-                data = apply_gain(data, self.configuration.gain)
+            if gain != 100:
+                data = apply_gain(data, gain)
             if self.mode == "decode":
                 if len(data) != 1920:
                     raise ValueError
@@ -212,10 +212,10 @@ def main():
     converter = Converter(json.loads(read_exact(size)))
     write(b"S")
     while True:
-        kind, timestamp, size = HEADER.unpack(read_exact(HEADER.size))
-        if kind not in {b"F", b"D"} or not 0 <= size <= wire.MAX_OPUS_PACKET:
+        kind, timestamp, size, gain = HEADER.unpack(read_exact(HEADER.size))
+        if kind not in {b"F", b"D"} or not 0 <= size <= wire.MAX_OPUS_PACKET or gain > 100:
             raise ValueError
-        result = converter.feed(read_exact(size), timestamp, flush=kind == b"D")
+        result = converter.feed(read_exact(size), timestamp, gain=gain, flush=kind == b"D")
         body = b"A" + bytes((len(result),))
         for pts, duration, payload in result:
             body += struct.pack("!qHI", pts, duration, len(payload)) + payload

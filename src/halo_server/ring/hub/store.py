@@ -134,9 +134,12 @@ _TYPE_CAPABILITIES = {
 @dataclass(slots=True)
 class _DeviceState:
     data: dict[str, Any]
+    motion: TriState
     revision: int
     epoch: int
     updated_at: float
+    normalized: AlarmDeviceSnapshot | None = None
+    asset_stale: bool = False
 
 
 @dataclass(slots=True)
@@ -698,6 +701,20 @@ def _lock_state(value: object) -> AlarmLockState:
     }.get(value, AlarmLockState.UNKNOWN)
 
 
+def _motion_reading(data, *, sensor, previous=TriState.UNKNOWN):
+    """Use one document for motion. An explicit conflict has no safe winner."""
+    has_status = "motionStatus" in data
+    status = _tri_from_status(
+        data.get("motionStatus"),
+        active={"faulted", "active", "motion"},
+        inactive={"clear", "inactive"},
+    )
+    if sensor and "faulted" in data:
+        fault = TriState.from_bool(data["faulted"])
+        return TriState.UNKNOWN if has_status and status is not fault else fault
+    return status if has_status else previous
+
+
 def _normalize_device(
     location_id: str,
     asset: _AssetState,
@@ -710,15 +727,7 @@ def _normalize_device(
     capabilities = _capabilities(data, raw_type)
     kind = _kind(data, capabilities)
     faulted = TriState.from_bool(data.get("faulted"))
-    motion = _tri_from_status(
-        data.get("motionStatus"),
-        active={"faulted", "active", "motion"},
-        inactive={"clear", "inactive"},
-    )
-    if kind is AlarmDeviceKind.KEYPAD:
-        motion = TriState.UNKNOWN
-    if motion is TriState.UNKNOWN and kind is AlarmDeviceKind.MOTION_SENSOR:
-        motion = faulted
+    motion = TriState.UNKNOWN if kind is AlarmDeviceKind.KEYPAD else state.motion
 
     battery_status = data.get("batteryStatus")
     battery_low = _tri_from_status(
@@ -1093,14 +1102,22 @@ class AlarmStateStore:
         for document in documents:
             data = _retained_device_patch(document)
             previous = asset.devices.get(document.zid)
+            motion = _motion_reading(
+                data,
+                sensor=_KIND_BY_TYPE.get(data.get("deviceType")) is AlarmDeviceKind.MOTION_SENSOR,
+            )
             unchanged = (
-                previous is not None and previous.data == data and not device_metadata_changed
+                previous is not None
+                and previous.data == data
+                and previous.motion is motion
+                and not device_metadata_changed
             )
             if unchanged:
                 replacement[document.zid] = previous
             else:
                 replacement[document.zid] = _DeviceState(
                     data=data,
+                    motion=motion,
                     revision=(previous.revision + 1 if previous else 1),
                     epoch=location.epoch,
                     updated_at=now,
@@ -1150,9 +1167,22 @@ class AlarmStateStore:
             previous = asset.devices.get(document.zid)
             merged = dict(previous.data) if previous else {}
             merged.update(patch)
-            if previous is None or previous.data != merged or previous.epoch != location.epoch:
+            motion = _motion_reading(
+                patch,
+                sensor=_KIND_BY_TYPE.get(merged.get("deviceType")) is AlarmDeviceKind.MOTION_SENSOR,
+                previous=previous.motion
+                if previous and previous.data.get("deviceType") == merged.get("deviceType")
+                else TriState.UNKNOWN,
+            )
+            if (
+                previous is None
+                or previous.data != merged
+                or previous.motion is not motion
+                or previous.epoch != location.epoch
+            ):
                 replacement[document.zid] = _DeviceState(
                     data=merged,
+                    motion=motion,
                     revision=(previous.revision + 1 if previous else 1),
                     epoch=location.epoch,
                     updated_at=now,
@@ -1352,10 +1382,21 @@ class AlarmStateStore:
 
     @staticmethod
     def _asset_snapshot(location_id: str, asset: _AssetState) -> AlarmAssetSnapshot:
-        devices = tuple(
-            _normalize_device(location_id, asset, zid, state)
-            for zid, state in sorted(asset.devices.items())
-        )
+        devices = []
+        for zid, state in sorted(asset.devices.items()):
+            # A data patch replaces _DeviceState. Hub connectivity and epoch
+            # changes can also alter the normalized view of unchanged sensors.
+            cached = state.normalized
+            if (
+                cached is None
+                or cached.revision != state.revision
+                or cached.epoch != state.epoch
+                or cached.asset_connection != asset.connection
+                or state.asset_stale != asset.stale
+            ):
+                state.normalized = _normalize_device(location_id, asset, zid, state)
+                state.asset_stale = asset.stale
+            devices.append(state.normalized)
         return AlarmAssetSnapshot(
             location_id=location_id,
             asset_id=asset.asset_id,
@@ -1369,7 +1410,7 @@ class AlarmStateStore:
             inventory_received_at=asset.inventory_received_at,
             inventory_monotonic=asset.inventory_monotonic,
             inventory_revision=asset.inventory_revision,
-            devices=devices,
+            devices=tuple(devices),
             revision=asset.revision,
             epoch=asset.epoch,
             updated_at=asset.updated_at,

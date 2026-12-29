@@ -129,9 +129,16 @@ async def test_new_generation_notice_cannot_acknowledge_old_completed_configurat
         bridge._audio_settings = replace(
             bridge._audio_settings, revision=bridge._audio_settings.revision + 1
         )
+        # A store-only edit no longer changes a camera's audio revision.
+        previous = bridge._config_generation
+        await bridge._configure()
+        assert bridge._config_generation == previous and bridge.status()["camera_ready"]
+        # Change the selected configuration itself and hold its acknowledgment.
+        bridge._registry = replace(bridge._registry, revision=bridge._registry.revision + 1)
+        message["payload"]["revision"] = bridge._registry.revision
         blocked = True
         changing = asyncio.create_task(bridge._configure())
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 2)
         message["payload"]["generation"] = bridge._config_generation
         await bridge._notice(message)
         assert bridge._config_signature is None

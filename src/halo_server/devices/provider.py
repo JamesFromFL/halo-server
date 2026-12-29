@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 
 from halo_server.devices.alarm_commands import AlarmCommands
 from halo_server.devices.chime_commands import ChimeCommands, chime_values
-from halo_server.devices.group_commands import GroupCommands
+from halo_server.devices.group_commands import REPORT_INTERVAL, GroupCommands
 from halo_server.devices.groups import (
     MAX_LOCATIONS as MAX_GROUP_LOCATIONS,
 )
@@ -58,6 +58,7 @@ _CAMERA_FAMILIES = frozenset({"doorbots", "authorized_doorbots", "stickup_cams"}
 _HUB_FAMILIES = frozenset({"base_stations", "beams_bridges"})
 _MAX_RECORDS = 1024
 _MAX_LOCATIONS = 128
+_CHIME_INTERVAL = 20.0
 _ALLOWED_ERRORS = frozenset(
     {
         "authentication-required",
@@ -168,6 +169,7 @@ class NoncameraProvider:
         )
         self._runtimes: dict[str, _LocationRuntime] = {}
         self._rest_records: tuple[DeviceRecord, ...] = ()
+        self._hub_records = {}
         self._records: tuple[DeviceRecord, ...] = ()
         self._retired_records: dict[str, DeviceRecord] = {}
         self._observation_times: dict[tuple[str, str, str], dict[str, float]] = {}
@@ -188,6 +190,7 @@ class NoncameraProvider:
         self._keypad_motion_tasks: set[asyncio.Task] = set()
         self._device_gateway = None
         self._chime_commands = ChimeCommands(self, timeout=command_timeout)
+        self._chime_locations = {}
         self._discovery_retry_at = 0.0
         self._discovery_sequence = 0
         self._command_timeout = command_timeout
@@ -196,6 +199,11 @@ class NoncameraProvider:
         self._group_wake = asyncio.Event()
         self._group_locations: dict[str, str] = {}
         self._group_ownership: dict[tuple[str, str, str], bool] = {}
+        self._group_camera_members = set()
+        self._lighting_unsubscribe = None
+        self._lighting_reports = set()
+        self._lighting_assets = {}
+        self._lighting_readback_task = None
         self._group_context_valid = False
         self._group_discovery_at = 0.0
         self._group_report_at = 0.0
@@ -213,14 +221,16 @@ class NoncameraProvider:
     def _update_group_context(self, devices=None, locations=None):
         # Authority must change synchronously, before any transport cleanup or
         # callback yields. A crossed group GET cannot restore an earlier owner.
+        cameras = set()
         try:
-            names, ownership = _group_context(devices, locations)
+            names, ownership = _group_context(devices, locations, camera_members=cameras)
             valid = self._rest_valid
         except (ValueError, TypeError):
             names, ownership, valid = {}, {}, False
         if names.keys() != self._group_locations.keys() or valid and not self._group_context_valid:
             self._group_discovery_at = 0.0
         self._group_locations, self._group_ownership = names, ownership
+        self._group_camera_members = cameras.intersection(ownership)
         self._group_context_valid = valid
         if self._groups is None:
             gateway = self._get_device_gateway()
@@ -229,9 +239,59 @@ class NoncameraProvider:
                 for method in ("read_light_groups", "read_light_group_report", "set_light_group")
             ):
                 self._groups = GroupCommands(self, gateway, timeout=self._command_timeout)
+                loop = asyncio.get_running_loop()
+                self._lighting_unsubscribe = self._lighting_reservation.observe_releases(
+                    lambda scope: loop.call_soon_threadsafe(self._lighting_changed, scope)
+                )
         if self._groups is not None:
             self._groups.update_ownership(ownership, locations=names, valid=valid)
         self._group_wake.set()
+
+    def _lighting_changed(self, scope):
+        """Coalesce overlapping readbacks without holding an actuator reservation."""
+        if not self._active() or not self._group_context_valid:
+            return
+        for key in self._groups.affected_reports(scope):
+            if len(self._lighting_reports) >= 4:
+                break
+            self._lighting_reports.add(key)
+        for location in self._store.snapshot.locations:
+            if scope is not None and ("group-write", location.location_id) not in scope.writes:
+                continue
+            runtime = self._runtimes.get(location.location_id)
+            if runtime is None or not self._valid_runtime(runtime, location.epoch):
+                continue
+            for asset in location.assets:
+                if len(self._lighting_assets) >= 4:
+                    break
+                if asset.kind == "beams_bridge_v1":
+                    self._lighting_assets[(location.location_id, asset.asset_id)] = (
+                        runtime,
+                        location.epoch,
+                    )
+        if (self._lighting_assets or self._lighting_reports) and (
+            self._lighting_readback_task is None or self._lighting_readback_task.done()
+        ):
+            self._lighting_readback_task = asyncio.create_task(
+                self._lighting_readback(), name="ring-lighting-readback"
+            )
+
+    async def _lighting_readback(self):
+        while self._active() and (self._lighting_assets or self._lighting_reports):
+            assets, self._lighting_assets = self._lighting_assets, {}
+            reports, self._lighting_reports = self._lighting_reports, set()
+            # Immediately withdraw crossed observations. Ordinary inventory
+            # polling remains the fallback when this bounded readback fails.
+            await self._publish()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(10):
+                    for (_, asset), (runtime, epoch) in assets.items():
+                        if self._valid_runtime(runtime, epoch) and runtime.transport.connected:
+                            with contextlib.suppress(AlarmTransportError):
+                                await runtime.transport.request_inventory(asset, epoch=epoch)
+                    for key in reports:
+                        await self._groups.refresh_affected(key)
+            await self._publish()
 
     async def _refresh_groups(self):
         if not self._active() or self._groups is None or not self._group_context_valid:
@@ -241,13 +301,13 @@ class NoncameraProvider:
             self._group_discovery_at = now + 300
             # Copies fence this poll's location and owner context from a later
             # REST receipt. The manager additionally checks its context token.
-            await self._groups.refresh(
-                dict(self._group_locations), dict(self._group_ownership), report_limit=4
-            )
-            self._group_report_at = self._monotonic() + 30
+            self._group_report_at = now + REPORT_INTERVAL
+            await self._groups.refresh(dict(self._group_locations), dict(self._group_ownership))
         elif now >= self._group_report_at:
-            self._group_report_at = now + 30
-            await self._groups.refresh_reports(limit=4)
+            self._group_report_at = now + REPORT_INTERVAL
+            await self._groups.refresh_reports()
+        else:
+            return
         await self._publish()
 
     async def _group_loop(self):
@@ -263,8 +323,13 @@ class NoncameraProvider:
                 if self._groups is not None:
                     self._groups.update_ownership({}, valid=False)
                 await self._publish()
+            delay = (
+                max(0.1, self._group_report_at - self._monotonic())
+                if self._groups is not None and self._group_context_valid
+                else REPORT_INTERVAL
+            )
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._group_wake.wait(), timeout=30)
+                await asyncio.wait_for(self._group_wake.wait(), timeout=delay)
 
     async def set_chime(
         self, device_id, action, value, *, expected_revision, expected_epoch, admission=None
@@ -287,6 +352,9 @@ class NoncameraProvider:
 
     def snapshot(self) -> tuple[DeviceRecord, ...]:
         return self._records
+
+    def group_polling(self):
+        return self._groups.polling_status() if self._groups is not None else None
 
     def status(self) -> dict:
         return {
@@ -354,16 +422,79 @@ class NoncameraProvider:
         )
 
     async def _discovery_loop(self):
+        next_inventory = 0.0
         while self._active():
-            await self.refresh()
-            interval = (
-                min(self._refresh_interval, 20)
-                if any(record.family == "chimes" for record in self._rest_records)
-                else self._refresh_interval
-            )
-            delay = max(interval, self._discovery_retry_at - self._monotonic())
+            now = self._monotonic()
+            if now >= next_inventory or not self._rest_valid:
+                next_inventory = now + self._refresh_interval
+                await self.refresh()
+            else:
+                await self._refresh_chimes()
+            wake = next_inventory
+            if any(record.family == "chimes" for record in self._rest_records):
+                wake = min(wake, now + _CHIME_INTERVAL)
+            delay = max(0.1, max(wake, self._discovery_retry_at) - self._monotonic())
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=delay)
+
+    def _discovery_backoff(self, exc):
+        retry = getattr(exc, "retry_after", None)
+        if type(retry) in (int, float) and math.isfinite(retry) and retry > 0:
+            self._discovery_retry_at = self._monotonic() + min(3600, retry)
+        elif getattr(exc, "code", None) == "rate-limited":
+            self._discovery_retry_at = self._monotonic() + 60
+
+    async def _refresh_chimes(self):
+        """Refresh Chime settings and ownership without another locations request.
+
+        Ring supplies ownership, connection and settings together on ring_devices.
+        Keep the short Chime clock separate from location and hub discovery.
+        """
+        async with self._refresh_lock:
+            if (
+                not self._active()
+                or not self._rest_valid
+                or self._monotonic() < self._discovery_retry_at
+            ):
+                return
+            started = self._monotonic()
+            self._discovery_sequence += 1
+            sequence = self._discovery_sequence
+            try:
+                devices = await self._gateway.request_json(DEVICES_ENDPOINT)
+                if (
+                    not isinstance(devices, Mapping)
+                    or "chimes" not in devices
+                    or any(not isinstance(rows, (list, dict)) for rows in devices.values())
+                ):
+                    raise ValueError("invalid-discovery")
+                rows, _, _, _ = self._discover({"chimes": devices["chimes"]}, self._chime_locations)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not self._active():
+                    return
+                self._discovery_backoff(exc)
+                self._chime_commands.invalidate()
+                self._rest_records = tuple(
+                    _stale(record, _error_code(exc)) if record.family == "chimes" else record
+                    for record in self._rest_records
+                )
+            else:
+                if not self._active():
+                    return
+                self._chime_commands.observe(devices, started=started, sequence=sequence)
+                current = {record.key for record in rows}
+                for record in self._rest_records:
+                    if record.family == "chimes" and record.key not in current:
+                        self._retired_records[record.key] = replace(
+                            _stale(record, "device-removed"), source_health="unavailable"
+                        )
+                self._rest_records = (
+                    tuple(record for record in self._rest_records if record.family != "chimes")
+                    + rows
+                )
+            await self._publish()
 
     async def refresh(self):
         async with self._refresh_lock:
@@ -383,7 +514,7 @@ class NoncameraProvider:
                 for result in (devices, locations):
                     if isinstance(result, BaseException):
                         raise result
-                rows, seeds, beams_owners = self._discover(devices, locations)
+                rows, seeds, beams_owners, names = self._discover(devices, locations)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -392,11 +523,7 @@ class NoncameraProvider:
                 self._rest_valid = False
                 self._chime_commands.invalidate()
                 self._update_group_context()
-                retry = getattr(exc, "retry_after", None)
-                if type(retry) in (int, float) and math.isfinite(retry) and retry > 0:
-                    self._discovery_retry_at = self._monotonic() + min(3600, retry)
-                elif getattr(exc, "code", None) == "rate-limited":
-                    self._discovery_retry_at = self._monotonic() + 60
+                self._discovery_backoff(exc)
                 self._error = _error_code(exc)
                 self._rest_records = tuple(
                     _stale(record, self._error) for record in self._rest_records
@@ -407,6 +534,11 @@ class NoncameraProvider:
                 return
             self._error = None
             self._rest_valid = True
+            self._chime_locations = {
+                "user_locations": [
+                    {"location_id": key, "name": name} for key, name in names.items()
+                ]
+            }
             self._rest_records = rows
             self._beams_owners = beams_owners
             self._update_group_context(devices, locations)
@@ -604,6 +736,7 @@ class NoncameraProvider:
                 for seed in seeds
             ),
             beams_owners,
+            names,
         )
 
     async def _supervise(self, runtime):
@@ -724,6 +857,23 @@ class NoncameraProvider:
             if len(self._rest_records) + other_devices + len(incoming) > _MAX_RECORDS:
                 raise AlarmTransportError("device-limit-exceeded")
         self._store.apply_message(runtime.seed.location_id, message, epoch)
+        if isinstance(message, DeviceInfoDocList):
+            # An accepted full list proves removal for this asset alone, even
+            # while another hub keeps the aggregate inventory incomplete.
+            location = self._store.snapshot.find_location(runtime.seed.location_id)
+            asset = location.find_asset(message.asset_id) if location else None
+            if asset is not None and asset.inventory is AlarmInventoryStatus.COMPLETE:
+                for record in self._records:
+                    identity = record.identity
+                    if (
+                        identity.provider == "ring-hub"
+                        and identity.location_id == runtime.seed.location_id
+                        and identity.asset_id == message.asset_id
+                        and identity.device_id not in incoming
+                    ):
+                        self._retired_records[record.key] = replace(
+                            _stale(record, "device-removed"), source_health="unavailable"
+                        )
         if isinstance(message, (DeviceInfoDocList, DeviceInfoDocUpdate)):
             self._record_receipts(runtime.seed.location_id, message)
         self._alarm_commands.observe(runtime, epoch, message)
@@ -833,6 +983,8 @@ class NoncameraProvider:
         now = self._clock()
         for document in message.devices:
             key = (location_id, message.asset_id, document.zid)
+            # Repeated equal readings still carry a new receipt time.
+            self._hub_records.pop(key, None)
             receipts = self._observation_times.setdefault(key, {})
             for name, source_fields in _OBSERVATION_FIELDS.items():
                 if source_fields.intersection(document.data):
@@ -893,8 +1045,10 @@ class NoncameraProvider:
             records.extend(group_records)
         group_keys = {record.key for record in group_records}
         suppressed = set()
+        hub_records = {}
         for location in self._store.snapshot.locations:
             runtime = self._runtimes.get(location.location_id)
+            error = runtime.error if runtime else "unavailable"
             complete &= location.inventory is AlarmInventoryStatus.COMPLETE
             for device in location.devices:
                 if (
@@ -914,14 +1068,26 @@ class NoncameraProvider:
                     )
                     continue
                 try:
-                    records.append(
-                        self._device_record(
-                            device, location.name, runtime.error if runtime else "unavailable"
-                        )
-                    )
+                    key = (device.location_id, device.asset_id, device.zid)
+                    previous = self._hub_records.get(key)
+                    if (
+                        previous is not None
+                        and previous[0] is device
+                        and previous[1] == location.name
+                        and previous[2] == error
+                    ):
+                        record = previous[3]
+                    else:
+                        record = self._device_record(device, location.name, error)
+                    records.append(record)
+                    # Keypad impulses and lamp write fences can change between
+                    # hub packets and are deliberately evaluated every time.
+                    if device.raw_type not in BEAMS_TYPES and device.raw_type != "security-keypad":
+                        hub_records[key] = device, location.name, error, record
                 except ValueError:
                     complete = False
                     self._error = "invalid-device-state"
+        self._hub_records = hub_records
         # A healthy group list can prove absence while an unrelated hub is
         # offline. Emit an unavailable tombstone in that partial batch instead
         # of letting the catalog retain the removed group's last current value.
@@ -929,7 +1095,8 @@ class NoncameraProvider:
             if (
                 previous.identity.provider == "ring-light-group"
                 and previous.key not in group_keys
-                or previous.key in suppressed
+                or suppressed
+                and previous.key in suppressed
             ):
                 self._retired_records[previous.key] = replace(
                     _stale(
@@ -937,14 +1104,14 @@ class NoncameraProvider:
                     ),
                     source_health="unavailable",
                 )
-        live_keys = {record.key for record in records}
-        self._retired_records = {
-            key: record for key, record in self._retired_records.items() if key not in live_keys
-        }
         if complete:
             # The catalog can now reconcile absence normally.
             self._retired_records.clear()
-        else:
+        elif self._retired_records:
+            live_keys = {record.key for record in records}
+            self._retired_records = {
+                key: record for key, record in self._retired_records.items() if key not in live_keys
+            }
             records.extend(self._retired_records.values())
         if len(records) > _MAX_RECORDS:
             records = [_stale(record, "device-limit-exceeded") for record in self._records]
@@ -1019,6 +1186,8 @@ class NoncameraProvider:
             elif isinstance(value, str):
                 value = None if value == "unknown" else str(value)
             observed = receipts.get(name)
+            if name == "motion_detected" and device.kind is AlarmDeviceKind.MOTION_SENSOR:
+                observed = receipts.get("sensor_motion")
             source = "hub"
             if name == "motion_detected" and device.raw_type == "security-keypad":
                 value = keypad_motion.active if keypad_motion else None
@@ -1091,6 +1260,7 @@ class NoncameraProvider:
             provider_generation=self.provider_generation,
             name=device.name or str(device.kind),
             family="hub",
+            source_epoch=device.epoch,
             kind="beams-light" if device.raw_type in BEAMS_TYPES else str(device.kind),
             model=device.raw_type,
             location_name=location_name,
@@ -1128,6 +1298,11 @@ class NoncameraProvider:
 
     async def _close_impl(self):
         self._stop.set()
+        if self._lighting_unsubscribe is not None:
+            self._lighting_unsubscribe()
+        if self._lighting_readback_task is not None:
+            self._lighting_readback_task.cancel()
+            await asyncio.gather(self._lighting_readback_task, return_exceptions=True)
         motion_tasks = tuple(self._keypad_motion_tasks)
         self._keypad_motion.clear()
         for task in motion_tasks:
@@ -1151,7 +1326,7 @@ class NoncameraProvider:
             await asyncio.gather(self._task, return_exceptions=True)
 
 
-def _group_context(devices, locations):
+def _group_context(devices, locations, *, camera_members=None):
     """Exact REST member ownership; never infer it from a location or hub."""
     if not isinstance(devices, Mapping) or not isinstance(locations, Mapping):
         raise ValueError("invalid-group-context")
@@ -1198,7 +1373,10 @@ def _group_context(devices, locations):
             # Only the exact physical row's authority counts. A contradictory
             # explicit ownership field cannot be overridden by its role label.
             owned = row.get("owned") is True or ("owned" not in row and row.get("role") == "owner")
-            candidates[(location, device_id, kind)] = owned
+            member = (location, device_id, kind)
+            candidates[member] = owned
+            if camera_members is not None and family in _CAMERA_FAMILIES:
+                camera_members.add(member)
     return names, {key: value for key, value in candidates.items() if key[:2] not in ambiguous}
 
 
@@ -1247,7 +1425,8 @@ def _stale(record, reason):
 # Receipt freshness follows fields actually reported, not arbitrary device patches.
 _OBSERVATION_FIELDS = {
     "contact_open": {"faulted"},
-    "motion_detected": {"motionStatus", "faulted"},
+    "motion_detected": {"motionStatus"},
+    "sensor_motion": {"motionStatus", "faulted"},
     "battery_percent": {"batteryLevel"},
     "battery_low": {"batteryStatus"},
     "tampered": {"tamperStatus"},

@@ -24,15 +24,24 @@ Home app notification permissions, home hub connectivity, and Apple delivery
 remain outside the bridge's control. Entry delay is not presented as a triggered
 alarm, and unavailable observations remain faults rather than safe states.
 
-Two clean offline builds of `halo.2` matched exactly. Its archive differs from
-`halo.1` only in package version, `Accessory.js`, and that module's two source
-maps; every other installed file is byte-identical. All 328 adapter tests pass
-with zero network attempts, including five new regressions through the installed
-bridge dispatch, event queue, and EVENT/1.0 serializer using inert socket fixtures.
-The complete upstream test suite was not rerun for this one-condition change;
-the detailed upstream qualification below belongs to the retained `halo.1`
-provenance. No physical alarm action, live bridge event, or Apple alert test was
-performed. Both older immutable archives remain available for recovery review.
+The original `halo.2` provenance records 328 adapter tests and the decision to
+defer a full upstream rerun. Its archive differs from `halo.1` only in package
+version, `Accessory.js` and that module's two source maps. The provenance files
+remain the original build receipts.
+
+## Current qualification for 2.3.0-halo.2
+
+The upgrade gate passed all **1,043 upstream tests in 34 files**, including
+the additional durability suite, all 13 HTTP event transport tests with IPv6,
+and all 15 data stream tests. The run used a Linux network namespace with only
+loopback enabled and an offline dependency cache. Two fresh builds matched the
+reviewed archive byte for byte. The adapter lock and all 283 installed files
+matched. All **378 adapter tests** passed with zero skips and zero network
+attempts. The fixtures cover existing pairing keys, ordered immediate event
+delivery, cancellation during recording and cleanup under request saturation.
+
+The fixtures use synthetic identities and temporary storage. Physical Home hub,
+Ring and phone acceptance still require a separate authorized run.
 
 Upstream 2.3.0 replaces tweetnacl pairing crypto with native Node X25519/Ed25519.
 The stored secret remains the existing 32-byte seed plus 32-byte public key.
@@ -140,25 +149,31 @@ selection operation calls destructive reset.
 
 ## Reproduce and maintain
 
-With the qualified Node 26.12.1/npm 12.2.1 toolchain:
+Run the upgrade gate from the repository root with Node 26.12.1, npm 12.2.1,
+Python 3.14.10 and zlib 1.4. Use a disposable Linux environment with IPv4 and
+IPv6 loopback available. Upstream tests open local sockets.
 
 ```sh
-python tools/build_hap_dependency.py --fetch --test
+python tools/build_hap_dependency.py --fetch --verify
 ```
 
-Or use an existing official clone with `--source /path/to/HAP-NodeJS`. The builder
-archives the immutable commit, ignoring local changes, applies the reviewed patch,
-uses the official dependency lock with install scripts disabled, compiles, and
-normalizes tar/gzip ownership and timestamps. It does not patch the installed
-runtime. Two clean builds produced identical bytes; their hash is in provenance.
+The command downloads the official source and locked development dependencies
+and uses temporary build and adapter directories. It leaves the checked-in
+archive, installed adapter and pairing data untouched. For a local clone
+containing the pinned commit and a populated npm cache, run offline.
 
-The supported-host upstream run passed 1,030 tests in 33 suites, including the
-retained 18 durability tests and new upstream input/crypto tests. The complete
-upstream run retains the seven `eventedhttp.spec.ts` cases that cannot connect to
-this host's unavailable `::1`; `--test` does not silently filter them. All 13
-HTTP transport tests additionally passed using a temporary IPv4-only test copy;
-its single IPv6 local-address assertion was omitted and remains unqualified.
-The published patch does not change those IPv6 tests.
+```sh
+npm_config_offline=true python tools/build_hap_dependency.py --source /path/to/HAP-NodeJS --verify
+```
+
+The builder archives the exact pinned commit, ignores local source edits, applies
+the reviewed patch and runs locked installs with package scripts disabled.
+Verification checks patch, license, archive and adapter lock digests. It rejects
+missing, duplicate, empty or skipped upstream test suites, different rebuilds,
+changed or extra installation files, and failed guarded adapter tests. An
+unavailable IPv6 loopback must be fixed in the test environment before promotion.
+Use `--test --output /tmp/candidate.tgz` in place of `--verify` when preparing a
+new candidate before its archive, provenance and lock have been reviewed.
 
 The upstream HDS test socket now implements pause/resume, write completion and
 physical close, and its close tests flush asynchronous fake timers. These are
@@ -166,12 +181,8 @@ fixture updates for the bounded writer, preserving all 15 upstream HDS assertion
 One original storage rename-failure assertion requires the retained fatal latch.
 Modified dependency sources lint clean and production/test TypeScript checks pass.
 
-Halo's adapter passes 268 tests with its network guard recording zero attempts,
-including three additional installed-artifact regressions for legacy key use,
-OPACK binary/back-reference semantics and split encrypted control frames.
-Two clean builds match byte-for-byte, and all 283 installed files match the
-archive after a fresh `npm ci --ignore-scripts`; lock SHA512 is verified.
-No physical Home hub, paired controller or live Ring acceptance was performed.
+Earlier results for `2.3.0-halo.1` and `2.2.3` are historical. See the adjacent
+versioned provenance files for the scope of those runs.
 
 When updating, review the transport and storage divergence, increment the local suffix,
 regenerate provenance and the adapter lock, rerun upstream and Halo tests, and

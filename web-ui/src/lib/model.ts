@@ -27,15 +27,78 @@ export function authority(state: StateEnvelope | null): string {
 export function isFresh(
   state: StateEnvelope | null,
   connected: boolean,
-  now = Date.now(),
+  receivedAt: number,
+  now = performance.now(),
 ): boolean {
   return (
     !!state?.daemon.available &&
     !state.daemon.stale &&
     connected &&
-    now - state.web.observed_at * 1000 < 15_000
+    typeof state.web.observation_age_seconds === 'number' &&
+    state.web.observation_age_seconds >= 0 &&
+    now >= receivedAt &&
+    state.web.observation_age_seconds * 1000 + now - receivedAt < 15_000
   );
 }
+export function managementSummary(snapshot: StateEnvelope | null, fresh: boolean) {
+  const state = snapshot?.state;
+  const events = state?.ring.events;
+  const eventState = typeof events === 'string' ? events : (events?.state ?? events?.status);
+  if (snapshot?.web.draining)
+    return [
+      'Release maintenance is in progress',
+      'The web console is read-only until local maintenance finishes.',
+    ];
+  if (snapshot?.web.accepting_operations === false)
+    return [
+      'Browser changes unavailable',
+      snapshot.web.write_blocked_reason === 'capacity'
+        ? 'Unresolved operations have filled the journal. Check operation outcomes before retrying.'
+        : 'Halo cannot save operation receipts. Check local storage and web service logs.',
+    ];
+  if (!fresh || !state)
+    return [
+      snapshot?.daemon.available ? 'Connection is being checked' : 'Halo daemon is unavailable',
+      'Last observations may be out of date.',
+    ];
+  if (!state.ring.authenticated)
+    return ['Ring account disconnected', 'Open Settings to check your Ring connection.'];
+  const homeDown = ['stopped', 'failed', 'degraded', 'offline', 'error'].includes(
+    state.homekit.state,
+  );
+  if (eventState === 'offline')
+    return [
+      'Ring events offline',
+      'Doorbell and motion alerts are unavailable.' +
+        (homeDown ? ' HomeKit publication is also unavailable.' : ''),
+    ];
+  if (homeDown)
+    return [
+      'HomeKit publication unavailable',
+      'Check the adapter and accessory status in Integrations.',
+    ];
+  if (eventState === 'connecting')
+    return ['Connecting to Ring events', 'Motion and doorbell delivery are being restored.'];
+  return [
+    'Halo is responding',
+    'Management state is current. Check camera playback in Apple Home.',
+  ];
+}
+
+export function needsAttention(device: Device, fresh: boolean) {
+  const hk = device.homekit;
+  return (
+    !fresh ||
+    device.observed.source_available !== true ||
+    (hk.selected &&
+      (hk.published !== true ||
+        device.observed.live_allowed !== true ||
+        (hk.owner_warm &&
+          (hk.recording_eligible !== true || device.observed.recording_allowed !== true)) ||
+        !!hk.delivery_failure))
+  );
+}
+
 export function validState(value: unknown): value is StateEnvelope {
   if (!value || typeof value !== 'object') return false;
   const v = value as StateEnvelope;

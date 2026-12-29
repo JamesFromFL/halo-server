@@ -253,6 +253,50 @@ async def test_optin_does_not_override_source_guard(tmp_path, source):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "latest,expected_mode",
+    [
+        ({"mode": "disarmed"}, "disarmed"),
+        ({"mode": "away", "epoch": 2}, None),
+        ({"mode": "away", "can_set_mode": False, "reason": "panel-offline"}, None),
+        (None, None),
+    ],
+)
+async def test_newer_daemon_snapshot_supersedes_provider_result_without_replay(
+    tmp_path, latest, expected_mode
+):
+    service, client, sessions, monitor, provider, row = await ready(tmp_path)
+    calls = []
+
+    async def set_mode(*args, **kwargs):
+        calls.append(args)
+        assert kwargs["admission"]()
+        # Newer snapshots can reach the daemon while its provider result is queued.
+        monitor.alarm.receive(monitor._binding, (alarm_source(row, revision=5, mode="away"),))
+        if latest is None:
+            monitor._clock = lambda: 1000  # The last observation expired during handoff.
+        else:
+            monitor.alarm.receive(monitor._binding, (alarm_source(row, revision=6, **latest),))
+        return {"status": "confirmed", "code": "observed", "mode": "away", "possibly_sent": True}
+
+    provider.set_alarm_mode = set_mode
+    try:
+        await monitor.alarm.configure(**policy_request(sessions, monitor, row))
+        params = command(sessions, monitor, row)
+        result = await monitor.alarm.set_mode(**params)
+        assert result == {
+            "status": "uncertain",
+            "code": "state-changed",
+            "possibly_sent": True,
+            "mode": expected_mode,
+        }
+        assert await monitor.alarm.set_mode(**params) == result
+        assert len(calls) == 1
+    finally:
+        await monitor.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["disable", "account", "expire"])
 async def test_revocation_and_expiry_fence_commands(tmp_path, action):
     service, client, sessions, monitor, provider, row = await ready(tmp_path)
@@ -468,14 +512,15 @@ async def test_completed_stale_receipts_do_not_exhaust_long_running_session(tmp_
         await monitor.alarm.set_mode(**first)
         for _ in range(255):
             await monitor.alarm.set_mode(**command(sessions, monitor, row))
+        await monitor.alarm.set_mode(**command(sessions, monitor, row))
         with pytest.raises(AdminProtocolError) as error:
-            await monitor.alarm.set_mode(**command(sessions, monitor, row))
-        assert error.value.code == "busy"
+            await monitor.alarm.set_mode(**first)
+        assert error.value.code == "operation_conflict"
         monitor.alarm.receive(monitor._binding, (alarm_source(row, revision=5),))
         await monitor.alarm.set_mode(**command(sessions, monitor, row, expected_revision=5))
         assert len(monitor.alarm._operations) == 1
         with pytest.raises(AdminProtocolError):
             await monitor.alarm.set_mode(**first)
-        assert len(calls) == 257
+        assert len(calls) == 258
     finally:
         await monitor.close()

@@ -6,7 +6,7 @@ import threading
 import pytest
 
 import halo_server.ring.lighting as lighting
-from halo_server.ring.lighting import LightingReservation, LightingRetiredError
+from halo_server.ring.lighting import LightingReservation, LightingRetiredError, LightingScope
 
 
 def mutate(reservation, camera_id=None):
@@ -15,6 +15,32 @@ def mutate(reservation, camera_id=None):
     revision = reservation.acknowledge(token)
     reservation.release(token)
     return revision
+
+
+def test_unresolved_group_only_fences_lamps_in_its_location_and_exact_camera_members():
+    reservation = LightingReservation()
+    group = LightingScope.group("home", "garden", ("7",), unresolved=True)
+    lamp = LightingScope.physical("home", "shed")
+    away = LightingScope.physical("elsewhere", "porch")
+    token = reservation.try_acquire(scope=group)
+    assert reservation.mark_sent(token)
+    assert not reservation.current(0, lamp)
+    assert reservation.current(0, away)
+    assert reservation.try_acquire(scope=lamp) is None
+    assert reservation.try_acquire("7") is None
+    other = reservation.try_acquire("8")
+    remote = reservation.try_acquire(scope=away)
+    assert other and remote
+    reservation.release(other)
+    reservation.release(remote)
+    reservation.release(token)
+    before = reservation.revision
+    lamp_token = reservation.try_acquire(scope=lamp)
+    assert reservation.mark_sent(lamp_token)
+    assert not reservation.current(before, group)
+    assert reservation.observation_current(before, "7")
+    assert reservation.try_acquire(scope=group) is None
+    reservation.release(lamp_token)
 
 
 def test_camera_mutations_preserve_unrelated_receipts_but_not_same_target_or_wildcard():
@@ -58,7 +84,7 @@ def test_bounded_target_history_cannot_resurrect_any_old_receipt(monkeypatch):
     assert reservation.observation_current(reset, "a")
     for index in range(12):
         mutate(reservation, str(index))
-        assert len(reservation._camera_revisions) <= 2
+        assert len(reservation._target_revisions) <= 2
         assert not reservation.observation_current(old, "a")
     reservation.retire()
     assert not reservation.observation_current(reservation.revision, "a")

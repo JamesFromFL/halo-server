@@ -12,7 +12,7 @@ import socket
 import struct
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from aiortc.rtp import RtpPacket
 
@@ -518,6 +518,12 @@ class AudioTrack:
         ]
         for task in self._tasks:
             task.add_done_callback(_observed)
+
+    def update_gains(self, microphone, speaker):
+        self.config = replace(self.config, gain=microphone)
+        if self._adapter is not None:
+            self._adapter.set_gain(microphone)
+        self.talkback.set_gain(speaker)
 
     @property
     def rtp_origin(self):

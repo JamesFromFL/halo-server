@@ -901,7 +901,8 @@ async def test_blocked_codec_cleanup_is_bounded_and_retains_claim_until_actual_c
         assert raised.value.code == "cleanup_pending"
         assert session.socket.fileno() == -1 and not session.cleanup.done()
         assert manager.pending_resources == 1 and manager.cleanup_failures == 1
-        assert not controller.handle.closed
+        assert controller.handle.closed
+        assert manager.diagnostics()["active"][0]["cleanup_stages"] == ["adapter"]
         adapter.close_release.set()
         await asyncio.wait_for(asyncio.shield(session.cleanup), 1)
         assert adapter.closed and controller.handle.closed

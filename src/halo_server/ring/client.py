@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import copy
 import logging
 import threading
 import time
@@ -15,6 +14,7 @@ from halo_server.account_scope import AccountScope, new_profile_id
 from halo_server.camera_lighting import camera_lighting_receipt
 from halo_server.camera_privacy import ring_privacy_receipt
 from halo_server.ring.credentials import CredentialStore, CredentialStoreError
+from halo_server.ring.inventory import indexed_device, update_inventory
 from halo_server.ring.lighting import LightingReservation
 from halo_server.ring.snapshots import SnapshotHttpSession, SnapshotReader
 
@@ -32,38 +32,6 @@ class SessionSupersededError(RuntimeError):
     """Raised when newer login, restore, or logout work invalidates an operation."""
 
 
-def _same_device_identity(previous: dict | None, current: dict) -> bool:
-    """Preserve wrappers only with unchanged family-local replacement evidence."""
-    return previous is not None and all(
-        previous.get(key) == current.get(key) for key in ("kind", "location_id", "device_id")
-    )
-
-
-def _validate_device_inventory(rows: object) -> None:
-    """Reject incomplete/ambiguous SDK rows before they remove live devices."""
-    if not isinstance(rows, dict):
-        raise ValueError("Invalid Ring device inventory")
-    seen: set[int] = set()
-    for family in ("stickup_cams", "chimes", "doorbots", "authorized_doorbots", "other"):
-        entries = rows.get(family, {})
-        if not isinstance(entries, dict):
-            raise ValueError("Invalid Ring device inventory")
-        for device_id, row in entries.items():
-            if (
-                type(device_id) is not int
-                or device_id <= 0
-                or device_id in seen
-                or not isinstance(row, dict)
-                or type(row.get("id")) is not int
-                or row["id"] != device_id
-                or not isinstance(row.get("description"), str)
-                or not isinstance(row.get("kind"), str)
-                or not row["kind"]
-            ):
-                raise ValueError("Invalid or ambiguous Ring device inventory")
-            seen.add(device_id)
-
-
 class RingClient:
     """Synchronous owner of one async ring-doorbell session and event loop."""
 
@@ -79,6 +47,7 @@ class RingClient:
         self._loop_thread: threading.Thread | None = None
         self._loop_lock = threading.Lock()
         self._last_device_update_at = 0.0
+        self._last_device_read_window = None
         self._last_device_update_receipt: tuple[float, int] | None = None
         self._camera_privacy_receipt = None
         self._camera_lighting_receipt = None
@@ -148,10 +117,14 @@ class RingClient:
         return self._run(self._async_refresh_devices(families, max_age_seconds))
 
     def get_device_by_id(self, device_id: int) -> Any | None:
-        for device in self.all_devices:
-            if getattr(device, "id", None) == device_id:
-                return device
-        return None
+        return self.unique_device(str(device_id))
+
+    def unique_device(self, camera_id: str):
+        ring = self._ring
+        if ring is None or self._stopped:
+            return None
+        device = indexed_device(ring, camera_id)
+        return device if self._ring is ring and not self._stopped else None
 
     def snapshot_for_device(self, device, *, fresh: bool = False) -> bytes | None:
         if self._ring is None:
@@ -322,9 +295,9 @@ class RingClient:
                 self._capture_auth_token(token)
             ring = Ring(auth)
             lighting_revision = self.lighting_reservation.revision
-            await self._async_update_inventory(ring)
+            received_at = await self._async_update_inventory(ring)
             self._finish_authentication(auth, ring, transport)
-            self._record_inventory_receipt(lighting_revision)
+            self._record_inventory_receipt(lighting_revision, received_at=received_at)
         except BaseException:
             self._pending_auth_token = None
             await self._close_auth(auth, transport)
@@ -350,9 +323,9 @@ class RingClient:
             install_serialized_auth_refresh(auth)
             ring = Ring(auth)
             lighting_revision = self.lighting_reservation.revision
-            await self._async_update_inventory(ring)
+            received_at = await self._async_update_inventory(ring)
             self._finish_authentication(auth, ring, transport)
-            self._record_inventory_receipt(lighting_revision)
+            self._record_inventory_receipt(lighting_revision, received_at=received_at)
         except BaseException:
             self._pending_auth_token = None
             await self._close_auth(auth, transport)
@@ -381,25 +354,32 @@ class RingClient:
         families: set[str] | frozenset[str] | None,
         max_age_seconds: int,
     ) -> list:
-        if self._ring is None:
+        ring = self._ring
+        if ring is None:
             return []
         async with self._inventory_refresh_lock:
+            if self._stopped or self._ring is not ring:
+                raise SessionSupersededError("Ring session changed before inventory refresh")
             if time.monotonic() - self._last_device_update_at > max_age_seconds:
                 lighting_revision = self.lighting_reservation.revision
-                await self._async_update_inventory(self._ring)
-                self._record_inventory_receipt(lighting_revision)
-        devices = list(self._ring.devices().all_devices)
+                began = time.monotonic()
+                received_at = await self._async_update_inventory(ring)
+                if self._stopped or self._ring is not ring:
+                    raise SessionSupersededError("Ring session changed during inventory refresh")
+                self._record_inventory_receipt(lighting_revision, began, received_at=received_at)
+        devices = list(ring.devices().all_devices)
         if families is None:
             return devices
         return [
             device for device in devices if (getattr(device, "family", None) or "other") in families
         ]
 
-    def _record_inventory_receipt(self, lighting_revision):
-        now = time.monotonic()
+    def _record_inventory_receipt(self, lighting_revision, began=None, *, received_at=None):
+        now = time.monotonic() if received_at is None else received_at
         self._last_device_update_at = now
         # One immutable publication pairs the actual GET's receipt time with
         # its pre-request mutation revision. Cache hits never rewrite either.
+        self._last_device_read_window = (began, now)
         self._last_device_update_receipt = (now, lighting_revision)
         devices = tuple(self.all_devices)
         self._camera_privacy_receipt = ring_privacy_receipt(devices, now)
@@ -407,58 +387,14 @@ class RingClient:
             devices, received_at=now, mutation_revision=lighting_revision
         )
 
-    @staticmethod
-    async def _async_update_inventory(ring) -> None:
-        """Stage the pinned SDK's whole refresh before replacing its cached view.
+    async def _async_update_inventory(self, ring) -> float:
+        owner = self._ring
 
-        SDK 0.9.14 never rebuilds RingDevices; clearing it after update_data is
-        too late because update_groups already dereferences removed wrappers.
-        A detached view also prevents a failed dings/groups step from exposing
-        an authoritative-looking partial inventory to the service.
-        """
-        from importlib.metadata import version
+        def check_current():
+            if self._stopped or self._ring is not owner:
+                raise SessionSupersededError("Ring session changed during inventory refresh")
 
-        from ring_doorbell.ring import Ring
-
-        if not isinstance(ring, Ring):
-            # Test/custom clients implementing the public update interface.
-            await ring.async_update_data()
-            return
-        if version("ring-doorbell") != "0.9.14":
-            raise RuntimeError("Ring inventory adapter requires ring-doorbell 0.9.14")
-        previous_session = ring.session
-        previous_refresh = ring.session_refresh_time
-        staged = copy.copy(ring)
-        staged._devices = None
-        await staged.async_update_data()
-        _validate_device_inventory(staged.devices_data)
-        refreshed = staged.devices()
-        previous = ring.devices()
-        old_rows = ring.devices_data
-        for family in refreshed:
-            old_devices = {device.id: device for device in previous[family]}
-            for index, device in enumerate(refreshed[family]):
-                old = old_devices.get(device.id)
-                old_row = old_rows.get(family, {}).get(device.id)
-                row = staged.devices_data[family][device.id]
-                if old is not None and _same_device_identity(old_row, row):
-                    refreshed[family][index] = old
-                else:
-                    device._ring = ring
-        # SDK lookup and family lists must agree, including shared doorbells.
-        refreshed._all_devices = {
-            device.id: device for family in refreshed for device in refreshed[family]
-        }
-        # No awaits after this point: publish only the fully successful refresh.
-        ring.devices_data = staged.devices_data
-        ring.dings_data = staged.dings_data
-        ring.groups_data = staged.groups_data
-        # A push renewal can complete during any of the inventory awaits.
-        # Publishing a detached pre-renewal session would undo that refresh.
-        if ring.session is previous_session and ring.session_refresh_time == previous_refresh:
-            ring.session = staged.session
-            ring.session_refresh_time = staged.session_refresh_time
-        ring._devices = refreshed
+        return await update_inventory(ring, check_current=check_current, clock=time.monotonic)
 
     async def _async_snapshot_bytes(
         self,
@@ -485,6 +421,8 @@ class RingClient:
         self._ring = None
         self._pending_auth_token = None
         self._token_updater = None
+        self._last_device_update_at = 0.0
+        self._last_device_read_window = None
         self._last_device_update_receipt = None
         self._camera_privacy_receipt = None
         self._camera_lighting_receipt = None

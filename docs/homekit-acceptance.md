@@ -192,6 +192,40 @@ privacy and continuity. Receiving fragmented MP4 over synthetic HDS is not this 
 Home hub analysis, cloud availability and Home notification filters can affect whether
 Apple retains a clip; preserve those facts when diagnosing a missing clip.
 
+### Record one cold-start trial
+
+Open **Devices → camera → Recording → Recording activity** during the agreed
+test window. Refresh after the transfer ends. Copy the session reference within
+five minutes. It identifies a single run without naming the camera or household.
+Do not attach images, audio, account identifiers or network addresses to the log.
+
+Use one visible stopwatch for both the physical motion marker and the first
+picture you can play in Apple Home. The opening loss in milliseconds is the
+first visible stopwatch reading minus the stopwatch reading when motion began,
+bounded below by zero. If the first picture precedes motion, record the
+difference as lead-in. Leave the measurement unknown if the clock cannot be
+read. An idle camera cannot supply the four seconds of history advertised for
+the HomeKit format. The source timings help locate delays, but cannot establish
+which frames Apple retained.
+
+| Evidence from the same event | Result |
+| --- | --- |
+| Release, session reference, source idle before motion | Pending |
+| Physical motion marker and first playable frame on the same stopwatch | Pending |
+| Opening lost or lead-in, in milliseconds | Pending |
+| Ring push arrival, motion handoff and HomeKit write | Pending |
+| Home hub request, daemon receipt and source ready | Pending |
+| First keyframe, first audio and available history | Pending |
+| First and final fragments, matching acknowledgment, source released | Pending |
+| Timeline availability, playback, both audible markers and audio sync | Pending |
+| Idle after release, no automatic reopen, original settings restored | Pending |
+
+The stage offsets are relative to Halo's estimate of Ring event time. Negative
+media offsets describe existing authorized history. A missing row is unknown.
+A source or transport failure should be recorded alongside the last stage and
+the cleanup outcome. Keep the timeline result pending until an observer plays
+the clip in Apple Home.
+
 ## Optional light and siren controls
 
 For a positively supported camera, use `halo-server camera-control CAMERA_ID light on` / `off` and inspect physical state plus later observed readback. A successful
@@ -216,8 +250,10 @@ HAP fields to force a hidden control and then count it as a user-interface test.
 | Live stream `Active=false`, if independently exposed | Existing live sessions stop; recording permission remains governed separately. |
 | Recording off | Recording delivery stops; live access follows its own permissions. |
 | Recording audio off | New recording audio is denied independently of live microphone mute. |
+| Positive volume adjustment | Both live viewers and an ongoing recording continue. The next audio frames reflect the saved gain on the selected path. Simultaneous changes on different cameras persist independently. |
 | Microphone mute or volume zero | Camera-to-Home live audio stops; saved state survives restart. Current privacy fencing may also retire a recording. |
 | Speaker mute or volume zero | Talkback delivery and pending playback stop; saved state survives restart. |
+| Camera name or battery change | A recording and snapshot in progress still complete when their camera, account and permissions are unchanged. |
 | Deselect pilot camera | Publication/media retire without deleting pairing files or changing other cameras. Reselecting retains its stable identity. |
 
 Use the existing process manager for a clean stop/start, then verify pairing, privacy

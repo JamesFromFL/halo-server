@@ -1,6 +1,9 @@
 import copy
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -33,11 +36,16 @@ def reports(tmp_path):
             tests=str(len(group["nodeids"])),
             errors="0",
             failures="0",
+            skipped="0",
         )
         for nodeid in group["nodeids"]:
             case = ET.SubElement(suite, "testcase", name=nodeid)
-            if name == "group-4":
-                ET.SubElement(case, "skipped")
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="halo_nodeid",
+                value=json.dumps(nodeid),
+            )
         ET.ElementTree(root).write(tmp_path / f"{name}.xml")
     return tmp_path
 
@@ -78,8 +86,41 @@ def test_rejects_duplicate_missing_or_inconsistent_collection(items):
         module.partition(items)
 
 
-def test_valid_junit_reports_count_skipped_cases(reports):
+def test_valid_junit_reports_allow_different_execution_order(reports, capsys):
+    path = reports / "group-1.xml"
+    tree = ET.parse(path)
+    suite = tree.getroot()[0]
+    suite[:] = list(reversed(suite))
+    tree.write(path)
     module.verify(reports)
+    assert "Verified all 5 collected cases" in capsys.readouterr().out
+
+
+def test_same_count_cannot_hide_an_omission_and_duplicate(reports):
+    path = reports / "group-1.xml"
+    tree = ET.parse(path)
+    suite = tree.getroot()[0]
+    suite[1] = copy.deepcopy(suite[0])
+    tree.write(path)
+    with pytest.raises(ValueError, match="test IDs differ") as error:
+        module.verify(reports)
+    assert ITEMS[1][0] in str(error.value)
+    assert ITEMS[0][0] in str(error.value)
+
+
+def test_skipped_case_identified_by_exact_id_and_reason(reports, capsys):
+    path = reports / "group-4.xml"
+    tree = ET.parse(path)
+    suite = tree.getroot()[0]
+    suite.set("skipped", "1")
+    ET.SubElement(suite[0], "skipped", message="missing fixture")
+    tree.write(path)
+    with pytest.raises(ValueError, match="1 of 5 collected cases were skipped"):
+        module.verify(reports)
+    output = capsys.readouterr().out
+    assert "group-4 verified 0 passed, 1 skipped" in output
+    assert f"SKIPPED {ITEMS[-1][0]} (missing fixture)" in output
+    assert "Verified all" not in output
 
 
 @pytest.mark.parametrize(
@@ -95,6 +136,13 @@ def test_valid_junit_reports_count_skipped_cases(reports):
         "failures",
         "failure_element",
         "duplicate_suite",
+        "incorrect_skip_counter",
+        "hidden_skip",
+        "missing_id",
+        "duplicate_id_property",
+        "wrong_group_id",
+        "malformed_id",
+        "error_element",
     ],
 )
 def test_verification_refuses_incomplete_or_changed_evidence(reports, fault):
@@ -121,6 +169,20 @@ def test_verification_refuses_incomplete_or_changed_evidence(reports, fault):
         suite.set("failures", "1")
     elif fault == "failure_element":
         ET.SubElement(suite[0], "failure")
+    elif fault == "incorrect_skip_counter":
+        suite.set("skipped", "1")
+    elif fault == "hidden_skip":
+        ET.SubElement(suite[0], "skipped")
+    elif fault == "missing_id":
+        suite[0].remove(suite[0][0])
+    elif fault == "duplicate_id_property":
+        suite[0][0].append(copy.deepcopy(suite[0][0][0]))
+    elif fault == "wrong_group_id":
+        suite[0][0][0].set("value", json.dumps(ITEMS[-1][0]))
+    elif fault == "malformed_id":
+        suite[0][0][0].set("value", "null")
+    elif fault == "error_element":
+        ET.SubElement(suite[0], "error")
     elif fault == "duplicate_suite":
         tree.getroot().append(copy.deepcopy(suite))
     manifest_path.write_text(json.dumps(manifest))
@@ -128,3 +190,58 @@ def test_verification_refuses_incomplete_or_changed_evidence(reports, fault):
         tree.write(report_path)
     with pytest.raises((ValueError, OSError)):
         module.verify(reports)
+
+
+def test_group_runner_emits_real_parameterized_ids_skips_and_dependency_warnings(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    fixture = tests / "test_account.py"
+    fixture.write_text(
+        """import pytest
+import warnings
+
+class TestNested:
+    @pytest.mark.parametrize("label", ["<a>&::[x]", "B::C"])
+    def test_value(self, label):
+        warnings.warn_explicit("fixture", DeprecationWarning, "/lib/site-packages/vendor/api.py", 7)
+
+    @pytest.mark.skip(reason="intentional setup skip")
+    def test_disabled(self):
+        pass
+"""
+    )
+    (tmp_path / "group-1.txt").write_text("tests/test_account.py\n")
+    result = subprocess.run(
+        [sys.executable, SCRIPT, "run", "--group", "group-1", "--output-dir", tmp_path],
+        cwd=tmp_path,
+        env=os.environ | {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    cases = ET.parse(tmp_path / "group-1.xml").findall(".//testcase")
+    expected = [
+        "tests/test_account.py::TestNested::test_value[<a>&::[x]]",
+        "tests/test_account.py::TestNested::test_value[B::C]",
+        "tests/test_account.py::TestNested::test_disabled",
+    ]
+    assert [module._case_id(case) for case in cases] == expected
+    assert cases[-1].find("skipped").get("message") == "intentional setup skip"
+    warnings = json.loads((tmp_path / "group-1.warnings.json").read_text())
+    assert {
+        "category": "DeprecationWarning",
+        "line": 7,
+        "source": "dependency",
+        "file": "vendor/api.py",
+        "count": 2,
+    } in warnings
+
+
+def test_workflow_runs_each_group_with_identity_reporting_and_preserves_evidence():
+    workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
+    for group in module.GROUPS:
+        assert workflow.count(f"ci_test_groups.py run --group {group} ") == 1
+        for suffix in ("xml", "warnings.json"):
+            assert f"test-evidence/{group}.{suffix}" in workflow
+    assert "ci_test_groups.py verify --output-dir test-evidence" in workflow

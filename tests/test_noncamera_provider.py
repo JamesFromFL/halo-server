@@ -104,6 +104,70 @@ def observation(record, name):
 
 
 @pytest.mark.asyncio
+async def test_sparse_patch_only_normalizes_one_sensor_and_keeps_receipt_times_independent(
+    monkeypatch,
+):
+    now = [100]
+    instance = provider(
+        Gateway({"base_stations": [{"id": 1, "location_id": "home"}]}),
+        clock=lambda: now[0],
+    )
+    try:
+        await instance.refresh()
+        runtime = instance._runtimes["home"]
+        await runtime.transport.ready.wait()
+        emit = runtime.transport.message
+        await emit(
+            DeviceInfoDocList(
+                "asset-home",
+                tuple(
+                    DeviceDocument(
+                        str(i),
+                        {
+                            "zid": str(i),
+                            "deviceType": "sensor.contact",
+                            "commStatus": "ok",
+                            "faulted": False,
+                        },
+                    )
+                    for i in range(149)
+                ),
+            )
+        )
+        old = {row.identity.device_id: row for row in instance.snapshot() if row.family == "hub"}
+        calls = []
+        original = instance._device_record
+
+        def count(device, *args):
+            calls.append(device.zid)
+            return original(device, *args)
+
+        monkeypatch.setattr(instance, "_device_record", count)
+        for fault in (True, True, False):
+            now[0] += 1
+            await emit(
+                DeviceInfoDocUpdate(
+                    "asset-home", (DeviceDocument("0", {"zid": "0", "faulted": fault}),)
+                )
+            )
+            current = {
+                row.identity.device_id: row for row in instance.snapshot() if row.family == "hub"
+            }
+            assert all(current[key] is old[key] for key in old if key != "0")
+            changed = observation(current["0"], "contact_open")
+            assert changed.value is fault and changed.observed_at == now[0]
+            assert observation(current["1"], "contact_open").observed_at == 100
+        assert calls == ["0", "0", "0"]
+        instance._store.mark_location_stale("home", runtime.epoch)
+        await instance._publish()
+        assert all(
+            row.source_health == "stale" for row in instance.snapshot() if row.family == "hub"
+        )
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 async def test_discovery_unions_alarm_and_lighting_locations_and_excludes_cameras():
     batches = []
     gateway = Gateway(
@@ -276,6 +340,59 @@ async def test_per_value_receipts_not_refreshed_by_unrelated_patch_and_disconnec
         sensor = records_by_kind(instance)["contact-sensor"]
         assert observation(sensor, "contact_open").status == "stale"
         assert observation(sensor, "contact_open").value is True
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "initial,patch,expected",
+    [
+        ({"motionStatus": "clear"}, {"faulted": True}, True),
+        ({"faulted": True}, {"motionStatus": "clear"}, False),
+        ({"faulted": True}, {"motionStatus": "unknown"}, None),
+        ({"motionStatus": "motion"}, {"motionStatus": "clear", "faulted": True}, None),
+        ({"motionStatus": "clear"}, {"motionStatus": "motion", "faulted": True}, True),
+    ],
+)
+async def test_motion_aliases_follow_the_same_document_as_the_receipt(initial, patch, expected):
+    clock = [100]
+    instance = provider(
+        Gateway({"base_stations": [{"id": 1, "location_id": "home"}]}), clock=lambda: clock[0]
+    )
+    try:
+        await instance.refresh()
+        hub = instance._runtimes["home"].transport
+        await hub.ready.wait()
+
+        def motion():
+            return observation(records_by_kind(instance)["motion-sensor"], "motion_detected")
+
+        def document(**fields):
+            return DeviceDocument("ms", {"zid": "ms", **fields})
+
+        await hub.message(
+            DeviceInfoDocList(
+                "asset-home", (document(deviceType="sensor.motion", commStatus="ok", **initial),)
+            )
+        )
+        clock[0] = 500
+        await hub.message(DeviceInfoDocUpdate("asset-home", (document(**patch),)))
+        assert motion().value is expected
+        assert motion().observed_at == (500 if expected is not None else None)
+        clock[0] = 900
+        await hub.message(DeviceInfoDocUpdate("asset-home", (document(batteryLevel=50),)))
+        assert motion().as_dict(now=900, max_age=360)["value"] is None
+        # A repeated alias may differ from the last effective state even when
+        # this field's raw value was already present in the merged document.
+        await hub.message(DeviceInfoDocUpdate("asset-home", (document(motionStatus="clear"),)))
+        assert motion().value is False and motion().observed_at == 900
+        await hub.message(
+            DeviceInfoDocList(
+                "asset-home", (document(deviceType="sensor.motion", commStatus="ok"),)
+            )
+        )
+        assert motion().value is None
     finally:
         await instance.close()
 
@@ -457,6 +574,56 @@ async def test_hub_inventory_limit_is_rejected_before_retaining_or_truncating_st
             await runtime.transport.message(oversized)
         assert instance.snapshot() == before
         assert len(instance._observation_times) == 1
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_complete_hub_inventory_withdraws_only_its_missing_devices_during_partial_discovery():
+    from halo_server.devices.catalog import DeviceCatalog
+
+    catalog = DeviceCatalog(PROFILE, 1, 1)
+    instance = provider(
+        Gateway(
+            {
+                "base_stations": [
+                    {"id": 1, "location_id": "home"},
+                    {"id": 2, "location_id": "other"},
+                ]
+            },
+            ("home", "other"),
+        ),
+        clock=lambda: 100,
+        on_snapshot=lambda alarms, lights, chimes, keypads, **snapshot: catalog.apply(**snapshot),
+    )
+
+    def rows():
+        return {row["id"]: row for row in catalog.snapshot(now=100)["devices"]}
+
+    try:
+        await instance.refresh()
+        home, other = (instance._runtimes[name] for name in ("home", "other"))
+        await asyncio.gather(home.transport.ready.wait(), other.transport.ready.wait())
+        sensor = next(
+            record for record in instance.snapshot() if record.identity.asset_id == "asset-home"
+        )
+        instance._store.mark_location_stale("other", other.epoch)
+        await home.transport.message(DeviceInfoDocUpdate("asset-home", ()))
+        assert rows()[sensor.key]["available"] is True and not catalog.complete
+        await home.transport.message(DeviceInfoDocList("asset-home", ()))
+        assert not catalog.complete
+        assert rows()[sensor.key]["available"] is False
+        assert rows()[sensor.key]["observed"]["contact_open"] is None
+        assert rows()[sensor.key]["unavailable_reason"] == "device-removed"
+        await instance._publish()
+        assert rows()[sensor.key]["source_health"] == "unavailable"
+        restored = DeviceDocument(
+            "sensor",
+            {"zid": "sensor", "deviceType": "sensor.contact", "commStatus": "ok", "faulted": True},
+        )
+        await home.transport.message(DeviceInfoDocList("asset-home", (restored,)))
+        assert rows()[sensor.key]["observed"]["contact_open"] is True
+        assert rows()[sensor.key]["available"] is True
     finally:
         await instance.close()
 

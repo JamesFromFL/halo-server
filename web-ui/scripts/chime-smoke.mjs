@@ -1,15 +1,16 @@
 /** Isolated Chime fixtures. Every write is handled locally; no Ring or HAP access. */
 import { testBrowser } from './browser-engine.mjs';
+import { expect } from '@playwright/test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { resolve, dirname, extname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const staticRoot = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  '../../src/halo_server/web/static',
-);
+const staticRoot =
+  process.env.HALO_STATIC_ROOT ??
+  resolve(dirname(fileURLToPath(import.meta.url)), '../../src/halo_server/web/static');
+assert.ok(staticRoot.startsWith('/'));
 const output = process.env.HALO_BROWSER_OUTPUT;
 if (output && !output.startsWith('/')) throw new Error('HALO_BROWSER_OUTPUT must be absolute');
 if (output) await mkdir(output, { recursive: true });
@@ -115,7 +116,7 @@ function snapshot() {
   owner.observed_at = now;
   return {
     schema: 1,
-    web: { boot_id: 'web-one', observed_at: now },
+    web: { observation_age_seconds: 0, boot_id: 'web-one', observed_at: now },
     daemon: { available: true, stale: false, observed_at: now, error: null },
     state: owner,
     cursor: 'fixture',
@@ -468,7 +469,10 @@ try {
     observed_revision: chime.observed_revision + 1,
   });
   publish();
-  if (await button('Use reported volume').count()) await button('Use reported volume').click();
+  await expect(observed('Observed volume')).toContainText('8 / 11');
+  await expect(volume).toBeEnabled();
+  await expect(volume).toHaveValue('8');
+  await expect(button('Use reported volume')).toHaveCount(0);
   for (const changes of [
     { authorization: 'unknown' },
     { authorization: 'denied' },

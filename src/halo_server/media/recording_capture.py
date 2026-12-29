@@ -25,7 +25,7 @@ from halo_server.media.h264 import (
     split_annexb,
 )
 from halo_server.media.manager import settle_owned
-from halo_server.media.opus import parse_opus
+from halo_server.media.opus import parse_opus, recording_loss_packet
 
 VIDEO_SECONDS = 12.0
 VIDEO_BYTES = 32 * 1024 * 1024
@@ -83,6 +83,7 @@ class RecordingHistorySnapshot:
     reduced_reason: str | None
     cursor: int
     event_at: float
+    has_video_input: bool = False
 
 
 class RecordingSourceBuffer:
@@ -182,6 +183,7 @@ class RecordingHistory:
         self._frame_ticks = None
         self._video_high_pts = None
         self._video_nonprogress = 0
+        self._last_audio_loss = None
 
     def clear(self, reason="source_retry"):
         self._lost_through = self.cursor
@@ -196,6 +198,7 @@ class RecordingHistory:
         self.reason = reason
         self._video_high_pts = None
         self._video_nonprogress = 0
+        self._last_audio_loss = None
 
     def configure(self, configuration):
         if configuration is None:
@@ -284,7 +287,19 @@ class RecordingHistory:
             # prevents an absent/stalled source from granting recording readiness.
             discontinuity = packet.received_at < previous[-1].received_at
             if kind == "audio":
-                discontinuity |= delta != parse_opus(previous[-1].payload).duration_samples
+                prior = parse_opus(previous[-1].payload)
+                missing = delta - prior.duration_samples
+                if missing:
+                    start = packet.rtp_timestamp - missing
+                    spacing = (
+                        None if self._last_audio_loss is None else start - self._last_audio_loss
+                    )
+                    # Keep only genuine packets in history. The decoder inside
+                    # the worker performs the matching, bounded concealment.
+                    if recording_loss_packet(prior, missing, spacing) is None:
+                        discontinuity = True
+                    else:
+                        self._last_audio_loss = start
             else:
                 high = self._video_high_pts
                 if high is None or packet.rtp_timestamp > high:
@@ -344,6 +359,7 @@ class RecordingHistory:
         self.sps, self.pps = other.sps, other.pps
         self._configuration_floor = getattr(other, "_configuration_floor", 0.0)
         self._source_cursors = dict(other._source_cursors)
+        self._last_audio_loss = other._last_audio_loss
         self._reorder, self._frame_ticks = other._reorder, other._frame_ticks
         self._video_high_pts, self._video_nonprogress = (
             other._video_high_pts,
@@ -457,6 +473,7 @@ class RecordingHistory:
             reason,
             self.cursor,
             event_at,
+            has_video_input=bool(self._video),
         )
 
     def raw_since(self, after_sequence):
@@ -550,6 +567,7 @@ class RecordingCapture:
                 ready=False,
                 available_video_seconds=0.0,
                 available_audio_seconds=0.0,
+                has_video_input=False,
                 reduced_reason="source_changed",
                 timing_mode="receipt_estimate",
             )

@@ -136,6 +136,16 @@
         no="Not ready"
       /></Row
     >
+    <Row
+      title="Browser changes"
+      subtitle={snapshot?.web.write_blocked_reason === 'capacity'
+        ? 'Operation journal full'
+        : snapshot?.web.write_blocked_reason === 'journal_unavailable'
+          ? 'Operation receipts unavailable'
+          : ''}
+    >
+      <Status value={snapshot?.web.accepting_operations ?? null} yes="Available" no="Paused" />
+    </Row>
     <Row title="Daemon diagnostics"
       ><Status
         value={typeof report.daemon_available === 'boolean' ? report.daemon_available : null}

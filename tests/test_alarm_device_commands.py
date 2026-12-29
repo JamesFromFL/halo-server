@@ -72,6 +72,7 @@ class Transport:
         self.sent = []
         self.requests = []
         self.before_send = None
+        self.after_confirm = None
         self.readback = None
 
     async def connect_once(self, *, epoch, stop_event, on_open, on_message):
@@ -91,6 +92,8 @@ class Transport:
             self.sent_event.set()
             if self.behavior == "confirm":
                 await self.message(DeviceInfoDocUpdate("asset", (panel(RAW[mode]),)))
+                if self.after_confirm:
+                    await self.after_confirm()
             elif self.behavior == "error":
                 raise AlarmTransportError("permission-denied")
             elif self.behavior == "blocked":
@@ -274,6 +277,134 @@ async def test_only_explicit_post_send_matching_panel_mode_confirms(kind):
             assert snapshot(instance)["outcome_unknown"]
             await transport.message(DeviceInfoDocList("asset", (panel("all"),)))
             assert not snapshot(instance)["outcome_unknown"]
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "initial,target,readback",
+    [
+        (AlarmMode.DISARMED, AlarmMode.AWAY, None),
+        (AlarmMode.AWAY, AlarmMode.DISARMED, None),
+        (AlarmMode.DISARMED, AlarmMode.AWAY, AlarmMode.HOME),
+        (AlarmMode.DISARMED, AlarmMode.AWAY, AlarmMode.AWAY),
+    ],
+)
+async def test_reversal_during_send_reports_latest_mode_without_replay(initial, target, readback):
+    instance = await setup()
+    transport = instance._runtimes["home"].transport
+
+    async def reverse():
+        await transport.message(DeviceInfoDocUpdate("asset", (panel(RAW[initial]),)))
+
+    transport.after_confirm = reverse
+    if readback is not None:
+        transport.readback = DeviceInfoDocList("asset", (panel(RAW[readback]),))
+    try:
+        await reverse()
+        latest = str(readback or initial)
+        result = await command(instance, str(target))
+        assert result == {
+            "status": "uncertain",
+            "code": "outcome-unknown",
+            "possibly_sent": True,
+            "mode": latest,
+        }
+        assert snapshot(instance)["mode"] == latest
+        assert snapshot(instance)["outcome_unknown"] is (readback is None)
+        if readback is None:
+            assert (await command(instance, str(target)))["code"] == "outcome-unknown"
+        assert transport.requests == [("asset", transport.epoch)]
+        assert transport.sent == [("asset", "panel", target, transport.epoch)]
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "admission",
+        "account",
+        "ownership",
+        "epoch",
+        "panel-reappears",
+        "offline",
+        "unknown-mode",
+        "stale",
+    ],
+)
+async def test_unavailable_after_first_match_cannot_confirm(change):
+    active = [True]
+    permit = [True]
+    clock = [100.0]
+    instance = await setup(admission=lambda: active[0], monotonic_clock=lambda: clock[0])
+    runtime = instance._runtimes["home"]
+    transport = runtime.transport
+
+    async def supersede():
+        if change == "admission":
+            permit[0] = False
+        elif change == "account":
+            active[0] = False
+        elif change == "ownership":
+            instance._gateway.devices["base_stations"][0]["owned"] = False
+            await instance.refresh()
+        elif change == "epoch":
+            runtime.epoch = instance._store.begin_epoch("home")
+            await instance._opened(
+                runtime, runtime.epoch, (AlarmTicketAsset("asset", "base_station_v1", "online"),)
+            )
+            await instance._message(
+                runtime, runtime.epoch, DeviceInfoDocList("asset", (panel("all"),))
+            )
+        elif change == "panel-reappears":
+            await transport.message(DeviceInfoDocList("asset", ()))
+            await transport.message(DeviceInfoDocList("asset", (panel("all"),)))
+        elif change == "offline":
+            await transport.message(
+                DeviceInfoDocUpdate("asset", (panel("all", commStatus="down"),))
+            )
+        elif change == "unknown-mode":
+            await transport.message(DeviceInfoDocUpdate("asset", (panel("future-mode"),)))
+        else:
+            clock[0] += 121
+
+    transport.after_confirm = supersede
+    try:
+        result = await command(instance, admission=lambda: permit[0])
+        assert result == {
+            "status": "uncertain",
+            "code": "outcome-unknown",
+            "possibly_sent": True,
+            "mode": None,
+        }
+        assert transport.sent == [("asset", "panel", AlarmMode.AWAY, transport.epoch)]
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_newer_exit_delay_and_battery_update_preserve_mode_confirmation():
+    instance = await setup()
+    transport = instance._runtimes["home"].transport
+
+    async def update():
+        await transport.message(
+            DeviceInfoDocUpdate("asset", (panel("all", transitionDelayEndTimestamp=1000),))
+        )
+        await transport.message(
+            DeviceInfoDocUpdate(
+                "asset", (DeviceDocument("panel", {"zid": "panel", "batteryLevel": 50}),)
+            )
+        )
+
+    transport.after_confirm = update
+    try:
+        assert (await command(instance))["status"] == "confirmed"
+        assert snapshot(instance)["phase"] == "exit-delay"
+        assert len(transport.sent) == 1 and not transport.requests
     finally:
         await instance.close()
 

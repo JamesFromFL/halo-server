@@ -110,6 +110,12 @@ _TRACE_ERROR_CODES = frozenset(
         "media_saturated",
         "media_failed",
         "source_timeout",
+        "no_keyframe",
+        "continuity",
+        "audio_alignment",
+        "cadence",
+        "encoder",
+        "transport",
         "receiver_timeout",
         "authority_changed",
         "policy_denied",
@@ -309,6 +315,11 @@ class _Session:
     reports: asyncio.Task | None = None
     repair_worker: asyncio.Task | None = None
     cleanup: asyncio.Task | None = None
+    cleanup_attempts: int = 0
+    cleanup_retry_at: float = 0.0
+    cleanup_started: float | None = None
+    cleanup_stages: set[str] = field(default_factory=set)
+    cleanup_completed: set[str] = field(default_factory=set)
     failure: str | None = None
     adapter_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -341,6 +352,7 @@ class _Session:
     timeline: LiveTimeline | None = None
     timing_mode: str = "receiver_estimated"
     trace_first_frame: bool = False
+    trace_id: str = field(default_factory=lambda: secrets.token_hex(6))
     trace_terminal: bool = False
     metrics: StreamMetrics = field(default_factory=_video_metrics)
     receiver_stats: ReceiverReportStats = field(default_factory=ReceiverReportStats)
@@ -462,11 +474,15 @@ class HomeKitLiveManager:
             else None
         )
         return {
+            "trace_id": session.trace_id,
             "state": _trace_label(
                 session.state, {"prepared", "starting", "active", "failed", "stopped"}
             ),
             "retired": session.retired,
             "cleanup_pending": session.failure is not None,
+            "cleanup_stages": sorted(session.cleanup_stages),
+            "cleanup_attempts": session.cleanup_attempts,
+            "cleanup_ms": _trace_age(now, session.cleanup_started),
             "elapsed_ms": _trace_age(now, session.prepared_at),
             "active_elapsed_ms": _trace_age(
                 session.terminal_at if session.terminal_at is not None else now,
@@ -546,7 +562,7 @@ class HomeKitLiveManager:
             _log.info(
                 "HomeKit live start width=%d height=%d fps=%d profile=%s level=%s "
                 "bitrate_kbps=%d mtu=%d payload_type=%d audio=%s audio_rate=%s "
-                "audio_packet_ms=%s audio_bitrate_kbps=%s",
+                "audio_packet_ms=%s audio_bitrate_kbps=%s trace_id=%s",
                 config.width,
                 config.height,
                 config.fps,
@@ -559,6 +575,7 @@ class HomeKitLiveManager:
                 audio.sample_rate if audio is not None else None,
                 audio.packet_time if audio is not None else None,
                 audio.max_bit_rate if audio is not None else None,
+                session.trace_id,
             )
         except Exception:
             pass  # Diagnostic output must never change admission or retirement.
@@ -580,11 +597,16 @@ class HomeKitLiveManager:
             error_class = (
                 _trace_label(type(error).__name__, _TRACE_ERRORS) if error is not None else "none"
             )
-            error_code = (
-                _trace_label(error.code, _TRACE_ERROR_CODES)
-                if isinstance(error, HomeKitOperationError)
-                else "none"
-            )
+            if isinstance(error, HomeKitOperationError):
+                error_code = _trace_label(error.code, _TRACE_ERROR_CODES)
+            elif error_class in {"VideoTransformError", "AudioTransformError", "H264Error"}:
+                error_code = "encoder"
+            elif error_class in {"TimelineError", "OpusError"}:
+                error_code = "audio_alignment" if stage == "audio_send" else "continuity"
+            elif isinstance(error, OSError) or error_class in {"SrtpError", "RtpError"}:
+                error_code = "transport"
+            else:
+                error_code = "none"
             number = getattr(error, "errno", None) if isinstance(error, OSError) else None
             number = number if type(number) is int and 0 <= number <= 4095 else None
             session.terminal = {
@@ -601,7 +623,7 @@ class HomeKitLiveManager:
                 "HomeKit live terminal stage=%s reason=%s error_class=%s error_code=%s "
                 "errno=%s state=%s mode=%s first_frame=%s video_packets=%d video_octets=%d "
                 "audio_packets=%d audio_octets=%d elapsed_ms=%s "
-                "source_age_ms=%s feedback_age_ms=%s",
+                "source_age_ms=%s feedback_age_ms=%s trace_id=%s",
                 _trace_label(stage, _TRACE_STAGES),
                 _trace_label(reason, _TRACE_REASONS),
                 error_class,
@@ -619,6 +641,7 @@ class HomeKitLiveManager:
                 _trace_age(now, session.prepared_at),
                 _trace_age(now, session.last_source),
                 _trace_age(now, session.last_feedback),
+                session.trace_id,
             )
         except Exception:
             pass
@@ -777,6 +800,18 @@ class HomeKitLiveManager:
             if secure is not None:
                 secure.close()
             raise
+
+    def update_audio_gains(self, boot, scope, *, microphone_volume, speaker_volume):
+        """Update every viewer of this exact source without changing ownership."""
+        for session in self._sessions.values():
+            if session.retired or session.boot != boot or session.scope != scope:
+                continue
+            if session.audio is None or session.audio_config is None:
+                continue
+            session.audio_config = replace(session.audio_config, gain=microphone_volume)
+            session.speaker_volume = speaker_volume
+            if session.state == "active":
+                session.audio.update_gains(microphone_volume, speaker_volume)
 
     async def start(
         self,
@@ -1042,6 +1077,13 @@ class HomeKitLiveManager:
             if getattr(session.adapter, "mode", None) in {"copy", "waiting"}:
                 session.upstream_keyframe_pending = True
 
+    def _rejoin_source(self, session):
+        # A fresh reader with no cursor also reports resynchronized while
+        # waiting for its first IDR. Only a viewer that has received a complete
+        # picture can lose continuity and start the shorter recovery timer.
+        session.source_rejoin_pending = True
+        self._need_idr(session, bounded=session.trace_first_frame)
+
     async def _request_upstream_keyframe(self, session):
         # Run between completed batches, before the next source read. Never
         # age an already-read fresh AU while waiting for source feedback.
@@ -1079,11 +1121,30 @@ class HomeKitLiveManager:
         )
 
     def _check_recovery(self, session):
-        if session.recovery_since is not None and (
-            session.recovery_attempts >= MAX_RECOVERY_IDRS
-            or self._clock() - session.recovery_since >= RECOVERY_SECONDS
-        ):
+        # Repeated infeasible IDRs are real saturation even at startup.
+        # Only established playback has a separate elapsed recovery budget.
+        if session.recovery_attempts >= MAX_RECOVERY_IDRS:
             raise HomeKitOperationError("media_saturated")
+        if (
+            session.recovery_since is not None
+            and self._clock() - session.recovery_since >= RECOVERY_SECONDS
+        ):
+            raise HomeKitOperationError(
+                "media_saturated" if session.recovery_attempts else "no_keyframe"
+            )
+
+    def _source_time_remaining(self, session):
+        # Until the first complete picture, input that yields no usable output
+        # must not extend startup. Afterward retain the rolling source timeout.
+        since = session.last_source
+        if not session.trace_first_frame and session.active_started_at is not None:
+            since = session.active_started_at
+        remaining = SOURCE_SECONDS - (self._clock() - since)
+        if remaining <= 0:
+            if not session.trace_first_frame and session.diagnostic_source_pts is not None:
+                raise HomeKitOperationError("no_keyframe")
+            raise HomeKitOperationError("source_timeout")
+        return remaining
 
     def _stale_access_unit(self, session, output):
         # A stale actual IDR may have consumed the adapter's pending force.
@@ -1091,7 +1152,7 @@ class HomeKitLiveManager:
         with contextlib.suppress(RtpError):
             if any(nal[0] & 31 == 5 for nal in annexb_nalus(output.payload)):
                 session.idr_requested = False
-        self._need_idr(session)
+        self._need_idr(session, bounded=session.trace_first_frame)
         self._check_recovery(session)
 
     def _actual_idr(self, session, output):
@@ -1122,7 +1183,7 @@ class HomeKitLiveManager:
 
     def _reject_access_unit(self, session, *, idr, partial=False):
         session.idr_requested = False
-        self._need_idr(session)
+        self._need_idr(session, bounded=session.trace_first_frame)
         if idr:
             session.recovery_attempts += 1
             _measure(session, "count", "recovery_idr_rejected")
@@ -1246,7 +1307,9 @@ class HomeKitLiveManager:
                 self._check_recovery(session)
                 await self._request_upstream_keyframe(session)
                 read_started = self._clock()
-                batch = await session.handle.read(timeout=0.25)
+                batch = await session.handle.read(
+                    timeout=min(0.25, self._source_time_remaining(session))
+                )
                 now = self._clock()
                 _measure(session, "observe", "source_read", max(0, now - read_started))
                 _measure(session, "maximum", "batch_packets", len(batch.packets))
@@ -1254,8 +1317,7 @@ class HomeKitLiveManager:
                     if not await session.handle.renew():
                         raise HomeKitOperationError("authority_changed")
                     session.last_renewal = now
-                if now - session.last_source > SOURCE_SECONDS:
-                    raise HomeKitOperationError("source_timeout")
+                self._source_time_remaining(session)
                 if session.capture_epoch != batch.capture_epoch:
                     if session.capture_epoch is not None:
                         _measure(session, "count", "epoch_changes")
@@ -1264,8 +1326,7 @@ class HomeKitLiveManager:
                     self._reset_video_recovery(session)
                     session.capture_epoch = batch.capture_epoch
                 elif batch.resynchronized:
-                    self._need_idr(session)
-                    session.source_rejoin_pending = True
+                    self._rejoin_source(session)
                 self._check_recovery(session)
                 for packet in batch.packets:
                     if packet.stream is not MediaStreamKind.VIDEO:
@@ -1283,8 +1344,7 @@ class HomeKitLiveManager:
                             reset = getattr(session.handle, "reset_video_reader", None)
                             if callable(reset):
                                 reset()
-                            session.source_rejoin_pending = True
-                            self._need_idr(session)
+                            self._rejoin_source(session)
                             break
                         if session.source_rejoin_pending:
                             if 5 not in packet.h264_nal_types:
@@ -1313,6 +1373,14 @@ class HomeKitLiveManager:
                             capture_epoch=packet.capture_epoch,
                             received_at=packet.received_at,
                         )
+                        if (
+                            not outputs
+                            and not session.awaiting_idr
+                            and getattr(session.adapter, "waiting_for_keyframe", False)
+                        ):
+                            # A rejected copy delta cannot seed the encoder.
+                            # Request the next IDR before the next source read.
+                            self._rejoin_source(session)
                         if session.diagnostic_trace is not None:
                             _diagnostic(
                                 session,
@@ -1431,7 +1499,7 @@ class HomeKitLiveManager:
         async with session.send_lock:
             self._current(session)
             if session.handle.capture_epoch != epoch:
-                self._need_idr(session)
+                self._rejoin_source(session)
                 raise _SourceChanged
             if self._clock() > deadline:
                 _measure(session, "count", "access_unit_deadline_rejected")
@@ -1532,7 +1600,7 @@ class HomeKitLiveManager:
                     raise
                 return self._reject_access_unit(session, idr=idr, partial=session.packets > before)
             except _SourceChanged:
-                self._need_idr(session)
+                self._rejoin_source(session)
                 raise
             if idr and revision == session.recovery_revision:
                 session.awaiting_idr = session.idr_requested = False
@@ -1566,13 +1634,14 @@ class HomeKitLiveManager:
             with contextlib.suppress(Exception):
                 _log.info(
                     "HomeKit live first_frame mode=%s keyframe=%s bytes=%d video_packets=%d "
-                    "elapsed_ms=%s source_age_ms=%s",
+                    "elapsed_ms=%s source_age_ms=%s trace_id=%s",
                     _trace_label(output.mode, {"copy", "adapt"}),
                     idr,
                     len(output.payload),
                     session.packets,
                     _trace_age(self._clock(), session.prepared_at),
                     _trace_age(self._clock(), received_at),
+                    session.trace_id,
                 )
         return True
 
@@ -1855,15 +1924,23 @@ class HomeKitLiveManager:
     async def refresh(self):
         for session in tuple(self._sessions.values()):
             if session.retired:
+                if (
+                    session.failure is not None
+                    and session.cleanup is not None
+                    and session.cleanup.done()
+                    and self._clock() >= session.cleanup_retry_at
+                ):
+                    self._start_cleanup(session)
                 continue
             try:
                 self._current(session)
             except HomeKitOperationError:
                 self._end(session, "authority_changed")
             else:
-                if session.state == "active" and session.recovery_since is not None:
+                if session.state == "active":
                     try:
                         self._check_recovery(session)
+                        self._source_time_remaining(session)
                     except HomeKitOperationError as error:
                         self._end(session, "media_failed", stage="video_send", error=error)
                         continue
@@ -1892,16 +1969,22 @@ class HomeKitLiveManager:
             if expires <= self._clock():
                 del self._stopped[key]
 
-    async def _settle_retirement(self, session):
-        self._trace_terminal(session, "lifecycle", "retirement")
-        session.retired = True
-        self._close_socket(session)
+    def _start_cleanup(self, session):
         if session.cleanup is None or session.cleanup.done() and session.failure is not None:
             session.cleanup = asyncio.create_task(
                 self._cleanup(session), name="homekit-video-cleanup"
             )
             session.cleanup.add_done_callback(_observed)
-        waiter = asyncio.create_task(self._wait_cleanup(session), name="homekit-video-cleanup-wait")
+        return session.cleanup
+
+    async def _settle_retirement(self, session):
+        self._trace_terminal(session, "lifecycle", "retirement")
+        session.retired = True
+        self._close_socket(session)
+        cleanup = self._start_cleanup(session)
+        waiter = asyncio.create_task(
+            self._wait_cleanup(session, cleanup), name="homekit-video-cleanup-wait"
+        )
         waiter.add_done_callback(_observed)
         try:
             await asyncio.shield(waiter)
@@ -1910,15 +1993,32 @@ class HomeKitLiveManager:
                 await settle_owned(waiter)
             raise
 
-    async def _wait_cleanup(self, session):
-        _, pending = await asyncio.wait({session.cleanup}, timeout=CLEANUP_SECONDS)
+    async def _wait_cleanup(self, session, cleanup):
+        _, pending = await asyncio.wait({cleanup}, timeout=CLEANUP_SECONDS)
         if pending:
             session.failure = "cleanup_pending"
             session.state = "failed"
             raise HomeKitOperationError("cleanup_pending")
-        await session.cleanup
+        await cleanup
+
+    @staticmethod
+    async def _release_stage(session, stage):
+        resource = getattr(session, stage)
+        if stage == "adapter":
+            async with session.adapter_lock:
+                await resource.close()
+        elif stage == "secure":
+            resource.close()
+        else:
+            await resource.close()
+        session.cleanup_completed.add(stage)
+        session.cleanup_stages.remove(stage)
 
     async def _cleanup(self, session):
+        if session.cleanup_started is None:
+            session.cleanup_started = self._clock()
+        session.cleanup_attempts += 1
+        session.cleanup_stages = {"senders"}
         tasks = tuple(
             task
             for task in (
@@ -1938,18 +2038,27 @@ class HomeKitLiveManager:
                 _, pending = await asyncio.wait(tasks, timeout=CLEANUP_SECONDS)
                 if pending:
                     raise HomeKitOperationError("cleanup_pending")
-            if session.audio is not None:
-                await session.audio.close()
-            if session.adapter is not None:
-                async with session.adapter_lock:
-                    await session.adapter.close()
-            if session.handle is not None:
-                await session.handle.close()
+            # The senders are fenced and joined. A blocked codec must not
+            # prevent the independent capture or speaker claims from closing.
+            session.cleanup_stages = {
+                name
+                for name in ("audio", "adapter", "handle", "secure")
+                if name not in session.cleanup_completed and getattr(session, name) is not None
+            }
+            results = await asyncio.gather(
+                *(self._release_stage(session, name) for name in sorted(session.cleanup_stages)),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
         except BaseException:
             session.failure = "cleanup_pending"
             session.state = "failed"
+            session.cleanup_retry_at = self._clock() + 0.25 * 2 ** min(
+                5, session.cleanup_attempts - 1
+            )
             raise
-        session.secure.close()
         session.retransmit.clear()
         session.retransmit_bytes = 0
         session.repair_queue.fence()

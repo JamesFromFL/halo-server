@@ -32,9 +32,26 @@ the Python package; the running interface needs no frontend Node process, CDN,
 remote font, or dependency download. Existing managed release qualification
 still applies to the Python daemon and HAP adapter.
 
-The browser acceptance harness starts a temporary HTTPS companion with seven
-synthetic cameras, uses the real owner API, and checks that viewing the interface
-never opens media. With the pinned Playwright Chromium installed:
+The browser suite starts a temporary HTTPS companion with seven synthetic
+cameras, uses the real owner API, and checks that viewing the interface never
+opens media. It also runs the shell, pairing, cached upgrade and specialized
+device workflows. Run both engines from the repository root after building
+the console and installing the pinned Playwright browsers.
+
+```sh
+(cd web-ui && npm exec -- playwright install chromium firefox)
+python scripts/check_web_suite.py --browser chromium --output /tmp/halo-browser-evidence
+python scripts/check_web_suite.py --browser firefox --output /tmp/halo-browser-evidence
+```
+
+The suite separates evidence by browser and workflow. CI adds `--installed`
+in an isolated environment containing the built wheel. The standalone device
+fixtures then serve that wheel's console assets. The non-camera test checks
+that a camera detail view reads controls, pairing, privacy, recording and
+selection once on entry and once at ten seconds. A battery update between
+those reads must not trigger another request.
+
+For a focused HTTPS check, run the individual driver.
 
 ```sh
 python scripts/check_web_browser.py --output /tmp/halo-browser-evidence
@@ -42,13 +59,12 @@ python scripts/check_web_pairing_browser.py --output /tmp/halo-pairing-evidence
 python scripts/check_web_upgrade_browser.py --output /tmp/halo-upgrade-evidence
 ```
 
-Use `--installed` with an isolated environment containing the built wheel to
-exercise the installed package. The pairing regression uses real HTTPS, password
+The pairing regression uses real HTTPS, password
 verification and status events with synthetic pairing metadata. It checks that
 a password-confirmed reveal survives session rotation and still clears when
-visibility, navigation or authentication changes. Neither harness uses a real
-Ring account. Set `HALO_BROWSER=firefox` to run the same browser flows with the
-pinned Playwright Firefox installation; Chromium remains the default. The
+visibility, navigation or authentication changes. All fixtures use synthetic
+accounts. Set `HALO_BROWSER=firefox` to run an individual driver in Firefox.
+Chromium remains the default. The
 upgrade harness keeps the browser cache across a server change and verifies an
 ordinary reload even when release files share identical sizes and timestamps.
 
@@ -141,23 +157,41 @@ This revokes web authentication and issues a new enrollment code. Use `admin`
 and choose a replacement password privately in the browser. Recovery preserves
 Ring credentials, HomeKit pairing, device selection, and recording preferences.
 
-Adding the fixed owner username does not change the stored password format or
-raise the managed release reader floor. An explicit rollback to a retained web
-release from before this change restores its password-only sign-in form; use the
-same current Halo password there. That older interface still requires password
-authentication. Returning to this release restores the `admin` username field.
-Release rollback never restores an older password or other mutable state.
+The fixed owner username preserves the stored password format. Managed releases
+with support for emptied registries after owner reclamation require reader 19. The
+release operator rejects rollback to older readers after the floor advances.
+A compatible rollback keeps the current password and other mutable state.
 
 ## Everyday use
 
+The console shares one small live summary and reads additional pages of
+inventory and activity when a screen needs them. Reconnecting clients receive
+a current summary. When the account or inventory changes during a read, the
+console discards the outdated pages and retries with the next observation.
+
+When opening an authenticator app, leave the Settings page open. Returning
+to the same signed-in tab offers **Resume verification**. Halo clears sensitive
+inputs while hidden. The original five-minute deadline and attempt limit
+remain in force. Account or session changes require a fresh sign-in flow.
+Managed restart asks for your Halo password before sending the command.
+Compatibility fields are locked while a save is in progress.
+
 - **Overview** shows current daemon, Ring event, and HomeKit publication facts.
-  Unknown and stale observations stay visibly unknown or stale.
+  It reports unavailable alerts and publication separately from web availability.
+  The companion measures the age of each observation. The browser uses elapsed
+  time since receipt and treats a 15-second-old observation as stale even when
+  its own clock differs from the server clock.
 - **Devices** lists current cameras and their evidenced capabilities. Selection,
   publication, pairing, source availability, and recording are separate states.
+  **Needs attention** includes unavailable sources and selected cameras with
+  blocked access, unconfirmed publication or delivery failures. Camera details
+  refresh independently on relevant changes and every ten seconds while open.
 - **Integrations** manages the existing HomeKit integration. Selecting a camera
   does not mean it has been paired or that live viewing has been tested.
-- **Activity** is bounded recent session activity. It clears on account change
-  and daemon restart and is not a complete historical audit.
+- **Activity** shows the most recent 256 session entries. It clears on account
+  change and daemon restart. Repeated deliveries of one physical event count
+  once. A requested operation and its outcome are separate from an observed
+  device event. Device labels follow the current catalog across renames.
 - **Diagnostics** runs bounded Halo Doctor checks and downloads an allowlisted
   support report. Advanced probes are explicit actions.
 - **Settings** separates saved and applied configuration. Saving never restarts
@@ -176,8 +210,27 @@ may temporarily interrupt the HomeKit adapter. Resume an existing pending reset
 by its original operation ID rather than starting another reset.
 
 Camera light and siren responses distinguish accepted, rejected, and unknown outcomes.
-An accepted command is not proof of the physical device state. The existing
-30-second siren bound remains in force.
+Check the device itself if you need to verify a command took effect. The siren
+request lasts up to 30 seconds.
+
+**Stop** remains available while camera details load, settings save or a siren
+start is pending, provided Halo still has current information for that camera.
+Stop cancels queued starts for the same camera. If a start has already reached
+Ring, Halo orders Stop after it. Check the separate **Siren Stop request** result
+if you see responses for both actions.
+
+The browser and managed daemon restart journals retain pending and uncertain
+requests. When old completed receipts expire, Halo keeps their UUIDs in private
+`*-expired-*.json` files and rejects those IDs if they appear again. Preserve
+those files with their journals when backing up or moving state. The UUID index
+grows with completed operations. It holds no command parameters or results.
+
+Each web journal can hold up to 4,096 unresolved requests within its 4 MiB
+limit. **Overview** and **Diagnostics** report when the journal is full or a
+receipt cannot be saved. The console stays readable. Stop uses its own journal
+and remains available if the ordinary journal is full. If Halo cannot record a
+new Stop request, it cannot send it. Halo never automatically retries an
+uncertain command.
 
 ### Event recording
 
@@ -202,8 +255,10 @@ or guaranteed pre-event footage. A clip can miss the start of the event.
 | Unknown | Refresh camera details to get a current, recognized status. |
 
 Expand **Recording activity** to see which steps Halo observed for this
-camera. Refresh the camera details for an updated view. The panel shows the
-last time and outcome of each observed stage during this service run. It
+camera. The panel shows a five-minute session reference, stage offsets relative
+to the Ring event, available history and a bounded failure reason when known.
+Use the [cold-start trial](homekit-acceptance.md#record-one-cold-start-trial)
+to measure actual opening loss in a playable clip. The panel
 keeps no pictures, audio, pairing codes or event payloads.
 
 - A restored format came from saved settings. It cannot confirm a new write by the hub.
@@ -285,8 +340,9 @@ No mode is changed by enabling the preference, restarting, or importing a device
 Halo requires explicit Ring owner-role evidence and fresh panel state. Ring still
 enforces account and subscription permissions; unknown or shared roles currently
 remain read-only. Web mode changes require confirmation and recent authentication.
-Only a fresh reported target mode confirms success. An uncertain result requires
-checking the observed state; the same operation is never automatically replayed.
+Halo checks the latest fresh panel report before confirming success. If the
+panel changes back or goes offline before confirmation, the result is uncertain.
+Check the observed state. Halo never automatically replays the command.
 
 Arming cannot bypass open/faulted sensors, and Night mode is not mapped to another
 mode. Panic, emergency dispatch, siren activation and active-alarm cancellation
@@ -317,9 +373,11 @@ command is never automatically resent. **Check outcome** retrieves the existing
 operation; use newer observed state to resolve an old receipt only when Halo
 offers that action. Disabling controls preserves monitoring and HomeKit identity.
 
-Brightness is not exposed by this wave. Camera-integrated lights keep their own
-interface; camera, individual and group lighting commands share one account-wide
-guard against overlapping writes.
+Brightness is unavailable for individual lights. Camera-integrated lights keep
+their own controls. Commands for separate Beams lights can run together.
+Halo blocks conflicting commands for the same light or overlapping groups.
+If Halo cannot establish which Beams lights belong to a group, it treats lights
+at that location as possible members and requests fresh reports after a change.
 
 ## Lighting groups
 

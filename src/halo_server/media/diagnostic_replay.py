@@ -217,6 +217,7 @@ async def replay_audio(artifact):
     from aiortc.rtcrtpreceiver import RTCRtpReceiver
     from aiortc.rtp import RtpPacket
 
+    from halo_server.media import aiortc_compat as rtc
     from halo_server.media.diagnostic_ingress import install_audio_jitter_trace
 
     rows = [
@@ -266,8 +267,8 @@ async def replay_audio(artifact):
                     }
                 )
 
-        receiver._RTCRtpReceiver__decoder_queue = Queue(current, frames)
-        receiver._RTCRtpReceiver__decoder_thread = True
+        setattr(receiver, rtc.DECODER_QUEUE, Queue(current, frames))
+        setattr(receiver, rtc.DECODER_THREAD, True)
         install_audio_jitter_trace(
             receiver, Observer(current, jitter), clock=lambda current=current: current[0] / 1e9
         )
@@ -280,7 +281,7 @@ async def replay_audio(artifact):
             sequence, timestamp, payload_type = values
             if not (0 <= sequence < 65536 and 0 <= timestamp < 2**32 and 0 <= payload_type < 128):
                 raise CaptureReadError("invalid_rtp_replay_metadata")
-            receiver._RTCRtpReceiver__codecs[payload_type] = RTCRtpCodecParameters(
+            getattr(receiver, rtc.CODECS)[payload_type] = RTCRtpCodecParameters(
                 mimeType="audio/opus", clockRate=48000, channels=2, payloadType=payload_type
             )
             packet = RtpPacket(

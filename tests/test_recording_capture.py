@@ -206,6 +206,28 @@ def test_history_stale_during_delivery_pause_recovers_without_clearing_continuou
     assert len(history._video) == 54 and len(history._audio) == 262
 
 
+def test_isolated_opus_loss_preserves_real_history_but_repeated_loss_fences_it():
+    now = [0.0]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    fill(history, now)
+    before = history.snapshot(event_at=now[0])
+    now[0] = 5.24
+    history.append(packet("audio", 263, 5240 * 48, now[0]))
+    after = history.snapshot(event_at=now[0])
+    assert before.ready and after.ready and after.config_epoch == before.config_epoch
+    assert tuple(history.raw_since(before.cursor)) == (after.samples[-1],)
+    assert after.samples[-1].rtp_timestamp == 5240 * 48
+    assert after.samples[0] == before.samples[0]
+    # Seeding a second reader cannot reset the loss allowance.
+    seeded = RecordingHistory(audio=True, clock=lambda: now[0])
+    seeded.seed(history)
+    now[0] = 5.28
+    for reader in (history, seeded):
+        reader.append(packet("audio", 265, 5280 * 48, now[0]))
+        assert reader.config_epoch > before.config_epoch and not reader._video
+        assert reader.reason == "source_discontinuity"
+
+
 @pytest.mark.parametrize("kind", ["video", "audio"])
 def test_history_true_media_gap_still_clears_both_lanes_with_fresh_receipts(kind):
     now = [0.0]
@@ -213,9 +235,8 @@ def test_history_true_media_gap_still_clears_both_lanes_with_fresh_receipts(kind
     fill(history, now)
     before = history.snapshot(event_at=now[0])
     now[0] = 5.22
-    # Missing one 20 ms Opus packet is already a true audio discontinuity;
-    # video retains its existing bounded presentation-timeline gap check.
-    stamp = 6 * 90000 if kind == "video" else 5_240 * 48
+    # Two missing packets exceed the single-packet concealment limit.
+    stamp = 6 * 90000 if kind == "video" else 5_260 * 48
     history.append(packet(kind, 1000, stamp, now[0], key=kind == "video"))
     after = history.snapshot(event_at=now[0])
     assert not after.ready and history.reason == "source_discontinuity"

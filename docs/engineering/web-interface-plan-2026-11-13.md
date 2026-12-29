@@ -64,12 +64,16 @@ The patterns follow GNOME's [sidebars](https://developer.gnome.org/hig/patterns/
 and [adaptive layout](https://developer.gnome.org/hig/guidelines/adaptive.html)
 guidance, translated into semantic browser controls.
 
-Local design references:
+These external design references belong to the [Halo GTK repository](https://github.com/JamesFromFL/halo-gtk).
+Paths are relative to that repository at the time of this design study.
 
-- [Halo GTK window and navigation](../../../halo-gtk/src/halo_gtk/window.py), especially `_NAV_ITEMS`, `_build_ui`, and the 900 px breakpoint.
-- [Halo GTK style definitions](../../../halo-gtk/src/halo_gtk/ui_style.py).
-- [Settings groups](../../../halo-gtk/src/halo_gtk/settings_page.py) and [adaptive settings window](../../../halo-gtk/src/halo_gtk/settings_window.py).
-- [Dashboard reference](../../../halo-gtk/doc/images/halo-dashboard.webp) and [settings reference](../../../halo-gtk/doc/images/halo-settings.webp).
+- Window and navigation in `src/halo_gtk/window.py`, especially `_NAV_ITEMS`,
+  `_build_ui`, and the 900 px breakpoint.
+- Styles in `src/halo_gtk/ui_style.py`.
+- Settings groups in `src/halo_gtk/settings_page.py` and the adaptive window
+  in `src/halo_gtk/settings_window.py`.
+- Dashboard and settings references in `doc/images/halo-dashboard.webp`
+  and `doc/images/halo-settings.webp`.
 
 ## Navigation and first-release capabilities
 

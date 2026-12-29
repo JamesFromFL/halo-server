@@ -19,10 +19,10 @@ from fractions import Fraction
 import aiortc
 from av import AudioFrame
 
+from halo_server.media import aiortc_compat as rtc
 from halo_server.media.opus import MAX_OPUS_PACKET, MAX_OPUS_SAMPLES, parse_opus
+from halo_server.sdk_contracts import AIORTC_VERSION
 
-_PINNED_VERSION = "1.15.0"
-_THREAD_ATTRIBUTE = "_RTCRtpReceiver__decoder_thread"
 _COUNTER_MAX = 2**53 - 1
 MAX_INPUT_PACKETS = 4
 MAX_PCM_FRAMES = 64
@@ -114,7 +114,7 @@ class DecodedAudioLane:
     """One decoder thread, one notified handoff and one retained PCM consumer."""
 
     def __init__(self, loop=None, on_discontinuity=None):
-        if str(getattr(aiortc, "__version__", "unknown")) != _PINNED_VERSION:
+        if str(getattr(aiortc, "__version__", "unknown")) != AIORTC_VERSION:
             raise DecodedAudioError("unsupported_aiortc")
         if loop is None:
             with contextlib.suppress(RuntimeError):
@@ -370,9 +370,9 @@ class DecodedAudioLane:
             self._condition.notify_all()
 
     def attach_track(self, track, receiver=None):
-        if receiver is not None and not hasattr(receiver, _THREAD_ATTRIBUTE):
+        if receiver is not None and not hasattr(receiver, rtc.DECODER_THREAD):
             raise DecodedAudioError("thread_contract_changed")
-        if receiver is not None and getattr(receiver, _THREAD_ATTRIBUTE, None) is not None:
+        if receiver is not None and getattr(receiver, rtc.DECODER_THREAD, None) is not None:
             raise DecodedAudioError("decoder_already_started")
         if receiver is not None and hasattr(receiver, "_track") and receiver._track is not track:
             raise DecodedAudioError("track_contract_changed")
@@ -414,11 +414,11 @@ class DecodedAudioLane:
         self.fence()
         if type(timeout) not in {int, float} or not math.isfinite(timeout) or timeout < 0:
             raise DecodedAudioError("invalid_retirement_timeout")
-        if (receiver is not None and not hasattr(receiver, _THREAD_ATTRIBUTE)) or (
+        if (receiver is not None and not hasattr(receiver, rtc.DECODER_THREAD)) or (
             receiver is None and self._decoder_seen
         ):
             raise DecodedAudioError("thread_contract_changed")
-        thread = getattr(receiver, _THREAD_ATTRIBUTE, None)
+        thread = getattr(receiver, rtc.DECODER_THREAD, None)
         if thread is not None and not isinstance(thread, threading.Thread):
             raise DecodedAudioError("thread_contract_changed")
         if thread is threading.current_thread():

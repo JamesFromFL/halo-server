@@ -44,6 +44,7 @@ class _Job:
     opened_at: float
     allow_reduced: bool
     capture: Any = None
+    waiting_for_keyframe: bool = False
     worker: Any = None
     history: Any = None
     initial: deque = field(default_factory=deque)
@@ -91,15 +92,24 @@ class RecordingStream:
         )
 
     @property
-    def source_delays_ms(self):
-        """From Ring trigger to actual usable sample receipt, never phone playback."""
+    def prebuffer_ms(self):
+        seconds = getattr(self._job.history, "available_video_seconds", None)
+        return None if seconds is None else round(seconds * 1000)
+
+    @property
+    def sample_offsets_ms(self):
+        """Signed first usable sample receipt offsets from the Ring trigger."""
         job = self._job
 
         def delay(kind):
             at = job.first_samples.get(kind)
-            return None if at is None else max(0, round((at - job.event_at) * 1000))
+            return None if at is None else round((at - job.event_at) * 1000)
 
         return delay("video"), delay("audio")
+
+    @property
+    def source_delays_ms(self):
+        return tuple(None if ms is None else max(0, ms) for ms in self.sample_offsets_ms)
 
     @property
     def fragment_final(self):
@@ -194,6 +204,9 @@ class HomeKitRecordingManager:
                 job.capture_epoch,
                 job.config_epoch,
             ):
+                history = getattr(job.capture, "history", None)
+                if getattr(history, "reason", None) == "source_discontinuity":
+                    raise HomeKitOperationError("continuity")
                 raise HomeKitOperationError("source_changed")
 
     def _valid(self, job):
@@ -242,7 +255,9 @@ class HomeKitRecordingManager:
         try:
             done, _ = await asyncio.wait({job.acquiring}, timeout=SOURCE_SECONDS)
             if not done:
-                raise HomeKitOperationError("source_timeout")
+                raise HomeKitOperationError(
+                    "no_keyframe" if job.waiting_for_keyframe else "source_timeout"
+                )
             await job.acquiring
             self._current(job)
             return RecordingStream(self, job)
@@ -270,10 +285,14 @@ class HomeKitRecordingManager:
             or not any(sample.kind == "video" for sample in history.samples)
         ):
             self._current(job)
+            job.waiting_for_keyframe = getattr(history, "has_video_input", False)
             if self._clock() - job.opened_at >= SOURCE_SECONDS:
-                raise HomeKitOperationError("source_timeout")
+                raise HomeKitOperationError(
+                    "no_keyframe" if job.waiting_for_keyframe else "source_timeout"
+                )
             await job.capture.read_since(history.cursor, timeout=0.25)
             history = job.capture.snapshot(event_at=job.event_at)
+        job.waiting_for_keyframe = False
         job.history = history
         self._admit_samples(job, history.samples)
         job.cursor = history.cursor

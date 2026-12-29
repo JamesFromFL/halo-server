@@ -25,6 +25,7 @@ def install_inventory(service, client, update, *, capture_allowed=False):
         devices=lambda: SimpleNamespace(all_devices=list(client.all_devices))
     )
     client._inventory_refresh_lock = asyncio.Lock()
+    client._stopped = False
     client._last_device_update_at = time.monotonic()
     client._last_device_update_receipt = (
         client._last_device_update_at,

@@ -4,6 +4,8 @@ import {
   authority,
   configurationBody,
   isFresh,
+  managementSummary,
+  needsAttention,
   pairingIdentity,
   selectionBody,
   tri,
@@ -20,7 +22,7 @@ import type {
 } from '../src/lib/types.ts';
 const state = {
   schema: 1,
-  web: { boot_id: 'web-one', observed_at: 10 },
+  web: { observation_age_seconds: 0, boot_id: 'web-one', observed_at: 10 },
   daemon: { available: true, stale: false, observed_at: 10, error: null },
   state: {
     schema: 1,
@@ -43,11 +45,11 @@ const state = {
   cursor: 1,
 } as unknown as StateEnvelope;
 test('stale/disconnected data never appears current and unknown is not false', () => {
-  assert.equal(isFresh(state, true, 12_000), true);
-  assert.equal(isFresh(state, false, 12_000), false);
-  assert.equal(isFresh(state, true, 26_000), false);
+  assert.equal(isFresh(state, true, 10_000, 12_000), true);
+  assert.equal(isFresh(state, false, 10_000, 12_000), false);
+  assert.equal(isFresh(state, true, 10_000, 26_000), false);
   assert.equal(
-    isFresh({ ...state, daemon: { ...state.daemon, stale: true } }, true, 12_000),
+    isFresh({ ...state, daemon: { ...state.daemon, stale: true } }, true, 10_000, 12_000),
     false,
   );
   assert.equal(tri(null), 'Unknown');
@@ -130,4 +132,98 @@ test('only the original pending reset operation is resumable', () => {
   assert.equal(canResumeReset(camera, 'reset-two'), false);
   assert.equal(canResumeReset({ ...camera, pending_reset: false }, 'reset-one'), false);
   assert.equal(canResumeReset(undefined, 'reset-one'), false);
+});
+
+test('browser clock skew cannot renew a stale observation or age a brand-new one', () => {
+  for (const skew of [-60, 20, 60]) {
+    const sample = {
+      ...state,
+      web: { ...state.web, observed_at: 10 + skew, observation_age_seconds: 0 },
+    };
+    assert.ok(isFresh(sample, true, 5000, 5001));
+    sample.web.observation_age_seconds = 30;
+    assert.equal(isFresh(sample, true, 5000, 5001), false);
+    sample.web.observation_age_seconds = 10;
+    assert.equal(isFresh(sample, true, 5000, 10000), false);
+    for (const age of [-1, Infinity, NaN]) {
+      sample.web.observation_age_seconds = age;
+      assert.equal(isFresh(sample, true, 5000, 5001), false);
+    }
+  }
+});
+
+test('overview reports broken services even on a fresh feed and flags affected cameras', () => {
+  const sample = structuredClone(state);
+  sample.state!.homekit.state = 'stopped';
+  assert.match(managementSummary(sample, true)[0], /HomeKit/);
+  sample.state!.ring.events = 'offline';
+  assert.match(managementSummary(sample, true)[0], /Ring events offline/);
+  sample.web.accepting_operations = false;
+  assert.match(managementSummary(sample, true)[0], /changes unavailable/);
+  const device = {
+    observed: { source_available: true, live_allowed: true },
+    homekit: { selected: true, published: true },
+  } as Device;
+  assert.equal(needsAttention(device, true), false);
+  device.homekit.delivery_failure = 'audio_alignment';
+  assert.equal(needsAttention(device, true), true);
+  device.homekit.delivery_failure = null;
+  device.observed.source_available = null;
+  assert.equal(needsAttention(device, true), true);
+});
+
+import { neededPages, expandPages } from '../src/lib/pages.ts';
+
+test('only requested views read continuations and stale replies cannot splice activity', async () => {
+  const input = structuredClone(state);
+  const base = input.state!;
+  const version = 'a'.repeat(64);
+  base.pages = { activity: { version, total: 3, next: 1 } } as NonNullable<typeof base.pages>;
+  const record = {
+    at: 1,
+    category: 'event',
+    action: 'motion',
+    outcome: 'received',
+    camera_id: '42',
+  };
+  base.activity.entries = [{ ...record, sequence: 3 }];
+  const signal = new AbortController().signal;
+  const reply = {
+    epoch: base.epoch,
+    resource: 'activity' as const,
+    version,
+    offset: 1,
+    total: 3,
+    next: null,
+    rows: [1, 2].map((sequence) => ({ ...record, sequence })),
+  };
+  assert.deepEqual(neededPages(input, 'overview'), []);
+  assert.deepEqual(neededPages(input, 'devices'), []);
+  const sections = neededPages(input, 'activity');
+  const result = await expandPages(
+    input,
+    sections,
+    async (path) => {
+      assert.equal(path, 'state/activity/' + version + '/1');
+      return reply;
+    },
+    signal,
+  );
+  assert.deepEqual(
+    result.state!.activity.entries.map((e) => e.sequence),
+    [1, 2, 3],
+  );
+  assert.equal(base.activity.entries.length, 1);
+  for (const changed of [
+    { epoch: 'other' },
+    { version: 'b'.repeat(64) },
+    { rows: [] },
+    { next: 1 },
+    { offset: 0 },
+  ]) {
+    await assert.rejects(
+      expandPages(input, sections, async () => ({ ...reply, ...changed }), signal),
+    );
+  }
+  await assert.rejects(expandPages(input, sections, async () => reply, AbortSignal.abort()));
 });

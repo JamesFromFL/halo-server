@@ -199,6 +199,87 @@ async def test_full_request_lane_and_slow_notice_lane_keep_heartbeat_responsive(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("inventory", [0, 4])
+async def test_recording_stop_and_replacement_remain_available_during_saturation(inventory):
+    started, waiting = [], asyncio.Event()
+    stopped, released = asyncio.Event(), asyncio.Event()
+
+    async def request(envelope):
+        kind, data = envelope["kind"], envelope["payload"]
+        if kind == "recording_stop":
+            stopped.set()
+            await released.wait()
+            return data | {"status": "stopped", "code": "ok"}
+        started.append(envelope["request_id"])
+        await waiting.wait()
+        if kind == "inventory_request":
+            return PAGE
+        return data | {
+            "status": "eos",
+            "code": "ok",
+            "kind": None,
+            "transfer_id": None,
+            "total_bytes": 0,
+            "duration_ms": 0,
+        }
+
+    async with running(request=request) as (runtime, reader):
+        pulls = [
+            message(
+                runtime,
+                "recording_next",
+                {
+                    "scope": ACCOUNT
+                    | {"camera_id": str(n), "device_generation": 1, "privacy_generation": 1},
+                    "job_id": str(uuid.uuid4()),
+                    "sequence": 0,
+                },
+            )
+            for n in range(16 - inventory)
+        ]
+        poll = {"scope": ACCOUNT, "revision": 0, "cursor": None}
+        requests = pulls + [message(runtime, "inventory_request", poll) for _ in range(inventory)]
+        reader.feed_data(b"".join(map(encode_frame, requests)))
+        await until(lambda: len(started) == 16)
+        first = pulls[0]
+        stop = message(
+            runtime, "recording_stop", {k: first["payload"][k] for k in ("scope", "job_id")}
+        )
+        reader.feed_data(
+            encode_frame(stop) + encode_frame(message(runtime, "inventory_request", poll))
+        )
+        await until(lambda: stopped.is_set() and len(started) == 17)
+        assert first["request_id"] in runtime._active_child_ids
+        assert len(runtime._child_tasks) == 18
+        assert await runtime.request("ping", {}, expected="pong") == {}
+        released.set()
+        await until(lambda: stop["request_id"] not in runtime._active_child_ids)
+        assert len(runtime._child_tasks) == 17 and not runtime._terminate.called
+        waiting.set()
+        await until(lambda: not runtime._child_tasks)
+        assert len(runtime._writer.messages) == 19 and not runtime._terminate.called
+
+
+@pytest.mark.asyncio
+async def test_cleanup_has_its_own_finite_limit_and_cannot_free_a_different_scope(monkeypatch):
+    monkeypatch.setattr("halo_server.homekit.runtime.MAX_CHILD_CLEANUP", 1)
+    async with running(request=AsyncMock(side_effect=asyncio.Event().wait)) as (runtime, reader):
+        scope = ACCOUNT | {"camera_id": "1", "device_generation": 1, "privacy_generation": 1}
+        owner = {"scope": scope, "job_id": str(uuid.uuid4())}
+        wait = asyncio.Event()
+        pull = message(runtime, "recording_next", owner | {"sequence": 0})
+        runtime._start_child_task(pull, wait.wait())
+        wrong = message(
+            runtime, "recording_stop", owner | {"scope": scope | {"privacy_generation": 2}}
+        )
+        runtime._start_child_task(wrong, wait.wait())
+        assert sorted(item.lane for item in runtime._child_tasks.values()) == ["active", "cleanup"]
+        reader.feed_data(encode_frame(message(runtime, "recording_stop", owner)))
+        await until(lambda: runtime._terminate.called)
+        assert len(runtime._child_tasks) == 2
+
+
+@pytest.mark.asyncio
 async def test_coalesced_notice_id_still_rejected_if_replayed():
     release = asyncio.Event()
     observed = []

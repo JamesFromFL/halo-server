@@ -49,11 +49,16 @@ def literal_text(value: object, maximum: int, *, empty: bool = True) -> bool:
         isinstance(value, str)
         and (empty or bool(value))
         and len(value) <= maximum
-        and all(_permitted_character(char) for char in value)
+        and (
+            (value.isascii() and value.isprintable())
+            or all(_permitted_character(char) for char in value)
+        )
     )
 
 
 def safe_display_text(value: object, maximum: int = 256) -> str:
     if not isinstance(value, str):
         return ""
+    if value.isascii() and value.isprintable():
+        return value[:maximum]
     return "".join(char for char in value if _permitted_character(char))[:maximum]

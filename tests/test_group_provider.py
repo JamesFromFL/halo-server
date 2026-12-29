@@ -25,6 +25,7 @@ from halo_server.ring.hub.rest import (
     AlarmRestError,
     RingAlarmRestGateway,
 )
+from halo_server.ring.json_transport import RingJsonError
 from halo_server.ring.lighting import LightingReservation, client_lighting
 
 PROFILE = "11111111-1111-4111-8111-111111111111"
@@ -232,6 +233,69 @@ async def test_discovery_and_report_schedules_are_independent_of_rest_receipts()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("count", [24, 30, 41])
+async def test_report_expiry_priority_stays_within_one_account_budget(count):
+    provider, _, groups, _, clock = make()
+    groups.inventory = {
+        "device_groups": [inventory(f"group-{i}")["device_groups"][0] for i in range(count)]
+    }
+    reads = []
+
+    async def read(location, group, **kwargs):
+        reads.append((clock[0], group))
+        return report() | {"device_group_id": group}
+
+    groups.read_light_group_report = read
+    try:
+        await populate(provider)
+        for _ in range(12):
+            clock[0] += 30
+            await provider._refresh_groups()
+            metrics = provider.group_polling()
+            assert metrics["capacity"] == 30 and metrics["total"] == count
+            assert sum(t > clock[0] - 60 for t, _ in reads) <= metrics["reports_per_minute"] == 20
+            if clock[0] >= 160 and count <= 30:
+                assert metrics["fresh"] == count and not metrics["degraded"]
+            if count > 30:
+                assert metrics["degraded"]
+        assert len({group for _, group in reads}) == count
+        clock[0] += 1
+        if count <= 30:
+            assert all(row["on"] is False for row in provider._groups.snapshots())
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_group_throttle_pauses_other_background_reports_and_recovers_fairly():
+    provider, _, groups, _, clock = make()
+    groups.inventory = {
+        "device_groups": [inventory(f"group-{i}")["device_groups"][0] for i in range(3)]
+    }
+    calls = []
+
+    async def read(location, group, **kwargs):
+        calls.append(group)
+        if len(calls) == 1:
+            raise RingJsonError("rate-limited", retry_after=90)
+        return report() | {"device_group_id": group}
+
+    groups.read_light_group_report = read
+    try:
+        await populate(provider)
+        clock[0] += 60
+        await provider._refresh_groups()
+        assert len(calls) == 1
+        assert provider.group_polling()["degraded"]
+        clock[0] += 30
+        await provider._refresh_groups()
+        assert not provider.group_polling()["degraded"]
+        assert len(calls) == 4 and len(set(calls[1:])) == 3 and calls[-1] == calls[0]
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_background_group_get_never_blocks_other_rest_discovery_and_closes_before_gateway():
     provider, gateway, groups, _, _ = make()
     groups.list_release = asyncio.Event()
@@ -328,11 +392,12 @@ async def test_clap_alias_requires_exact_bounded_group_id_and_location(group_id,
 
 
 @pytest.mark.asyncio
-async def test_shared_reservation_blocks_group_and_physical_beams_overlap():
+@pytest.mark.parametrize("camera_only", [True, False])
+async def test_group_and_physical_beams_overlap_only_when_membership_unproven(camera_only):
     reservation = LightingReservation()
     provider, _, groups, _, _ = make(
         devices={
-            "stickup_cams": [camera()],
+            ("stickup_cams" if camera_only else "beams"): [camera()],
             "beams_bridges": [{"id": 8, "location_id": "home", "role": "owner"}],
         },
         transport=BeamsTransport,
@@ -353,8 +418,8 @@ async def test_shared_reservation_blocks_group_and_physical_beams_overlap():
         groups.behavior = "blocked"
         command = asyncio.create_task(provider.set_light(**args(provider._groups)))
         await groups.write_entered.wait()
-        # The group handoff invalidated the lamp's cached On evidence. A fresh
-        # physical report restores that evidence, but the shared writer is busy.
+        # Only a group containing unverified members can invalidate this lamp.
+        assert provider._light_commands.snapshots()[0]["on"] is (False if camera_only else None)
         await runtime.transport.message(DeviceInfoDocUpdate("asset", (light(False),)))
         state = provider._light_commands.snapshots()[0]
         result = await provider.set_light(
@@ -365,9 +430,40 @@ async def test_shared_reservation_blocks_group_and_physical_beams_overlap():
             duration_seconds=60,
             admission=lambda: True,
         )
-        assert result["status"] == "busy" and not runtime.transport.sent
+        if camera_only:
+            assert result["status"] == "confirmed" and len(runtime.transport.sent) == 1
+        else:
+            assert result["status"] == "busy" and not runtime.transport.sent
+            runtime.transport.readback = DeviceInfoDocList("asset", (light(False),))
+        groups.behavior = "confirm"
         groups.write_release.set()
-        await command
+        assert (await command)["status"] == "confirmed"
+        await asyncio.sleep(0)
+        if provider._lighting_readback_task is not None:
+            await provider._lighting_readback_task
+        assert runtime.transport.requests == ([] if camera_only else [("asset", runtime.epoch)])
+        assert provider._light_commands.snapshots()[0]["on"] is camera_only
+        assert provider._groups.snapshots()[0]["on"] is True
+
+        # A physical write also refreshes any group whose hub relationship
+        # is unresolved. Never synthesize the aggregate from member evidence.
+        previous = len(groups.report_calls)
+        state = provider._light_commands.snapshots()[0]
+        result = await provider.set_light(
+            state["device_id"],
+            False,
+            expected_revision=state["revision"],
+            expected_epoch=state["epoch"],
+            duration_seconds=None,
+            admission=lambda: True,
+        )
+        assert result["status"] == "confirmed"
+        await asyncio.sleep(0)
+        if provider._lighting_readback_task is not None:
+            await provider._lighting_readback_task
+        assert len(groups.report_calls) == previous + (0 if camera_only else 1)
+        assert provider._groups.snapshots()[0]["on"] is True
+        assert groups.calls == [("home", "garden", True, 60)]
     finally:
         await provider.close()
     # Disabling noncamera monitoring must not retire the shared camera client.

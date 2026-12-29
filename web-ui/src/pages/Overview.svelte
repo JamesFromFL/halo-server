@@ -2,10 +2,11 @@
   import Row from '../components/Row.svelte';
   import Status from '../components/Status.svelte';
   import Icon from '../components/Icon.svelte';
-  import { pretty, when } from '../lib/model.ts';
+  import { managementSummary, pretty, when } from '../lib/model.ts';
   import { monitoringStatus } from '../lib/noncamera.ts';
   import type { StateEnvelope } from '../lib/types.ts';
   let { snapshot, fresh }: { snapshot: StateEnvelope | null; fresh: boolean } = $props();
+  const summary = $derived(managementSummary(snapshot, fresh));
   const state = $derived(snapshot?.state);
   const events = $derived(
     typeof state?.ring.events === 'string'
@@ -22,27 +23,23 @@
   <div class="summary">
     <span class="summary-icon"><Icon name="server" size={25} /></span>
     <div>
-      <strong
-        >{snapshot?.web.draining
-          ? 'Release maintenance is in progress'
-          : fresh
-            ? 'Halo is responding'
-            : snapshot?.daemon.available
-              ? 'Connection is being checked'
-              : 'Halo daemon is unavailable'}</strong
-      >
-      <p class="muted">
-        {snapshot?.web.draining
-          ? 'The web console is read-only until local maintenance finishes. The daemon may still be running.'
-          : fresh
-            ? 'Management state is current. Camera playback is verified separately in Apple Home.'
-            : 'The web console remains available. Last observations may be out of date.'}
-      </p>
+      <strong>{summary[0]}</strong>
+      <p class="muted">{summary[1]}</p>
     </div>
   </div>
 </div>
 <h3>Connections</h3>
 <div class="group">
+  {#if snapshot?.web.accepting_operations !== undefined}
+    <Row
+      title="Browser changes"
+      subtitle={snapshot.web.operation_capacity == null
+        ? ''
+        : `${snapshot.web.operation_capacity} operation slots available`}
+    >
+      <Status value={snapshot.web.accepting_operations} yes="Available" no="Paused" />
+    </Row>
+  {/if}
   <Row
     title="Ring account"
     subtitle={state?.ring.restoring
@@ -72,7 +69,7 @@
     subtitle={state?.ring.inventory_complete
       ? 'Ring inventory is complete'
       : 'Inventory may still be loading'}
-    icon="camera"><span>{state?.devices.length ?? '—'}</span></Row
+    icon="camera"><span>{state?.pages?.cameras.total ?? state?.devices.length ?? '—'}</span></Row
   >
   <Row title="Selected for HomeKit" subtitle="Owner selection is separate from publication"
     ><span>{state?.homekit.selected_count ?? '—'}</span></Row
@@ -88,11 +85,11 @@
       subtitle={monitoringStatus(state.noncamera, fresh)}
       icon="devices"
     >
-      <span>{state.noncamera.devices.length}</span>
+      <span>{state.pages?.noncamera.total ?? state.noncamera.devices.length}</span>
     </Row>
   {/if}
 </div>
-{#if state?.truncated}<p class="notice">
+{#if state?.truncated && !state.pages}<p class="notice">
     This summary has reached its display limit. The inventory may contain more devices.
   </p>{/if}
 <div class="section-head">

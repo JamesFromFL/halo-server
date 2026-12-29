@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import stat
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -225,11 +226,7 @@ class HomeKitBridge:
             recording_authority=self._recording_for_scope,
             recording_policy=self._recording_policy,
             recording_event=self._recording_event_for_scope,
-            selection=lambda: tuple(
-                row.camera.scope
-                for row in self._registry.resolve(backend.inventory())
-                if not self._pairing_admin.denied(*row.identity.key)
-            ),
+            selection=self._selected_scopes,
         )
         self._pairing_admin = PairingAdministration(self, paths)
         self._runtime = None
@@ -263,7 +260,14 @@ class HomeKitBridge:
     async def _send_event(self, kind, payload, *, admission=None):
         if self._runtime is None:
             raise HomeKitOperationError("closed")
+        motion = kind == "event_state" and payload.get("motion") is True
+        if motion:
+            scope = MediaScope(**payload["scope"])
+            incident = self._recording_incidents().get(scope.camera_id)
+            started = getattr(incident, "trigger_at", None)
         await self._runtime.send(kind, payload, admission=admission)
+        if motion:
+            self._broker.recording_trace.motion_sent(scope, started, time.monotonic())
 
     async def _video_ended(self, boot, scope, session_id, code):
         from dataclasses import asdict
@@ -383,13 +387,15 @@ class HomeKitBridge:
             incident.trigger_number,
         )
 
-    def expired_trigger(self, camera_id):
+    def expired_trigger(self, camera_id, *, started_at=None, received_at=None):
         for camera in self._broker.controller.inventory().cameras:
             if camera.scope.camera_id == camera_id:
-                self._broker.recording_trace.trigger(camera.scope, "expired")
+                self._broker.recording_trace.trigger(
+                    camera.scope, "expired", started_at=started_at, received_at=received_at
+                )
                 return
 
-    def offer_recording(self, camera_id, *, started_at, expires):
+    def offer_recording(self, camera_id, *, started_at, expires, received_at=None):
         boot = self._broker.boot_id
         trace = self._broker.recording_trace
         for camera in self._broker.controller.inventory().cameras:
@@ -397,7 +403,7 @@ class HomeKitBridge:
             if scope.camera_id != camera_id:
                 continue
             if boot is None or not self._publication_enabled or not self._recording.ready:
-                trace.trigger(scope, "offline")
+                trace.trigger(scope, "offline", started_at=started_at, received_at=received_at)
                 return False
             event = self._recording_event_for_scope(scope)
             if event and self._broker.recording_owned(scope, event.generation):
@@ -408,7 +414,12 @@ class HomeKitBridge:
                 and event.event_at == started_at
                 and self._recording_policy.offer(boot, scope, event, expires=expires)
             )
-            trace.trigger(scope, "offered" if offered else "denied")
+            trace.trigger(
+                scope,
+                "offered" if offered else "denied",
+                started_at=started_at,
+                received_at=received_at,
+            )
             return bool(offered)
         return False
 
@@ -435,8 +446,26 @@ class HomeKitBridge:
         if boot is not None:
             for camera in controller.inventory().cameras:
                 key = camera.scope.profile_id, camera.scope.camera_id
-                if saved is None or self._audio_settings.camera(*key) != saved.camera(*key):
+                old = self._audio_settings.camera(*key)
+                new = saved.camera(*key) if saved is not None else None
+                if saved is not None and old == new:
+                    continue
+                if (
+                    old is None
+                    or new is None
+                    or old.accessory_id != new.accessory_id
+                    or old.microphone != new.microphone
+                    or old.speaker != new.speaker
+                    or old.preferences.changes_authority(new.preferences)
+                ):
                     controller.fence_camera(boot, camera.scope)
+                elif old.preferences != new.preferences:
+                    self._live.update_audio_gains(
+                        boot,
+                        camera.scope,
+                        microphone_volume=new.preferences.microphone_volume,
+                        speaker_volume=new.preferences.speaker_volume,
+                    )
 
     def _install_audio_settings(self, saved):
         self._fence_audio_settings(saved)
@@ -602,10 +631,16 @@ class HomeKitBridge:
         if message["kind"] == "audio_settings_update":
             data, boot = message["payload"], self._broker._require_boot(message)
             result = {"scope": data["scope"]}
+            scope = MediaScope(**data["scope"])
+
+            def audio_revision():
+                row = self._audio_settings.camera(scope.profile_id, scope.camera_id)
+                return row.preferences_revision if row else 0
+
             try:
                 saved = await self.set_audio_settings(
                     boot,
-                    MediaScope(**data["scope"]),
+                    scope,
                     data["expected_revision"],
                     AudioPreferences(**data["settings"]),
                 )
@@ -613,21 +648,25 @@ class HomeKitBridge:
                 return result | {
                     "accepted": False,
                     "code": "conflict",
-                    "revision": self._audio_settings.revision,
+                    "revision": audio_revision(),
                 }
             except AudioSettingsError:
                 return result | {
                     "accepted": False,
                     "code": "not-ready",
-                    "revision": self._audio_settings.revision,
+                    "revision": audio_revision(),
                 }
             except HomeKitOperationError:
                 return result | {
                     "accepted": False,
                     "code": "stale-scope",
-                    "revision": self._audio_settings.revision,
+                    "revision": audio_revision(),
                 }
-            return result | {"accepted": True, "code": "ok", "revision": saved.revision}
+            return result | {
+                "accepted": True,
+                "code": "ok",
+                "revision": saved.camera(scope.profile_id, scope.camera_id).preferences_revision,
+            }
         if message["kind"] == "event_sync" and self._events is not None:
             return await self._events.sync(message["boot_id"], message["payload"])
         return await self._broker.request(message)
@@ -710,7 +749,7 @@ class HomeKitBridge:
                     "username": row.username,
                     "doorbell": row.doorbell,
                     "audio": (
-                        audio.wire(audio_settings.revision)
+                        audio.wire()
                         if (audio := audio_settings.camera(row.profile_id, row.camera_id))
                         is not None
                         and audio.accessory_id == row.accessory_uuid
@@ -799,6 +838,13 @@ class HomeKitBridge:
         inventory = self._backend.inventory()
         return self._registry, inventory
 
+    def _selected_scopes(self):
+        return tuple(
+            row.camera.scope
+            for row in self._registry.resolve(self._backend.inventory())
+            if not self._pairing_admin.denied(*row.identity.key)
+        )
+
     async def select(self, profile_id, account_generation, camera_ids, expected_revision):
         task = asyncio.create_task(
             self._select_owned(profile_id, account_generation, camera_ids, expected_revision)
@@ -835,7 +881,7 @@ class HomeKitBridge:
             changed = registry != self._registry
             self._registry = registry
             if changed:
-                self._broker.controller.fence()
+                self._broker.controller.restrict_selection(self._selected_scopes())
             self.notify_inventory()
         current = self._backend.inventory()
         if (current.profile_id, current.account_generation) != (profile_id, account_generation):
@@ -859,11 +905,11 @@ class HomeKitBridge:
             row = self._audio_for_scope(scope)
             if row is None or self._audio_store is None:
                 raise AudioSettingsError("Trusted audio preferences are unavailable")
-            if revision != self._audio_settings.revision:
+            if revision != row.preferences_revision:
                 self.notify_inventory()
                 raise AudioSettingsConflict("Audio settings changed; reload before saving")
             changed = preferences != row.preferences
-            if changed:
+            if row.preferences.changes_authority(preferences):
                 self._broker.controller.fence_camera(boot, scope)
             try:
                 saved = await owned_thread(
@@ -1029,9 +1075,10 @@ class HomeKitBridge:
                 raise HomeKitOperationError("stale_scope", possibly_sent=changed)
             return self._recording_settings
 
-    def owner_summary(self) -> dict:
+    def owner_summary(self, inventory=None) -> dict:
         """Read cached authority/publication facts without media or storage probes."""
-        inventory = self._backend.inventory()
+        if inventory is None:
+            inventory = self._backend.inventory()
         runtime = self._runtime
         ready = runtime is not None and runtime.state == "ready"
         publication = None

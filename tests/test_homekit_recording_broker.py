@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import asdict, replace
 from fractions import Fraction
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -13,8 +14,9 @@ from halo_server.homekit.broker import RecordingEvent
 from halo_server.homekit.bulk import BulkTransferError
 from halo_server.homekit.ipc import validate_reply
 from halo_server.homekit.models import HomeKitOperationError
+from halo_server.homekit.recording_trace import RecordingTrace
 from halo_server.media.h264 import VideoConfiguration
-from halo_server.media.recording import RecordingConfiguration, RecordingPacket
+from halo_server.media.recording import RecordingConfiguration, RecordingError, RecordingPacket
 from halo_server.media.recording_policy import RecordingAuthority
 
 
@@ -25,6 +27,71 @@ def wire(configuration):
         for name in ("width", "height", "fps", "profile", "level", "max_bit_rate")
     }
     return value
+
+
+def test_trace_is_event_relative_and_late_or_unrelated_observations_cannot_relabel_it():
+    now = [100.5]
+    trace = RecordingTrace(clock=lambda: now[0])
+    scope = "private scope"
+    trace.trigger(scope, "offered", started_at=100.0, received_at=100.2)
+    trace.motion_sent(scope, 99.0, 100.25)
+    job = SimpleNamespace(
+        scope=scope,
+        event=RecordingEvent(1, 100.0, 130.0),
+        opened_at=now[0],
+        identity="private id",
+        end_reason="quiet",
+        stream=SimpleNamespace(
+            history_ready=True,
+            prebuffer_ms=4070,
+            source_delays_ms=(0, 0),
+            sample_offsets_ms=(-4070, -4050),
+        ),
+    )
+    # The old motion came from before this push.
+    trace.start(job, 200.0, timing={"requested_at_ms": 100410, "motion_at_ms": 100120})
+    trace.mark(job, "source", "ready")
+    now[0] = 103.0
+    trace.mark(job, "fragment", "sent")
+    now[0] = 105.0
+    trace.mark(job, "fragment", "sent")
+    trace.mark(job, "final", "sent")
+    trace.mark(job, "stop", "released")
+    now[0] = 105.15
+    trace.transport(scope, job.identity, "acknowledged")
+    summary = trace.snapshot(scope)
+    assert "private" not in str(summary)
+    assert summary["stages"]["fragment"]["count"] == 2
+    assert summary["prebuffer_ms"] == 4070 and summary["history_ready"]
+    assert summary["timings_ms"] == {
+        "push_received": 200,
+        "motion_sent": None,
+        "motion_applied": None,
+        "request": 410,
+        "request_received": 500,
+        "source_ready": 500,
+        "first_idr": -4070,
+        "first_audio": -4050,
+        "first_fragment": 3000,
+        "final_fragment": 5000,
+        "released": 5000,
+        "acknowledged": 5150,
+    }
+    now[0] = 401.0
+    assert trace.snapshot(scope)["trace_id"] is None
+    trace.trigger(scope, "offered", started_at=400.7, received_at=400.9)
+    trace.transport(scope, job.identity, "closed_5")
+    trace.failure(job, "encoder")
+    fresh = trace.snapshot(scope)
+    assert fresh["trace_id"] != summary["trace_id"] and fresh["failure_code"] is None
+    assert fresh["timings_ms"]["first_fragment"] is None and "hds" not in fresh["stages"]
+    job.event = RecordingEvent(2, 400.7, 430.0)
+    job.opened_at, job.identity = now[0], "next"
+    # A previous HDS delegate call reached the server after the new push.
+    trace.start(job, 500.0, timing={"requested_at_ms": 400850, "motion_at_ms": 400800})
+    clocks = trace.snapshot(scope)["timings_ms"]
+    assert clocks["request_received"] == 300
+    assert clocks["motion_applied"] is None and clocks["request"] is None
 
 
 class Prepared:
@@ -655,6 +722,8 @@ async def test_actual_policy_spends_one_incident_before_source_start_even_if_it_
             manager.open = fail
         _, opened = await rpc(broker, boot, "recording_open", data)
         assert opened["payload"]["status"] == ("rejected" if failure else "accepted")
+        if failure:
+            assert broker.recording_trace.snapshot(scope)["failure_code"] == "source_timeout"
         if not failure:
             await rpc(broker, boot, "recording_stop", {k: data[k] for k in ("job_id", "scope")})
         assert not manager.streams and not broker.recording_resources
@@ -679,7 +748,39 @@ async def test_failed_transfer_reservation_is_distinct_from_source_failure(tmp_p
         _, result = await rpc(broker, boot, "recording_next", scoped | {"sequence": 0})
         assert result["payload"]["status"] == "rejected"
         scope = broker.controller.inventory().cameras[0].scope
-        assert broker.recording_trace.snapshot(scope)["end_reason"] == "transfer_failed"
+        summary = broker.recording_trace.snapshot(scope)
+        assert summary["end_reason"] == "transfer_failed" and summary["failure_code"] == "transport"
         assert not manager.streams
+    finally:
+        await broker.retired(boot)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code", ["audio_alignment", "cadence", "continuity", "encoder", "private text"]
+)
+async def test_recording_worker_failure_is_diagnostic_not_format_rejection(
+    tmp_path, monkeypatch, code
+):
+    broker, boot, _, manager, _, _, data = await configured(tmp_path)
+
+    async def fail(_self):
+        raise RecordingError(code)
+
+    monkeypatch.setattr(Stream, "__anext__", fail)
+    try:
+        _, opened = await rpc(broker, boot, "recording_open", data)
+        assert opened["payload"]["status"] == "accepted"
+        scoped = {name: data[name] for name in ("scope", "job_id")}
+        _, result = await rpc(broker, boot, "recording_next", scoped | {"sequence": 0})
+        assert result["payload"]["code"] == "source-failed"
+        scope = broker.controller.inventory().cameras[0].scope
+        summary = broker.recording_trace.snapshot(scope)
+        assert summary["failure_code"] == ("source_failed" if code == "private text" else code)
+        assert summary["end_reason"] == "source_failed"
+        assert summary["timings_ms"]["released"] is not None
+        assert summary["timings_ms"]["first_fragment"] is None
+        assert "private text" not in str(summary) and data["job_id"] not in str(summary)
+        assert not manager.streams and not broker.recording_resources
     finally:
         await broker.retired(boot)

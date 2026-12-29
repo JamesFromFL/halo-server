@@ -312,6 +312,13 @@
       {notify}
       {refresh}
     />{/if}
+  {#if monitoring?.group_polling?.degraded}
+    <p class="notice" role="status">
+      Light group updates are delayed. {monitoring.group_polling.fresh} of {monitoring.group_polling
+        .total} groups have current reports. The account can refresh {monitoring.group_polling
+        .capacity} groups within the scheduled window.
+    </p>
+  {/if}
   {#if monitoring?.truncated}<p class="notice">
       This device summary has reached its display limit. More devices may be present in the
       inventory.

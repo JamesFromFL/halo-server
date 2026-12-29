@@ -469,7 +469,8 @@ test('snapshot RPC expiry preserves only correlated late READY cleanup admission
     handleControl:async()=>true,close:async()=>{}} as unknown as BulkChannel;
   const peer=new Peer({bulk,timeout:20}),delegate=await peer.ready(),abort=new AbortController();
   const snapshot=delegate.snapshot(640,480,'event',abort.signal),rejected=assert.rejects(snapshot),request=await peer.request('snapshot_request');
-  abort.abort();await rejected;context.mock.timers.tick(20);await tick();assert.equal(peer.session.pendingRequests,1);
+  abort.abort();await rejected;context.mock.timers.tick(20);await tick();assert.equal(peer.session.pendingRequests,0);
+  assert.equal(peer.session.lateReplies,1);
   const transferId=randomUUID();await peer.reply(request,'snapshot_result',{scope:request.payload.scope,job_id:request.payload.job_id,status:'ready',code:'ok',transfer_id:transferId});
   await peer.session.receive({v:1,kind:'transfer_open',boot_id:boot,request_id:randomUUID(),payload:{scope:request.payload.scope,operation_id:request.payload.job_id,transfer_id:transferId,kind:'snapshot',total_bytes:4,chunk_bytes:4,window_chunks:1}});
   await tick();assert.equal(authorized,1);assert.equal(cancelled,1);assert.equal(peer.session.pendingRequests,0);assert.equal(peer.session.isClosed,false);peer.session.close();

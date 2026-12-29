@@ -98,7 +98,8 @@ class Talkback:
         self._speaker = self._decoder = None
         self._retired = False
         self._capture_epoch = None
-        self._last_packet = 0.0
+        self._last_packet = None
+        self._burst = 0
         self._began = None
         self._next_pcm = 0.0
         self._last_timestamp = None
@@ -106,34 +107,44 @@ class Talkback:
         self.state = "idle"
         self.failure = None
 
+    def set_gain(self, gain):
+        self._gain = gain
+        if self._decoder is not None:
+            self._decoder.set_gain(gain)
+
     def submit(self, packet):
         if self._retired or self.state == "exhausted":
             return
         self._check("talkback")
+        if self._clock() - packet.received_at > MAX_QUEUE_SECONDS:
+            return
+        if self._last_packet is None or packet.received_at - self._last_packet >= IDLE_SECONDS:
+            self._burst += 1
         self._last_packet = packet.received_at
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run(), name="homekit-talkback")
             self._task.add_done_callback(_observed)
-        try:
-            self._queue.put_nowait(packet)
-        except asyncio.QueueFull:
-            # Never replace the beginning of a sentence with stale queued speech.
-            self.failure = "talkback_saturated"
-            self.fence()
+        if self._queue.full():
+            # A slow speaker may still be starting. Only evict expired speech;
+            # a flood of fresh packets still hits the normal capacity fence.
+            _, oldest = self._queue.get_nowait()
+            if self._clock() - oldest.received_at <= MAX_QUEUE_SECONDS:
+                self.failure = "talkback_saturated"
+                self.fence()
+                return
+        self._queue.put_nowait((self._burst, packet))
 
     def _current(self, epoch):
         if self._retired or epoch != self._epoch():
             raise HomeKitOperationError("authority_changed")
         self._check("talkback")
 
-    async def _open(self, epoch, received_at):
+    async def _open(self, epoch):
         self.state = "starting"
         self._speaker = await self.controller.open_speaker(
             self.boot, self.scope, session_id=str(uuid4())
         )
         self._current(epoch)
-        if self._clock() - received_at > MAX_QUEUE_SECONDS:
-            raise HomeKitOperationError("talkback_stale")
         # Ring's existing activation owner waits for one admitted microphone
         # frame before signalling speaker readiness. Prime only after actual
         # authenticated Opus decode; retain real speech until readiness arrives.
@@ -175,6 +186,9 @@ class Talkback:
         from halo_server.media.homekit_audio_codec import AudioDecoder
 
         jitter = SpeechJitter()
+        burst = None
+        ready_at = 0.0
+        ready_floor = 0.0
         renewed = self._clock()
         try:
             while not self._retired:
@@ -183,12 +197,22 @@ class Talkback:
                     self.state = "exhausted"
                     return
                 try:
-                    packet = await asyncio.wait_for(self._queue.get(), 0.02)
+                    incoming, packet = await asyncio.wait_for(self._queue.get(), 0.02)
                 except TimeoutError:
                     packet = None
                 if packet is not None:
-                    if packet.epoch != self._capture_epoch:
-                        await self._release_speaker()
+                    if (
+                        packet.received_at < ready_floor
+                        or self._clock() - packet.received_at > MAX_QUEUE_SECONDS
+                    ):
+                        continue
+                    if packet.epoch != self._capture_epoch or incoming != burst:
+                        if (
+                            packet.epoch != self._capture_epoch
+                            or self._clock() - ready_at >= IDLE_SECONDS
+                        ):
+                            await self._release_speaker()
+                        burst = incoming
                         self._capture_epoch = packet.epoch
                         self._last_timestamp = None
                         self._next_pcm = 0.0
@@ -197,8 +221,8 @@ class Talkback:
                 now = self._clock()
                 while (ordered := jitter.pop(now)) is not None:
                     self._current(ordered.epoch)
-                    if now - ordered.received_at > MAX_QUEUE_SECONDS:
-                        raise HomeKitOperationError("talkback_stale")
+                    if self._clock() - ordered.received_at > MAX_QUEUE_SECONDS:
+                        continue
                     if self._last_timestamp is not None:
                         delta = (
                             (ordered.timestamp - self._last_timestamp + 2**31) & 0xFFFFFFFF
@@ -218,39 +242,52 @@ class Talkback:
                         raise HomeKitOperationError("invalid_pcm")
                     if self._speaker is None:
                         if self._clock() - ordered.received_at > MAX_QUEUE_SECONDS:
-                            raise HomeKitOperationError("talkback_stale")
+                            continue
                         if self._began is None:
                             self._began = now
-                        self._opening = asyncio.create_task(
-                            self._open(ordered.epoch, ordered.received_at)
-                        )
+                        self._opening = asyncio.create_task(self._open(ordered.epoch))
                         self._opening.add_done_callback(_observed)
                         await asyncio.shield(self._opening)
                         self._current(ordered.epoch)
-                        # Readiness must not turn a short queue into delayed speech.
-                        if self._clock() - ordered.received_at > MAX_QUEUE_SECONDS:
-                            raise HomeKitOperationError("talkback_stale")
-                        renewed = self._clock()
+                        renewed = ready_at = self._clock()
+                        if renewed - ordered.received_at > MAX_QUEUE_SECONDS:
+                            # Readiness may take longer than our speech queue.
+                            # Start playout near the current edge, even if the
+                            # expired queue exceeded the reorder window.
+                            ready_floor = renewed - MAX_PACKET_AGE
+                            jitter = SpeechJitter()
+                            self._last_timestamp = None
+                            await self._decoder.close()
+                            self._decoder = None
+                            continue
                     for frame in frames:
                         self._current(ordered.epoch)
                         if len(frame) != 1920:
                             raise HomeKitOperationError("invalid_pcm")
                         if self._clock() - ordered.received_at > MAX_QUEUE_SECONDS:
-                            raise HomeKitOperationError("talkback_stale")
+                            break
                         target = max(self._clock(), self._next_pcm)
                         if target > self._clock():
                             await asyncio.sleep(target - self._clock())
                         self._current(ordered.epoch)
                         if self._clock() - ordered.received_at > MAX_QUEUE_SECONDS:
-                            raise HomeKitOperationError("talkback_stale")
+                            break
                         await self._speaker.write(frame)
                         self._next_pcm = target + 0.02
                     if self._clock() - renewed >= 5:
                         if not await self._speaker.renew():
                             raise HomeKitOperationError("authority_changed")
                         renewed = self._clock()
-                if self._speaker is not None and now - self._last_packet >= IDLE_SECONDS:
+                # Starting a speaker can itself outlast the idle interval.
+                # Give the ready owner a full interval for fresh speech before
+                # releasing it, without extending the absolute lifetime.
+                if (
+                    self._speaker is not None
+                    and self._clock() - max(ready_at, self._last_packet) >= IDLE_SECONDS
+                ):
                     await self._release_speaker()
+                    jitter = SpeechJitter()
+                    burst = None
                     self.state = "idle"
         except asyncio.CancelledError:
             raise

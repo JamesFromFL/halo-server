@@ -6,8 +6,8 @@ import asyncio
 import contextlib
 import copy
 import json
+import math
 import time
-from collections import deque
 from uuid import uuid4
 
 from halo_server.web.errors import WebError
@@ -27,27 +27,30 @@ class StateHub:
         self.task = None
         self.poller = None
         self.closed = False
-        self.history = deque(maxlen=256)
         self.subscribers = set()
         self.on_epoch = lambda _epoch: None
         self.on_disconnect = lambda: None
         self.web_status = lambda: {"draining": False, "pending_operations": 0}
 
-    def _snapshot(self, value):
+    def snapshot(self, value):
         result = copy.deepcopy(value)
+        origin = result.pop("_observed_monotonic", None)
         result["web"].update(self.web_status())
+        result["web"]["observation_age_seconds"] = (
+            max(0.0, self.clock() - origin) if origin is not None else None
+        )
         return result
 
     async def get(self, *, force=False):
         if self.closed:
             raise WebError("unavailable", "The web console is stopping", status=503)
         if self.task is not None and not self.task.done():
-            return self._snapshot(await asyncio.shield(self.task))
+            return self.snapshot(await asyncio.shield(self.task))
         if not force and self.current is not None and self.clock() - self.last_read < POLL_SECONDS:
-            return self._snapshot(self.current)
+            return self.snapshot(self.current)
         self.task = asyncio.create_task(self._read(), name="web-shared-state")
         self.task.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
-        return self._snapshot(await asyncio.shield(self.task))
+        return self.snapshot(await asyncio.shield(self.task))
 
     async def _read(self):
         previous = self.current.get("state") if self.current else None
@@ -62,8 +65,14 @@ class StateHub:
             ):
                 raise ValueError
             observation = result.get("observed_at")
+            if type(observation) not in (int, float) or not math.isfinite(observation):
+                raise ValueError
+            # Convert once on the server. Cached reads and queued SSE events keep
+            # aging even when a client has a different clock or replays a cursor.
+            origin = self.clock() - max(0.0, self.wall_clock() - observation)
             daemon = {"available": True, "stale": False, "observed_at": observation, "error": None}
         except Exception:
+            origin = self.current["_observed_monotonic"] if self.current else None
             result = previous
             self.on_disconnect()
             daemon = {
@@ -75,7 +84,6 @@ class StateHub:
         epoch = result.get("epoch") if result else None
         changed = previous is not None and epoch != previous.get("epoch")
         if changed:
-            self.history.clear()
             for queue in self.subscribers:
                 while not queue.empty():
                     queue.get_nowait()
@@ -83,14 +91,14 @@ class StateHub:
         self.sequence += 1
         self.last_read = self.clock()
         self.current = {
+            "_observed_monotonic": origin,
             "schema": 1,
             "web": {"boot_id": self.boot_id, "observed_at": self.wall_clock()} | self.web_status(),
             "daemon": daemon,
             "state": result,
             "cursor": f"{self.boot_id}:{self.sequence}",
         }
-        event = ("resync" if changed else "state", copy.deepcopy(self.current))
-        self.history.append(event)
+        event = ("resync" if changed else "state", self.current)
         for queue in tuple(self.subscribers):
             if queue.full():
                 self.subscribers.discard(queue)
@@ -104,24 +112,15 @@ class StateHub:
     async def subscribe(self, cursor=None):
         if len(self.subscribers) >= 8:
             raise WebError("capacity", "Too many live dashboard connections", status=429)
-        current = await self.get()
+        await self.get()
+        current = self.current
         # More clients may have subscribed while the shared read completed.
         if len(self.subscribers) >= 8:
             raise WebError("capacity", "Too many live dashboard connections", status=429)
         queue = asyncio.Queue(maxsize=16)
-        initial = [("state", current)]
-        if cursor:
-            indexes = [
-                index for index, (_, row) in enumerate(self.history) if row["cursor"] == cursor
-            ]
-            if indexes:
-                initial = list(self.history)[indexes[-1] + 1 :]
-                if len(initial) > 16:
-                    initial = [("resync", current)]
-            else:
-                initial = [("resync", current)]
-        for event in initial:
-            queue.put_nowait(event)
+        # Complete snapshots supersede all intervening states. A reconnect
+        # gets today's observation even when its last cursor is still current.
+        queue.put_nowait(("resync" if cursor and cursor != current["cursor"] else "state", current))
         self.subscribers.add(queue)
         if self.poller is None or self.poller.done():
             self.poller = asyncio.create_task(self._poll(), name="web-state-feed")

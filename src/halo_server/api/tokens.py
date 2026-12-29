@@ -17,6 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from halo_server.paths import ensure_private_directory
 
@@ -56,6 +57,7 @@ class PluginTokenStore:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
         self._lock = threading.RLock()
+        self._revocations: WeakValueDictionary[str, threading.Event] = WeakValueDictionary()
         if directory.exists() or directory.is_symlink():
             try:
                 ensure_private_directory(directory)
@@ -114,6 +116,18 @@ class PluginTokenStore:
                 created_at=payload["created_at"],
             )
 
+    def authorize(self, token: str) -> tuple[PluginIdentity, threading.Event] | None:
+        """Verify on a worker and retain a live revocation flag for queued work."""
+        with self._lock:
+            identity = self.verify(token)
+            if identity is None:
+                return None
+            flag = self._revocations.get(identity.id)
+            if flag is None:
+                flag = threading.Event()
+                self._revocations[identity.id] = flag
+            return identity, flag
+
     def list_identities(self) -> list[PluginIdentity]:
         with self._lock:
             if not self.directory.exists() and not self.directory.is_symlink():
@@ -140,6 +154,11 @@ class PluginTokenStore:
         if not isinstance(client_id, str) or CLIENT_ID_PATTERN.fullmatch(client_id) is None:
             raise ValueError("plugin client id is invalid")
         with self._lock:
+            # Synchronous media callbacks never wait behind disk I/O. Fence
+            # current owners before unlink, even if persistence then fails.
+            flag = self._revocations.pop(client_id, None)
+            if flag is not None:
+                flag.set()
             self._prepare_directory()
             path = self.directory / f"{client_id}.json"
             try:

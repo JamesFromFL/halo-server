@@ -304,6 +304,11 @@ async def test_daemon_loss_retains_truthful_stale_view_and_local_recovery(consol
         assert (await console.call("GET", route)).status == 200
     doctor = (await (await console.call("GET", "/doctor")).json())["result"]
     assert not doctor["daemon_available"] and doctor["daemon"] is None
+    console.web.operations.failed_stores.add(console.web.operations.store)
+    doctor = (await (await console.call("GET", "/doctor")).json())["result"]
+    assert doctor["web"]["read_available"] and not doctor["web"]["accepting_operations"]
+    assert doctor["web"]["write_blocked_reason"] == "journal_unavailable"
+    assert doctor["web"]["siren_stop_available"]
 
 
 @pytest.mark.asyncio
@@ -456,6 +461,13 @@ async def test_every_private_http_route_rejects_unsigned_owner(console, anonymou
                 path.replace("{read}", value)
                 for value in ("selection", "controls", "recording", "configuration")
             ]
+        elif "{resource}" in path:
+            paths = [
+                path.replace("{resource}", resource)
+                .replace("{version}", "a" * 64)
+                .replace("{offset}", "16")
+                for resource in ("cameras", "noncamera", "activity", "bridge")
+            ]
         elif "{identifier}" in path:
             paths = [path.replace("{identifier}", "fixture")]
         for candidate in paths:
@@ -529,3 +541,15 @@ async def test_http_setup_requires_username_without_changing_private_state(conso
     assert console.web.auth.record == before
     assert (await console.call("GET", "/state")).status == 401
     await console.enroll()
+
+
+async def test_continuation_uses_authenticated_read_lane(console):
+    async def page(resource, version, offset):
+        assert (resource, version, offset) == ("activity", "a" * 64, 12)
+        return {"rows": [{"sequence": 1}]}
+
+    console.owner.owner_page = page
+    await console.enroll()
+    response = await console.call("GET", "/state/activity/" + "a" * 64 + "/12")
+    assert response.status == 200
+    assert (await response.json())["result"]["rows"] == [{"sequence": 1}]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import struct
 import threading
 import time
 from collections import deque
@@ -15,6 +16,8 @@ MAX_OPUS_FRAME = 1275
 MAX_OPUS_FRAMES = 48
 MAX_OPUS_SAMPLES = 5760
 MAX_AUDIO_PAYLOAD = 1178  # 1200 UDP cap less RTP and SRTP authentication.
+# Private codec pipe. Each input carries its own gain, independent of worker startup.
+AUDIO_WORKER_REQUEST = struct.Struct("!cqIB")
 
 
 class OpusError(ValueError):
@@ -168,6 +171,23 @@ def parse_opus(payload: bytes) -> OpusPacket:
     return OpusPacket(
         payload[0] & 252, tuple(frames), frame_samples, 2 if payload[0] & 4 else 1, bandwidth
     )
+
+
+def recording_loss_packet(previous: OpusPacket, missing: int, since_loss: int | None):
+    """One isolated missing packet, at most 20 ms per second of 48 kHz source time."""
+    if (
+        missing != previous.duration_samples
+        or missing > 960
+        or since_loss is not None
+        and since_loss < 48000
+    ):
+        return None
+    # Zero-length Opus frames ask the decoder for loss concealment. Preserve
+    # the preceding TOC and frame count, with no repeated speech or PCM splice.
+    count = len(previous.frames)
+    if count == 1:
+        return bytes((previous.toc,))
+    return bytes((previous.toc | 3, count))
 
 
 def _encode_length(size):

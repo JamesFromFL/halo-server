@@ -182,3 +182,87 @@ def test_builder_disables_global_pip_remote_find_links(tmp_path, monkeypatch):
     unprotected = configuration.Configuration(isolated=True)
     unprotected.load()
     assert unprotected.get_value("install.find-links") == "https://example.invalid/network"
+
+
+def test_release_inputs_come_from_one_clean_commit(tmp_path):
+    source = tmp_path / "repo"
+    source.mkdir()
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=Builder", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=source,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=builder.clean_environment(),
+        ).stdout.strip()
+
+    git("init", "-q")
+    (source / ".gitignore").write_text("dist/\n")
+    for part in ("web-ui", "homekit-adapter", "src"):
+        directory = source / part
+        directory.mkdir()
+        (directory / "code").write_text("same revision")
+    git("add", ".")
+    git("commit", "-qm", "fixture")
+    stale = source / "homekit-adapter/dist"
+    stale.mkdir()
+    (stale / "main.js").write_text("stale adapter")
+    revision = builder.clean_revision(source)
+    assert revision == git("rev-parse", "HEAD")
+    (source / "web-ui/code").write_text("newer revision")
+    with pytest.raises(ValueError, match="clean Git"):
+        builder.clean_revision(source)
+    git("add", ".")
+    with pytest.raises(ValueError, match="clean Git"):
+        builder.clean_revision(source)
+    git("commit", "-qm", "newer")
+    (source / "src/local").write_text("untracked input")
+    with pytest.raises(ValueError, match="clean Git"):
+        builder.clean_revision(source)
+    destination = tmp_path / "unpacked"
+    builder.extract_commit(source, revision, destination)
+    assert not (destination / "homekit-adapter/dist").exists()
+    assert not (destination / "src/local").exists()
+    assert [item.read_text() for item in destination.glob("*/code")] == ["same revision"] * 3
+
+
+def test_wheel_inputs_must_match_lock_even_with_same_version(tmp_path):
+    lock = tmp_path / "uv.lock"
+    lock.write_text('[[package]]\nname="halo-server"\ndependencies=[]\n')
+    manifest = tmp_path / "wheel-inputs.json"
+    manifest.write_text(json.dumps({"uv_lock_sha256": "0" * 64, "wheels": []}))
+    with pytest.raises(ValueError, match="source lock"):
+        builder.check_wheel_lock(lock, tmp_path)
+    manifest.write_text(
+        json.dumps({"uv_lock_sha256": builder.digest(lock), "wheels": [{"name": "unexpected"}]})
+    )
+    with pytest.raises(ValueError, match="selection differs"):
+        builder.check_wheel_lock(lock, tmp_path)
+
+
+def test_offline_build_refuses_supplied_revision_wheel_or_adapter(monkeypatch):
+    options = [
+        option
+        for name in ("wheelhouse", "node-inputs", "npm-tool", "npm-cache", "destination")
+        for option in ("--" + name, "unused")
+    ]
+    for option in ("--wheel", "--source-revision", "--adapter"):
+        monkeypatch.setattr(sys, "argv", [str(BUILDER_PATH), *options, option, "other"])
+        with pytest.raises(SystemExit) as error:
+            builder.main()
+        assert error.value.code == 2
+
+
+def test_build_smoke_exercises_verified_launcher_before_publication(tmp_path):
+    root, checksum = make_release(
+        tmp_path,
+        extra_files={
+            "bootstrap.py": b'import sys\nassert sys.argv[1:]==["--help"]\nprint("usage: halo")\n'
+        },
+    )
+    release = builder.verify_release(root, checksum, minimum_reader=14)
+    assert builder.smoke_launch(release, BUILDER_PATH.parents[1]) >= 0
+    with pytest.raises(FileExistsError):
+        builder.publish(release, root.parent)

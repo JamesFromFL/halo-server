@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import threading
 
+from halo_server.media import aiortc_compat as rtc
 from halo_server.media.telemetry import StreamMetrics
 
 KINDS = ("audio", "video")
@@ -49,7 +50,7 @@ class SendClock:
         self.metrics = StreamMetrics(counters=COUNTERS, timings=TIMINGS)
 
     def observe_receiver(self, kind, receiver, packet, now):
-        codecs = getattr(receiver, "_RTCRtpReceiver__codecs", None)
+        codecs = getattr(receiver, rtc.CODECS, None)
         payload_type = getattr(packet, "payload_type", None)
         codec = (
             codecs.get(payload_type) if type(codecs) is dict and type(payload_type) is int else None

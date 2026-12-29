@@ -1,6 +1,7 @@
 # Halo Bridge deployment and first-device acceptance
 
-The non-camera implementation is a locally tested candidate. Physical Ring
+Check the [current source and verification](direct-homekit-status.md#current-source-and-verification)
+and the installed release receipt before starting. Physical Ring
 compatibility, the owner's account permissions and Apple Home behavior must be
 checked on the server before calling a family production-qualified.
 
@@ -19,11 +20,10 @@ Do not copy production secrets into a development fixture or reset pairings to
 make an upgrade pass. The device child uses its own nested pairing directory and
 does not need a new user service.
 
-This candidate builds the currently pinned HAP runtime, `2.3.0-halo.1`. The last
-recorded server build used `2.2.3-halo.2`; this is therefore more than a web-assets
-update. Both installed adapter children and camera coexistence require validation.
-The manifest's existing entry schema remains compatible; the new device entry is
-covered by the full payload hash census and required by build preflight.
+**Historical candidate from 2026-11-14.** The original Halo Bridge check compared
+HAP `2.3.0-halo.1` with an earlier server running `2.2.3-halo.2`. For each
+upgrade, verify both installed adapter children and camera coexistence against
+the actual target release. Include the device entry in the payload hash census.
 
 Registry files retain stable identities and selections. Older releases that do
 not recognize new device mappings may refuse the new bridge registry. Code

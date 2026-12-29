@@ -34,6 +34,55 @@ def catalog(*records):
     return value
 
 
+def test_unchanged_rows_reuse_verified_objects_without_sharing_mutable_snapshot_data():
+    first, second = record("a"), record("b")
+    value = catalog(first, second)
+    revision = value.mapping_revision
+    verified = {item.key: item for item in value.records()}
+    view = value.snapshot(now=100)
+    for row in view["devices"]:
+        row["observed"]["contact_open"] = True
+        row["observation_details"]["contact_open"]["value"] = True
+    changed = record("a", observations=(DeviceObservation("contact_open", True, 101),))
+    value.apply((changed, second), complete=True, revision=2, observed_at=101)
+    current = {item.key: item for item in value.records()}
+    assert current[second.key] is verified[second.key]
+    assert current[first.key] is not verified[first.key]
+    assert value.mapping_revision == revision
+    assert value.size == 2
+    rows = value.snapshot(now=101)["devices"]
+    assert [value.snapshot(now=101, offset=i, limit=1)["devices"][0] for i in (0, 1)] == rows
+    other = next(row for row in rows if row["id"] == second.key)
+    assert other["observed"]["contact_open"] is False
+    assert other["observation_details"]["contact_open"]["value"] is False
+    assert not other["stale"]
+    for now, max_age, expected in (
+        (400, 300, False),
+        (401, 300, None),
+        (401, 360, False),
+        (99, 360, None),
+        (101, 360, False),
+    ):
+        current = value.snapshot(now=now, max_age=max_age)["devices"]
+        assert (
+            next(row for row in current if row["id"] == second.key)["observed"]["contact_open"]
+            is expected
+        )
+    value.apply((changed,), complete=True, revision=3, observed_at=102)
+    assert value.mapping_revision > revision
+    assert len(value.snapshot(now=102, offset=2, limit=4)["devices"]) == 0
+
+
+def test_reused_frozen_provider_record_is_not_trusted_after_a_forged_mutation():
+    source = record()
+    value = catalog(source)
+    before = value.snapshot(now=100)
+    object.__setattr__(source.observations[0], "value", 0)  # equal to False but invalid
+    with pytest.raises(CatalogError):
+        value.apply((source,), complete=True, revision=2, observed_at=101)
+    assert value.snapshot(now=100) == before
+
+
 def test_partial_missing_rows_are_retained_and_complete_absence_becomes_unavailable():
     value = catalog(record("a"), record("b"))
     value.apply((record("a"),), complete=False, revision=2, observed_at=101)

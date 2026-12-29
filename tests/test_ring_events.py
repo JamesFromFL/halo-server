@@ -597,6 +597,98 @@ async def test_failed_receivers_back_off_and_stay_offline_without_repair_churn(
     assert "private" not in caplog.text
 
 
+async def test_transient_outage_recovers_after_fast_retries_and_restores_event_delivery(
+    monkeypatch,
+):
+    from halo_server.ring import events, push_health
+
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(events, "time", clock)
+    monkeypatch.setattr(push_health, "time", clock)
+    monkeypatch.setattr(events.random, "uniform", lambda low, high: (low + high) / 2)
+    attempts, received, waits = [], [], []
+    listener = EventListener(SimpleNamespace(ring=object()), received.append)
+    active = []
+
+    class Receiver:
+        _receiver = SimpleNamespace(tasks=[], run_state=SimpleNamespace(name="STARTED"))
+
+        def __init__(self, *args, **kwargs):
+            assert not active
+            active.append(self)
+
+        def add_notification_callback(self, callback):
+            self.callback = callback
+
+        async def start(self):
+            attempts.append(clock.now)
+            return clock.now >= 10
+
+        async def stop(self):
+            active.remove(self)
+            self.callback(_event(id="late"))
+
+    async def advance(delay):
+        health = listener.diagnostics()
+        if active:
+            assert health["transport"] == "connected"
+            assert health["next_retry_in_seconds"] is None
+            active[0].callback(_event())
+            listener._stop.set()
+        else:
+            assert health["next_retry_in_seconds"] == delay
+            waits.append((health["retry_state"], delay))
+        clock.now += delay
+        if clock.now >= 3600:
+            pytest.fail("No probe attempted after transient failure")
+
+    monkeypatch.setattr("halo_server.ring.push.create_ring_event_listener", Receiver)
+    monkeypatch.setattr(listener, "_sleep_until_stopped", advance)
+    await listener._run()
+    assert attempts == [0, 1, 3, 7, 67]
+    assert waits == [("backoff", 1), ("backoff", 2), ("backoff", 4), ("probe", 60)]
+    assert len(received) == 1
+    health = listener.diagnostics()
+    assert not health["retry_exhausted"]
+    assert health["registration_age_seconds"] == health["last_event_age_seconds"] == 2
+
+
+@pytest.mark.parametrize("blocked", ["account-required", "cleanup-failed"])
+async def test_account_rejection_or_unconfirmed_cleanup_prevents_retry(monkeypatch, blocked):
+    listener = EventListener(SimpleNamespace(ring=object()), lambda _: None)
+    attempts = []
+
+    class Receiver:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def add_notification_callback(self, callback):
+            pass
+
+        async def start(self):
+            attempts.append(True)
+            if blocked == "account-required":
+                raise ring_doorbell.AuthenticationError("expired")
+            return False
+
+        async def stop(self):
+            if blocked == "cleanup-failed":
+                raise TimeoutError()
+
+    async def advance(_delay):
+        health = listener.diagnostics()
+        assert health["retry_state"] == blocked
+        assert health["next_retry_in_seconds"] is None
+        assert health["transport"] == "offline"
+        listener._stop.set()
+
+    monkeypatch.setattr("halo_server.ring.push.create_ring_event_listener", Receiver)
+    monkeypatch.setattr(listener, "_sleep_until_stopped", advance)
+    await listener._run()
+    assert len(attempts) == 1
+
+
 def test_normalization_and_application_errors_are_counted_without_logging_payloads(caplog):
     def fail(_event):
         raise RuntimeError("private")

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import re
+from itertools import islice
 
 from halo_server.api.events import EventJournal, EventJournalError
 
@@ -55,7 +57,9 @@ class OwnerActivity:
     def epoch(self):
         return self._journal.epoch
 
-    def record(self, category, action, outcome, *, camera_id=None, expected_scope=None):
+    def record(
+        self, category, action, outcome, *, camera_id=None, device_id=None, expected_scope=None
+    ):
         allowed = (
             category == "owner"
             and action in OWNER_ACTIONS
@@ -73,18 +77,27 @@ class OwnerActivity:
             not isinstance(camera_id, str) or not 1 <= len(camera_id) <= 128
         ):
             camera_id = None
+        payload = {"action": action, "outcome": outcome}
+        if (
+            category == "owner"
+            and action.startswith("devices_")
+            and isinstance(device_id, str)
+            and re.fullmatch("[0-9a-f]{64}", device_id)
+        ):
+            payload["device_id"] = device_id
         # A retired account must never publish into its successor's feed.
         with contextlib.suppress(EventJournalError):
             self._journal.publish(
                 category,
                 camera_id=camera_id,
-                payload={"action": action, "outcome": outcome},
+                payload=payload,
                 expected_scope=expected_scope,
             )
 
-    def snapshot(self):
+    def snapshot(self, *, offset=0, limit=CAPACITY):
         journal = self._journal
         journal.sync_authority()
+        end = max(0, len(journal._events) - offset)
         # All access is on the daemon event loop. Copy only the bounded allowlist.
         return {
             "epoch": journal.epoch,
@@ -99,7 +112,12 @@ class OwnerActivity:
                     "action": event.payload["action"],
                     "outcome": event.payload["outcome"],
                     "camera_id": event.camera_id,
+                    **(
+                        {"device_id": event.payload["device_id"]}
+                        if "device_id" in event.payload
+                        else {}
+                    ),
                 }
-                for event in journal._events
+                for event in islice(journal._events, max(0, end - limit), end)
             ],
         }

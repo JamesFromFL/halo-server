@@ -22,6 +22,7 @@ from halo_server.homekit.ipc import (
 )
 from halo_server.homekit.models import CameraPolicy, HomeKitOperationError, MediaScope
 from halo_server.homekit.recording_trace import RecordingTrace
+from halo_server.operation_history import SeenIds
 
 MAX_CURSOR_PAGES = 4
 CURSOR_SECONDS = 10.0
@@ -142,12 +143,12 @@ class HomeKitBroker:
         self.runtime = None
         self.boot_id: str | None = None
         self._account = None
-        self._selection_keys = ()
         self._retiring_boot = None
         self._resources: dict[str, _Resource] = {}
         self._session_ids: dict[str, float | None] = {}
         self._pages: OrderedDict[str, tuple[Any, int, float]] = OrderedDict()
-        self._writes: set[str] = set()
+        self._writes = SeenIds(MAX_WRITE_OPERATIONS)
+        self._siren_stops = SeenIds(MAX_WRITE_OPERATIONS)
         self._reaper: asyncio.Task | None = None
         self._refresh_lock = asyncio.Lock()
         self.cleanup_failed = False
@@ -181,7 +182,6 @@ class HomeKitBroker:
             self.boot_id = boot_id
             selection = tuple(self._selection())
             await self.controller.attach(boot_id, selection)
-            self._selection_keys = tuple(scope.source_key for scope in selection)
             if self.boot_id != boot_id:
                 raise HomeKitOperationError("boot_changed")
             self._account = _account(self.backend.inventory())
@@ -198,11 +198,12 @@ class HomeKitBroker:
             return
         account = _account(self.backend.inventory())
         selection = tuple(self._selection())
-        keys = tuple(scope.source_key for scope in selection)
+        keys = {scope.source_key for scope in selection}
+        current = self.controller.selected_keys
         if (
             account != self._account
-            or keys != self._selection_keys
             or self.controller.boot_id != boot
+            or (keys != current and keys.isdisjoint(current))
         ):
             self.controller.fence()
             await self.controller.detach()
@@ -212,10 +213,13 @@ class HomeKitBroker:
             if self.boot_id != boot:
                 return
             await self.controller.attach(boot, selection)
-            self._selection_keys = keys
             if self.boot_id != boot:
                 return
             self._account = account
+        elif keys != current:
+            await self.controller.attach(boot, selection)
+            if self.boot_id != boot:
+                return
         inventory = await self.controller.reconcile()
         self._pages.clear()
         if self.boot_id == boot:
@@ -247,6 +251,7 @@ class HomeKitBroker:
                 except Exception as exc:
                     failures.append(exc)
             self._writes.clear()
+            self._siren_stops.clear()
             self._account = None
             self.cleanup_failed = bool(failures)
             if failures:
@@ -395,11 +400,12 @@ class HomeKitBroker:
             return await self._snapshot_request(boot, data)
         if kind == "control_request":
             result = {"scope": data["scope"], "operation_id": data["operation_id"]}
-            if data["operation_id"] in self._writes:
+            operation = data["operation_id"]
+            if operation in self._writes or operation in self._siren_stops:
                 return result | {"status": "rejected", "code": "conflict"}
-            if len(self._writes) >= MAX_WRITE_OPERATIONS:
-                return result | {"status": "rejected", "code": "busy"}
-            self._writes.add(data["operation_id"])
+            stop = data["control"] == "siren" and data["enabled"] is False
+            history = self._siren_stops if stop else self._writes
+            history.add(operation)
             try:
                 await self.controller.set_control(
                     boot, _scope(data), data["control"], data["enabled"]
@@ -725,7 +731,9 @@ class HomeKitBroker:
                 )
                 job.request_task = asyncio.current_task()
                 self._recording_jobs[identity] = job
-                self.recording_trace.start(job, now + RECORDING_EVENT_SECONDS)
+                self.recording_trace.start(
+                    job, now + RECORDING_EVENT_SECONDS, timing=data.get("timing")
+                )
                 try:
                     job.stream = await manager.open(
                         boot,
@@ -738,8 +746,9 @@ class HomeKitBroker:
                     if not self._recording_current(job):
                         raise HomeKitOperationError("cancelled")
                     self.recording_trace.mark(job, "source", "ready")
-                except BaseException:
+                except BaseException as error:
                     if not job.cancelled:
+                        self.recording_trace.failure(job, getattr(error, "code", "source_failed"))
                         self.recording_trace.mark(job, "source", "failed")
                         with contextlib.suppress(Exception):
                             await self._stop_recording(job, "source_failed")
@@ -831,8 +840,14 @@ class HomeKitBroker:
             except StopAsyncIteration:
                 await self._stop_recording(job, job.end_reason or "complete")
                 return result | {"status": "eos", "code": "ok"}
-            except BaseException:
+            except BaseException as error:
                 if not job.cancelled:
+                    self.recording_trace.failure(
+                        job,
+                        "transport"
+                        if failure == "transfer_failed"
+                        else getattr(error, "code", failure),
+                    )
                     with contextlib.suppress(Exception):
                         await self._stop_recording(job, failure)
                 raise
@@ -843,7 +858,14 @@ class HomeKitBroker:
             if kind == "recording_open" and job is None:
                 self.recording_trace.rejected(scope)
             return result | {"status": "rejected", "code": _code(error)}
-        except (RecordingError, ValueError, TypeError):
+        except RecordingError as error:
+            # Keep the wire vocabulary stable while retaining the precise
+            # bounded diagnosis in the per-run trace.
+            if kind == "recording_open" and job is None:
+                self.recording_trace.rejected(scope)
+                return result | {"status": "rejected", "code": "unsupported"}
+            return result | {"status": "rejected", "code": _code(error)}
+        except (ValueError, TypeError):
             if kind == "recording_open" and job is None:
                 self.recording_trace.rejected(scope)
             return result | {"status": "rejected", "code": "unsupported"}
@@ -896,6 +918,10 @@ class HomeKitBroker:
     async def _stop_recording(self, job, reason=None):
         if not job.cancelled:
             job.end_reason = reason or job.end_reason or "controller_stop"
+            if reason in {"source_failed", "transfer_failed"}:
+                self.recording_trace.failure(
+                    job, "transport" if reason == "transfer_failed" else "source_failed"
+                )
         job.cancelled = True  # Privacy/delivery fence before any cleanup await.
         async with job.closing:
             failures = []
@@ -1268,6 +1294,8 @@ def recording_configuration(value):
 
 
 def _code(error: HomeKitOperationError) -> str:
+    if error.code in {"control_timeout", "lighting_timeout"}:
+        return "timeout"
     if error.code in {"busy", "timeout", "expired", "cancelled", "unsupported", "unauthorized"}:
         return error.code
     if error.code in {"scope_changed", "stale_scope", "boot_changed", "authority_changed"}:

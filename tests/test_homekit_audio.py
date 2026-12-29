@@ -36,7 +36,7 @@ from halo_server.media.live_timeline import LiveTimeline
 from halo_server.media.opus import AudioConfiguration, AudioOutput, parse_opus
 from halo_server.media.ring_media import install_source_clock_observer
 from halo_server.media.srtp import SecureVideo, SrtpError
-from halo_server.media.talkback import SpeechJitter, TalkPacket
+from halo_server.media.talkback import SpeechJitter, Talkback, TalkPacket
 
 AUDIO_KEY, AUDIO_SALT = b"A" * 16, b"S" * 14
 AUDIO = AudioConfiguration(24000, 20, "cbr", 24, rtcp_interval=0.1)
@@ -254,6 +254,51 @@ async def until(predicate, timeout=3):
 
 
 @pytest.mark.asyncio
+async def test_live_gain_update_reaches_active_and_starting_viewers_without_restart():
+    manager, controller, first, _, video, audio = await prepared_audio()
+    second = str(uuid4())
+    boot, scope = controller.boot, controller.scope
+    try:
+        await manager.start(boot, scope, first, CONFIG, audio_config=AUDIO)
+        await manager.prepare(
+            boot,
+            scope,
+            second,
+            source_address="127.0.0.1",
+            target_address="127.0.0.1",
+            address_version="ipv4",
+            target_port=video.getsockname()[1],
+            key=KEY,
+            salt=SALT,
+            audio=AudioEndpointRequest(audio.getsockname()[1], AUDIO_KEY, AUDIO_SALT),
+        )
+        controller.acquire_entered.clear()
+        controller.acquire_release = asyncio.Event()
+        opening = asyncio.create_task(
+            manager.start(boot, scope, second, CONFIG, audio_config=AUDIO)
+        )
+        try:
+            await asyncio.wait_for(controller.acquire_entered.wait(), 2)
+            manager.update_audio_gains(boot, scope, microphone_volume=80, speaker_volume=63)
+        finally:
+            controller.acquire_release.set()
+            await opening
+        manager.update_audio_gains(
+            boot, replace(scope, privacy_generation=2), microphone_volume=10, speaker_volume=10
+        )
+        for identity in (first, second):
+            session = manager._sessions[identity]
+            assert session.state == "active" and not session.retired
+            assert session.audio_config.gain == session.audio._adapter.configuration.gain == 80
+            assert session.speaker_volume == session.audio.talkback._gain == 63
+        assert controller.opens == 2
+    finally:
+        video.close()
+        audio.close()
+        await manager.close()
+
+
+@pytest.mark.asyncio
 async def test_atomic_prepare_retains_two_real_ports_and_never_wakes_capture_or_speaker():
     manager, controller, identity, result, video, audio = await prepared_audio()
     try:
@@ -388,6 +433,91 @@ def test_speech_jitter_reorders_wrap_and_ignores_duplicates_and_large_jumps():
     jitter.put(packet(0))
     jitter.put(packet(4000))
     assert jitter.pop(1) is None
+
+
+def speech_fixture():
+    controller = AudioController()
+    now = [10.0]
+
+    class Decoder:
+        def __init__(self, **kwargs):
+            pass
+
+        async def feed(self, data, **kwargs):
+            return [data * 1920]
+
+        async def close(self):
+            pass
+
+    talk = Talkback(
+        controller,
+        controller.boot,
+        controller.scope,
+        check=lambda permission: controller.authorize(
+            controller.boot, controller.scope, permission
+        ),
+        epoch=lambda: 1,
+        decoder_factory=Decoder,
+        clock=lambda: now[0],
+    )
+    return controller, talk, now
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay,continuous", [(1.10, False), (1.10, True), (2.80, True)])
+async def test_slow_speaker_discards_expired_speech_and_still_plays_fresh_packets(
+    delay, continuous
+):
+    controller, talk, now = speech_fixture()
+    speaker = controller.speaker
+    speaker.ready_release = asyncio.Event()
+    try:
+        talk.submit(TalkPacket(b"x", 1, 960, now[0], 1))
+        now[0] += 0.05
+        await asyncio.wait_for(speaker.ready_entered.wait(), 1)
+        for i in range(2, round(delay * 50) + 1):
+            now[0] = 10.05 + i / 50
+            if continuous:
+                talk.submit(TalkPacket(b"a", i, i * 960, now[0], 1))
+        speaker.ready_release.set()
+        await until(lambda: talk.state == "active")
+        seq = round(delay * 50) + 1
+        talk.submit(TalkPacket(b"z", seq, seq * 960, now[0], 1))
+        now[0] += 0.05
+        await until(lambda: b"z" * 1920 in speaker.frames)
+        assert all(frame[0] != ord("x") for frame in speaker.frames)
+        assert len(speaker.frames) <= 14 and talk.failure is None
+        assert controller.speaker_opens == 1
+    finally:
+        await talk.close()
+    assert speaker.closed
+
+
+@pytest.mark.asyncio
+async def test_idle_speech_reanchors_sequence_and_timestamp_but_keeps_in_burst_bound():
+    controller, talk, now = speech_fixture()
+    first = controller.speaker
+    try:
+        talk.submit(TalkPacket(b"a", 10, 96000, now[0], 1))
+        now[0] += 0.05
+        await until(lambda: first.frames)
+        talk.submit(TalkPacket(b"x", 76, 96960, now[0], 1))
+        now[0] += 1.05
+        await until(lambda: first.closed)
+        assert first.frames == [b"a" * 1920]
+        controller.speaker = second = Speaker()
+        for i in range(12):
+            talk.submit(TalkPacket(b"b", 77 + i, i * 960, now[0], 1))
+            now[0] += 0.02
+        await until(lambda: len(second.frames) == 12)
+        assert controller.speaker_opens == 2 and talk.failure is None
+        controller.permissions.remove("talkback")
+        with pytest.raises(HomeKitOperationError):
+            talk.submit(TalkPacket(b"x", 89, 12 * 960, now[0], 1))
+        assert second.frames == [b"b" * 1920] * 12
+    finally:
+        await talk.close()
+    assert controller.speaker.closed
 
 
 @pytest.mark.asyncio
@@ -692,7 +822,8 @@ async def test_failed_speaker_cleanup_retains_entire_av_reservation_and_health(m
         with pytest.raises(RuntimeError, match="cleanup"):
             await manager.stop(controller.boot, controller.scope, identity)
         assert manager.pending_resources == manager.cleanup_failures == 1
-        assert not controller.handle.closed and not controller.speaker.closed
+        assert controller.handle.closed and not controller.speaker.closed
+        assert manager.diagnostics()["active"][0]["cleanup_stages"] == ["audio"]
         monkeypatch.setattr(controller.speaker, "close", original_close)
         await manager.stop(controller.boot, controller.scope, identity)
         assert manager.pending_resources == 0 and controller.speaker.closed

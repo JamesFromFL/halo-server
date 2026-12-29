@@ -5,6 +5,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace as NS
 
+import aiortc
 import pytest
 from aiortc.rtcrtpreceiver import RTCRtpReceiver
 from aiortc.rtp import RtcpPacket
@@ -70,7 +71,7 @@ async def test_real_pinned_pli_targets_only_recent_known_primary_and_coalesces(m
         assert not await requester.request(lambda: False)
         assert len(sent) == 1
         assert "1001" not in repr(requester.snapshot())
-        monkeypatch.setattr(keyframes.aiortc, "__version__", "future-version")
+        monkeypatch.setattr(aiortc, "__version__", "future-version")
         unsupported, _ = owner(target)
         assert not unsupported.supported and not await unsupported.request(lambda: True)
         await unsupported.close()

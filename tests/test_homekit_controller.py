@@ -296,6 +296,28 @@ async def test_privacy_revokes_delivery_before_slow_cleanup_completes(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["handle", "controller"])
+async def test_failed_native_release_retries_only_after_previous_attempt_finishes(owner):
+    controller, backend, boot, (scope,) = await configured()
+    handle = await controller.open_live(boot, scope)
+    resource = backend.resources[0]
+    resource.close_error = True
+    with pytest.raises(HomeKitOperationError) as error:
+        await handle.close()
+    assert error.value.code == "cleanup_failed"
+    assert not handle.is_current() and resource.closes == 1
+    resource.close_error = False
+    if owner == "handle":
+        await asyncio.gather(handle.close(), handle.close())
+        replacement = await controller.open_live(boot, scope)
+        assert replacement.is_current()
+        await replacement.close()
+    await controller.close()
+    assert resource.closed and resource.closes == 2
+    assert controller.pending_resources == controller.cleanup_failures == 0
+
+
+@pytest.mark.asyncio
 async def test_failed_close_retains_reservation_and_blocks_replacement():
     controller, backend, boot, (scope,) = await configured()
     handle = await controller.open_live(boot, scope)

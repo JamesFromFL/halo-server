@@ -16,12 +16,16 @@ from halo_server.configuration import (
 from halo_server.homekit.models import HomeKitOperationError, MediaScope
 from halo_server.homekit.service_backend import ServiceHomeKitBackend
 from halo_server.media.manager import owned_thread, settle_owned
+from halo_server.operation_history import SeenIds, reserve_receipt
 
 
 class OwnerAdministration:
     methods = frozenset(
         {
             "owner_state",
+            "identity_review",
+            "identity_reclaim",
+            "owner_page",
             "devices_monitoring_set",
             "devices_keypad_policy_set",
             "devices_keypad_brightness_set",
@@ -62,11 +66,23 @@ class OwnerAdministration:
         self.probe_lock = asyncio.Lock()
         self.control_backend = ServiceHomeKitBackend(service, owner_controls=True)
         self.controls = OrderedDict()
+        self._retired_controls = SeenIds()
+        self.siren_stops = {}
         from halo_server.owner_capture import OwnerCapture
 
         self.stream_capture = OwnerCapture(self)
 
     async def handle(self, method, params):
+        if method in {"identity_review", "identity_reclaim"}:
+            from halo_server.owner_retention import retention
+
+            return await retention(self, method, params)
+        if method == "owner_page":
+            from halo_server.owner_state import project_owner_page
+
+            if set(params) != {"resource", "offset", "version"}:
+                raise AdminProtocolError("bad_params", "Owner page parameters are required")
+            return project_owner_page(self.service, **params)
         if method == "owner_state":
             _only(params, set())
             from halo_server.owner_state import project_owner_state
@@ -228,7 +244,12 @@ class OwnerAdministration:
         raise AdminProtocolError("unknown_method", "Unknown owner method")
 
     async def close(self):
-        tasks = tuple(task for _, task in self.controls.values() if not task.done())
+        tasks = tuple(
+            task
+            for history in (self.controls, self.siren_stops)
+            for _, task in history.values()
+            if not task.done()
+        )
         failures = []
         try:
             await self.stream_capture.close()
@@ -419,16 +440,14 @@ class OwnerAdministration:
                 "bad_params", "Camera control parameters are invalid"
             ) from error
         identity = scope, control, enabled
-        existing = self.controls.get(operation)
+        existing = self.controls.get(operation) or self.siren_stops.get(operation)
         if existing is not None:
             if existing[0] != identity:
                 raise AdminProtocolError("operation_conflict", "Camera operation identity changed")
             return await asyncio.shield(existing[1])
         # Never evict a running operation or replay a possibly-sent command.
-        if len(self.controls) >= 4096:
-            raise AdminProtocolError(
-                "capacity", "Camera operation history is full; restart before retrying"
-            )
+        history = self.siren_stops if control == "siren" and not enabled else self.controls
+        reserve_receipt(history, self._retired_controls, operation, limit=4096)
         self.control_backend.inventory()
 
         async def apply():
@@ -448,7 +467,7 @@ class OwnerAdministration:
 
         task = asyncio.create_task(apply(), name="owner-camera-control")
         task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
-        self.controls[operation] = identity, task
+        history[operation] = identity, task
         return await asyncio.shield(task)
 
 
