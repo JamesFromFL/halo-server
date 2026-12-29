@@ -30,12 +30,25 @@ from halo_server.release_guard import inherited_guard_environment, inherited_gua
 LOGGER = logging.getLogger(__name__)
 # Never forward arbitrary HAP stderr (which may contain pairing or peer data).
 # The packaged entrypoint emits these exact, fixed fatal diagnostics.
-_ADAPTER_FATAL_CODES = frozenset({
-    "handshake-timeout", "parent-retired", "parent-idle", "bulk-failed",
-    "session-failed", "accessory-reconciliation-failed", "control-failed",
-    "bulk-io", "bulk-retired", "bootstrap-failed", "storage_recovery_required",
-    "hello-required", "stale-boot", "duplicate-hello", "session-not-ready",
-})
+_ADAPTER_FATAL_CODES = frozenset(
+    {
+        "handshake-timeout",
+        "parent-retired",
+        "parent-idle",
+        "bulk-failed",
+        "session-failed",
+        "accessory-reconciliation-failed",
+        "control-failed",
+        "bulk-io",
+        "bulk-retired",
+        "bootstrap-failed",
+        "storage_recovery_required",
+        "hello-required",
+        "stale-boot",
+        "duplicate-hello",
+        "session-not-ready",
+    }
+)
 _ADAPTER_FATAL_LINES = {
     f"Halo HAP adapter: {code}".encode("ascii"): code for code in _ADAPTER_FATAL_CODES
 }
@@ -365,7 +378,8 @@ class HomeKitRuntime:
                 except Exception as error:
                     LOGGER.error(
                         "HomeKit adapter startup failed error_class=%s reason=%s",
-                        _error_class(error), _failure_reason(error),
+                        _error_class(error),
+                        _failure_reason(error),
                     )
                     self.reason = "adapter_start_or_transport_failed"
                 finally:
@@ -374,7 +388,8 @@ class HomeKitRuntime:
                     except Exception as error:
                         LOGGER.error(
                             "HomeKit adapter retirement failed error_class=%s reason=%s",
-                            _error_class(error), _failure_reason(error),
+                            _error_class(error),
+                            _failure_reason(error),
                         )
                         self.state, self.reason = "failed", "adapter_retirement_failed"
                         retirement_failed = True
@@ -578,8 +593,11 @@ class HomeKitRuntime:
                 LOGGER.error(
                     "HomeKit control reader stopped kind=%s error_class=%s reason=%s "
                     "child_requests=%s child_limit=%s",
-                    kind, _error_class(error), _failure_reason(error),
-                    len(self._child_tasks), MAX_CHILD_REQUESTS,
+                    kind,
+                    _error_class(error),
+                    _failure_reason(error),
+                    len(self._child_tasks),
+                    MAX_CHILD_REQUESTS,
                 )
             self._fail_pending("HomeKit control channel closed")
             if not self._stopping.is_set():
@@ -622,8 +640,10 @@ class HomeKitRuntime:
         self._notice_task = None
         self._child_done(task, "", self._notice_kind)
         if (
-            not task.cancelled() and task.exception() is None
-            and self._handshake_complete and not self._stopping.is_set()
+            not task.cancelled()
+            and task.exception() is None
+            and self._handshake_complete
+            and not self._stopping.is_set()
             and self._notice_queue
         ):
             self._run_notice_consumer()
@@ -727,8 +747,10 @@ class HomeKitRuntime:
         if error is not None:
             LOGGER.error(
                 "HomeKit child request failed kind=%s error_class=%s reason=%s child_requests=%s",
-                kind if kind in KINDS else "unknown", _error_class(error),
-                _failure_reason(error), len(self._child_tasks),
+                kind if kind in KINDS else "unknown",
+                _error_class(error),
+                _failure_reason(error),
+                len(self._child_tasks),
             )
             # Do not block control reads behind an operation, including its
             # failure path. The supervisor owns teardown and compensation.
@@ -746,7 +768,8 @@ class HomeKitRuntime:
             return  # A retiring peer may close bulk before its control shutdown ACK.
         LOGGER.error(
             "HomeKit binary channel failed error_class=%s reason=%s",
-            _error_class(error), _failure_reason(error),
+            _error_class(error),
+            _failure_reason(error),
         )
         self._fail_pending("HomeKit binary channel closed")
         await self._terminate()
@@ -761,7 +784,8 @@ class HomeKitRuntime:
         except Exception as error:
             LOGGER.error(
                 "HomeKit heartbeat failed error_class=%s reason=%s",
-                _error_class(error), _failure_reason(error),
+                _error_class(error),
+                _failure_reason(error),
             )
             await self._terminate()
 

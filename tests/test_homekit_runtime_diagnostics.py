@@ -12,7 +12,9 @@ from halo_server.homekit.runtime import HomeKitRuntime, _failure_reason
 
 def runtime():
     owner = HomeKitRuntime(
-        Path("/unused/node"), Path("/unused/main.js"), build_id="diagnostics-fixture",
+        Path("/unused/node"),
+        Path("/unused/main.js"),
+        build_id="diagnostics-fixture",
         on_retired=AsyncMock(),
     )
     owner._terminate = AsyncMock()

@@ -13,14 +13,21 @@ from halo_server.homekit.runtime import HomeKitRuntime
 
 ACCOUNT = {"profile_id": "00000000-0000-0000-0000-000000000010", "account_generation": 1}
 PAGE = {
-    "scope": ACCOUNT, "revision": 1, "cursor": None, "next_cursor": None,
-    "total": 0, "complete": True, "devices": [],
+    "scope": ACCOUNT,
+    "revision": 1,
+    "cursor": None,
+    "next_cursor": None,
+    "total": 0,
+    "complete": True,
+    "devices": [],
 }
 
 
 def message(runtime, kind="status", payload=None, request_id=None):
     return {
-        "v": 1, "kind": kind, "boot_id": runtime.boot_id,
+        "v": 1,
+        "kind": kind,
+        "boot_id": runtime.boot_id,
         "request_id": request_id or str(uuid.uuid4()),
         "payload": {"state": "ready", "reason": ""} if payload is None else payload,
     }
@@ -35,11 +42,15 @@ class Writer:
         envelope = decode_body(data[4:])
         self.messages.append(envelope)
         if envelope["kind"] in {"ping", "shutdown"}:
-            self.reader.feed_data(encode_frame({
-                **envelope,
-                "kind": "pong" if envelope["kind"] == "ping" else "shutdown_ack",
-                "payload": {},
-            }))
+            self.reader.feed_data(
+                encode_frame(
+                    {
+                        **envelope,
+                        "kind": "pong" if envelope["kind"] == "ping" else "shutdown_ack",
+                        "payload": {},
+                    }
+                )
+            )
 
     async def drain(self):
         pass
@@ -54,8 +65,12 @@ class Writer:
 @contextlib.asynccontextmanager
 async def running(*, notice=None, request=None):
     runtime = HomeKitRuntime(
-        Path("/unused/node"), Path("/unused/main.js"), build_id="buffered-fixture",
-        on_retired=AsyncMock(), on_notice=notice, on_request=request,
+        Path("/unused/node"),
+        Path("/unused/main.js"),
+        build_id="buffered-fixture",
+        on_retired=AsyncMock(),
+        on_notice=notice,
+        on_request=request,
     )
     runtime._boot_id = str(uuid.uuid4())
     runtime._handshake_complete = True
@@ -85,10 +100,12 @@ async def test_buffered_status_burst_keeps_adapter_and_latest_observation():
         observed.append(envelope["payload"]["reason"])
 
     async with running(notice=notice) as (runtime, reader):
-        reader.feed_data(b"".join(
-            encode_frame(message(runtime, payload={"state": "ready", "reason": str(index)}))
-            for index in range(17)
-        ))
+        reader.feed_data(
+            b"".join(
+                encode_frame(message(runtime, payload={"state": "ready", "reason": str(index)}))
+                for index in range(17)
+            )
+        )
         await until(lambda: observed and observed[-1] == "16")
         assert not runtime._terminate.called
         assert len(runtime._notice_queue) <= 3
@@ -105,11 +122,22 @@ async def test_buffered_immediate_requests_do_not_exhaust_concurrent_handler_lim
         return PAGE
 
     async with running(request=request) as (runtime, reader):
-        reader.feed_data(b"".join(
-            encode_frame(message(runtime, "inventory_request", {
-                "scope": ACCOUNT, "revision": 0, "cursor": None,
-            })) for _ in range(80)
-        ))
+        reader.feed_data(
+            b"".join(
+                encode_frame(
+                    message(
+                        runtime,
+                        "inventory_request",
+                        {
+                            "scope": ACCOUNT,
+                            "revision": 0,
+                            "cursor": None,
+                        },
+                    )
+                )
+                for _ in range(80)
+            )
+        )
         await until(lambda: len(observed) == 80)
         assert not runtime._terminate.called
         assert await runtime.request("ping", {}, expected="pong") == {}
@@ -131,18 +159,35 @@ async def test_full_request_lane_and_slow_notice_lane_keep_heartbeat_responsive(
         await notice_release.wait()
 
     async with running(request=request, notice=notice) as (runtime, reader):
-        reader.feed_data(b"".join(
-            encode_frame(message(runtime, "inventory_request", {
-                "scope": ACCOUNT, "revision": 0, "cursor": None,
-            })) for _ in range(16)
-        ))
+        reader.feed_data(
+            b"".join(
+                encode_frame(
+                    message(
+                        runtime,
+                        "inventory_request",
+                        {
+                            "scope": ACCOUNT,
+                            "revision": 0,
+                            "cursor": None,
+                        },
+                    )
+                )
+                for _ in range(16)
+            )
+        )
         await until(lambda: len(entered) == 16)
-        reader.feed_data(b"".join(
-            encode_frame(message(runtime, payload={"state": "ready", "reason": str(index)}))
-            for index in range(100)
-        ))
-        await until(lambda: bool(runtime._notice_queue) and
-                    runtime._notice_queue["status"]["payload"]["reason"] == "99")
+        reader.feed_data(
+            b"".join(
+                encode_frame(message(runtime, payload={"state": "ready", "reason": str(index)}))
+                for index in range(100)
+            )
+        )
+        await until(
+            lambda: (
+                bool(runtime._notice_queue)
+                and runtime._notice_queue["status"]["payload"]["reason"] == "99"
+            )
+        )
         assert len(runtime._child_tasks) == 16
         assert len(runtime._notice_queue) == 1
         assert len(runtime._active_child_ids) == 18
@@ -228,17 +273,31 @@ async def test_mixed_notice_burst_retains_only_latest_three_observations():
         await until(lambda: bool(observed))
         rows = []
         for index in range(1, 301):
-            rows.extend([
-                message(runtime, payload={"state": "ready", "reason": str(index)}),
-                message(runtime, "error", {"code": "diagnostic", "message": str(index)}),
-                message(runtime, "accessory_status", {
-                    "scope": ACCOUNT, "revision": index, "generation": index + 1,
-                    "configured": 7, "published": 7, "advertised": 7,
-                }),
-            ])
+            rows.extend(
+                [
+                    message(runtime, payload={"state": "ready", "reason": str(index)}),
+                    message(runtime, "error", {"code": "diagnostic", "message": str(index)}),
+                    message(
+                        runtime,
+                        "accessory_status",
+                        {
+                            "scope": ACCOUNT,
+                            "revision": index,
+                            "generation": index + 1,
+                            "configured": 7,
+                            "published": 7,
+                            "advertised": 7,
+                        },
+                    ),
+                ]
+            )
         reader.feed_data(b"".join(encode_frame(row) for row in rows))
-        await until(lambda: len(runtime._notice_queue) == 3 and
-                    runtime._notice_queue["accessory_status"]["payload"]["revision"] == 300)
+        await until(
+            lambda: (
+                len(runtime._notice_queue) == 3
+                and runtime._notice_queue["accessory_status"]["payload"]["revision"] == 300
+            )
+        )
         assert len(runtime._active_child_ids) == 4
         assert not runtime._child_tasks and not runtime._terminate.called
         release.set()
@@ -262,12 +321,19 @@ async def test_active_notice_duplicate_rejected_after_recent_history_eviction():
         first = message(runtime)
         reader.feed_data(encode_frame(first))
         await until(lambda: bool(observed))
-        reader.feed_data(b"".join(
-            encode_frame(message(runtime, "error", {"code": "diagnostic", "message": str(index)}))
-            for index in range(300)
-        ))
-        await until(lambda: runtime._notice_queue.get("error", {}).get("payload", {}).get(
-            "message") == "299")
+        reader.feed_data(
+            b"".join(
+                encode_frame(
+                    message(runtime, "error", {"code": "diagnostic", "message": str(index)})
+                )
+                for index in range(300)
+            )
+        )
+        await until(
+            lambda: (
+                runtime._notice_queue.get("error", {}).get("payload", {}).get("message") == "299"
+            )
+        )
         assert first["request_id"] not in runtime._child_history
         assert first["request_id"] in runtime._active_child_ids
         reader.feed_data(encode_frame(first))

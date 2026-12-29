@@ -120,8 +120,15 @@ async def test_warm_native_source_delivers_first_frame_and_continues_over_real_s
     receiver.setblocking(False)
     identity = str(uuid4())
     prepared = await manager.prepare(
-        boot, scope, identity, source_address="127.0.0.1", target_address="127.0.0.1",
-        address_version="ipv4", target_port=receiver.getsockname()[1], key=KEY, salt=SALT,
+        boot,
+        scope,
+        identity,
+        source_address="127.0.0.1",
+        target_address="127.0.0.1",
+        address_version="ipv4",
+        target_port=receiver.getsockname()[1],
+        key=KEY,
+        salt=SALT,
     )
     crypto = native_crypto(prepared.ssrc)
     decoder = av.CodecContext.create("h264", "r")
@@ -196,8 +203,9 @@ async def test_slow_conversion_skips_expired_batch_and_requests_source_idr_in_ad
             clock.now += 0.6
             return (origin(100.0, payload=payload),)
 
-        session.adapter = Adapter([slow, lambda _: (origin(
-            clock(), payload=payload, timestamp=18000),)])
+        session.adapter = Adapter(
+            [slow, lambda _: (origin(clock(), payload=payload, timestamp=18000),)]
+        )
         session.adapter.mode = "adapt"
         reads = 0
 

@@ -188,7 +188,8 @@ class EncodedMediaBuffer:
             raise ValueError("timeout must be finite and non-negative")
         if maximum_age is not None and (
             type(maximum_age) not in {int, float}
-            or not math.isfinite(maximum_age) or maximum_age <= 0
+            or not math.isfinite(maximum_age)
+            or maximum_age <= 0
         ):
             raise ValueError("maximum age must be finite and positive")
         with self._condition:
@@ -213,7 +214,8 @@ class EncodedMediaBuffer:
                     return valid
                 next_video = next(
                     (
-                        packet for packet in self._packets
+                        packet
+                        for packet in self._packets
                         if packet.sequence > after_sequence
                         and packet.stream is MediaStreamKind.VIDEO
                     ),
@@ -227,9 +229,7 @@ class EncodedMediaBuffer:
                 if contiguous():
                     return self._packets[-1].sequence > after_sequence
                 start = boundary()
-                return start is not None and (
-                    after_sequence is None or start > after_sequence
-                )
+                return start is not None and (after_sequence is None or start > after_sequence)
 
             if not self._condition.wait_for(available, timeout=timeout):
                 resynchronized = maximum_age is not None and not contiguous()
