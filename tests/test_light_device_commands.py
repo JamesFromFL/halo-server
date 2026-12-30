@@ -144,6 +144,27 @@ async def command(
 
 
 @pytest.mark.asyncio
+async def test_light_keeps_recent_owner_after_timeout_but_explicit_denial_wins():
+    instance = await setup()
+    gateway = instance._gateway
+    read = gateway.request_json
+
+    async def failed(url):
+        raise TimeoutError
+
+    try:
+        gateway.request_json = failed
+        await instance.refresh()
+        assert (await command(instance))["status"] == "confirmed"
+        gateway.request_json = read
+        gateway.devices["beams_bridges"][0]["owned"] = False
+        await instance.refresh()
+        assert not snapshot(instance)["can_set"]
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 async def test_exact_bridge_owner_and_observed_state_confirm_without_optimism():
     instance = await setup()
     try:

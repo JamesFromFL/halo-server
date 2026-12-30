@@ -141,6 +141,21 @@ async def command(instance, target=35, *, before=None, admission=lambda: True):
 
 
 @pytest.mark.asyncio
+async def test_keypad_survives_discovery_timeout_with_current_hub_evidence():
+    instance = await setup()
+
+    async def failed(url):
+        raise TimeoutError
+
+    try:
+        instance._gateway.request_json = failed
+        await instance.refresh()
+        assert (await command(instance))["status"] == "confirmed"
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 async def test_fresh_post_send_evidence_confirms_exact_target_and_never_changes_alarm():
     instance = await setup()
     try:

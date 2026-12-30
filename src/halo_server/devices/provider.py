@@ -64,6 +64,7 @@ _CHIME_INTERVAL = 20.0
 # Allow a normal five-minute discovery to complete, but never keep ownership
 # beyond two discovery cycles, even if a server retry window lasts an hour.
 _DISCOVERY_MAX_AGE = 600.0
+_DISCOVERY_RETRIES = (5, 15, 30, 60)
 _ALLOWED_ERRORS = frozenset(
     {
         "authentication-required",
@@ -197,6 +198,7 @@ class NoncameraProvider:
         self._chime_commands = ChimeCommands(self, timeout=command_timeout)
         self._chime_locations = {}
         self._discovery_retry_at = 0.0
+        self._authority_rows = None
         self._discovery_sequence = 0
         self._command_timeout = command_timeout
         self._groups: GroupCommands | None = None
@@ -437,11 +439,17 @@ class NoncameraProvider:
 
     async def _discovery_loop(self):
         next_inventory = 0.0
+        failures = 0
         while self._active():
             now = self._monotonic()
             if now >= next_inventory or not self._rest_valid:
                 next_inventory = now + self._refresh_interval
-                await self.refresh()
+                if await self.refresh() is False:
+                    delay = _DISCOVERY_RETRIES[failures]
+                    failures = min(failures + 1, len(_DISCOVERY_RETRIES) - 1)
+                    next_inventory = self._monotonic() + random.uniform(0.9 * delay, delay)
+                else:
+                    failures = 0
             else:
                 await self._refresh_chimes()
             wake = next_inventory
@@ -491,6 +499,9 @@ class NoncameraProvider:
             sequence = self._discovery_sequence
             try:
                 devices = await self._gateway.request_json(DEVICES_ENDPOINT)
+                if not self._same_authority(devices):
+                    await self._invalidate_discovery("invalid-discovery")
+                    return
                 if (
                     not isinstance(devices, Mapping)
                     or "chimes" not in devices
@@ -504,6 +515,9 @@ class NoncameraProvider:
                 if not self._active():
                     return
                 self._discovery_backoff(exc)
+                if not _transient_read(exc) and not isinstance(exc, ValueError):
+                    await self._invalidate_discovery(_error_code(exc))
+                    return
                 self._chime_commands.invalidate()
                 self._rest_records = tuple(
                     _stale(record, _error_code(exc)) if record.family == "chimes" else record
@@ -525,6 +539,28 @@ class NoncameraProvider:
                 )
             await self._publish()
 
+    def _same_authority(self, devices):
+        scope = _authority_rows(devices)
+        return scope is not None and scope == self._authority_rows
+
+    def _can_retain_discovery(self, devices, locations):
+        # Neither a concurrent timeout nor a successful read of the other
+        # endpoint can hide lost ownership. Never advance the evidence clock.
+        if not self._rest_valid:
+            return False
+        if not isinstance(devices, Exception) and not self._same_authority(devices):
+            return False
+        if not isinstance(locations, Exception):
+            try:
+                _, _, _, names = self._discover({"base_stations": []}, locations)
+            except ValueError:
+                return False
+            if names.keys() != {
+                row["location_id"] for row in self._chime_locations["user_locations"]
+            }:
+                return False
+        return True
+
     async def refresh(self):
         async with self._refresh_lock:
             if not self._active():
@@ -542,9 +578,25 @@ class NoncameraProvider:
                     self._gateway.request_json(LOCATIONS_ENDPOINT),
                     return_exceptions=True,
                 )
+                failures = []
                 for result in (devices, locations):
-                    if isinstance(result, BaseException):
+                    if isinstance(result, Exception):
+                        self._discovery_backoff(result)
+                        failures.append(result)
+                    elif isinstance(result, BaseException):
                         raise result
+                if failures:
+                    if not self._active():
+                        return
+                    denial = next((e for e in failures if not _transient_read(e)), None)
+                    if denial is not None or not self._can_retain_discovery(devices, locations):
+                        await self._invalidate_discovery(_error_code(denial or failures[0]))
+                    else:
+                        # Chime settings have their own, shorter readback contract.
+                        self._chime_commands.invalidate()
+                        self._error = _error_code(failures[0])
+                        await self._publish()
+                    return False
                 rows, seeds, beams_owners, names = self._discover(devices, locations)
             except asyncio.CancelledError:
                 raise
@@ -553,11 +605,12 @@ class NoncameraProvider:
                     return
                 self._discovery_backoff(exc)
                 await self._invalidate_discovery(_error_code(exc))
-                return
+                return False
             if not self._active():
                 return
             self._error = None
             self._discovery_observed_at = started
+            self._authority_rows = _authority_rows(devices)
             self._chime_locations = {
                 "user_locations": [
                     {"location_id": key, "name": name} for key, name in names.items()
@@ -747,7 +800,9 @@ class NoncameraProvider:
                 if family == "beams_bridges":
                     # REST role belongs to this bridge, not every asset at its
                     # location. Ticket doorbotId establishes the exact match.
-                    beams_owners[(location, device_id)] = row.get("role") == "owner"
+                    beams_owners[(location, device_id)] = (
+                        row.get("role") == "owner" and row.get("owned", True) is True
+                    )
         seeds = location_seeds_from_base_stations(hub_rows, raw_locations=location_rows)
         # Explicit owner role is documented authority for ordinary Alarm modes.
         # It does not prove subscription entitlement. Ring enforces entitlement
@@ -1440,6 +1495,53 @@ def _text(value, limit):
     if not isinstance(value, str):
         return ""
     return "".join(char for char in value if ord(char) >= 32 and ord(char) != 127)[:limit]
+
+
+def _transient_read(error):
+    code = getattr(error, "code", None)
+    status = getattr(error, "status", None)
+    if code in {"authentication-required", "permission-denied"} or status in (401, 403):
+        return False
+    return (
+        isinstance(error, OSError)
+        or code in {"network-unavailable", "timeout", "rate-limited", "invalid-response"}
+        or type(status) is int
+        and (status in (408, 429) or 500 <= status < 600)
+    )
+
+
+def _authority_rows(devices):
+    """Compare only identities and ownership, ignoring changing telemetry.
+
+    Chimes are checked separately on every short read and invalidated on
+    partial reads. Reject ambiguous rows rather than infer missing owners.
+    """
+    if not isinstance(devices, Mapping) or not devices:
+        return None
+    scope = {}
+    for family, rows in devices.items():
+        if family == "chimes":
+            continue
+        if not isinstance(rows, (list, dict)):
+            return None
+        for row in rows.values() if isinstance(rows, dict) else rows:
+            if not isinstance(row, Mapping) or len(scope) >= _MAX_RECORDS:
+                return None
+            try:
+                key = (family, _identifier(row.get("id")))
+                location = _identifier(row.get("location_id", row.get("locationId")))
+            except ValueError:
+                return None
+            if key in scope:
+                return None
+            scope[key] = (
+                location,
+                _text(row.get("kind"), 128),
+                "owned" in row,
+                row.get("owned") is True,
+                row.get("role") == "owner",
+            )
+    return scope
 
 
 def _error_code(error):

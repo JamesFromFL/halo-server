@@ -17,7 +17,7 @@ from halo_server.ring.hub.protocol import (
     encode_mode_command,
 )
 from halo_server.ring.hub.provider import AlarmCommandSupersededError, AlarmLocationSeed
-from halo_server.ring.hub.rest import DEVICES_ENDPOINT
+from halo_server.ring.hub.rest import DEVICES_ENDPOINT, LOCATIONS_ENDPOINT, AlarmRestError
 from halo_server.ring.hub.transport import AlarmTicketAsset, AlarmTransportError, RingAlarmTransport
 
 PROFILE = "11111111-1111-4111-8111-111111111111"
@@ -145,6 +145,107 @@ async def command(instance, target="away", *, location="home", before=None, admi
         expected_epoch=current["epoch"],
         admission=admission,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [DEVICES_ENDPOINT, LOCATIONS_ENDPOINT, "both"])
+async def test_transient_discovery_keeps_disarm_only_until_original_expiry(failed):
+    now = [0.0]
+    instance = await setup(monotonic_clock=lambda: now[0])
+    read = instance._gateway.request_json
+
+    async def outage(url):
+        if failed in (url, "both"):
+            raise AlarmRestError("request-failed", status=503)
+        return await read(url)
+
+    try:
+        transport = instance._runtimes["home"].transport
+        instance._gateway.request_json = outage
+        now[0] = 300
+        await transport.message(DeviceInfoDocList("asset", (panel("all"),)))
+        await instance.refresh()
+        assert (await command(instance, "disarmed"))["status"] == "confirmed"
+        now[0] = 599.99
+        await transport.message(DeviceInfoDocList("asset", (panel(),)))
+        await instance.refresh()
+        assert snapshot(instance)["can_set_mode"]
+        now[0] = 600
+        assert not snapshot(instance)["can_set_mode"]
+        await instance.refresh()
+        assert not instance.batches[-1]["complete"]
+        assert len(transport.sent) == 1
+        instance._gateway.request_json = read
+        await instance.refresh()
+        assert snapshot(instance)["can_set_mode"]
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss", ["ownership", "location", "auth", "short", "short-owner"])
+async def test_partial_discovery_cannot_mask_authority_loss(loss):
+    instance = await setup()
+    read = instance._gateway.request_json
+
+    async def partial(url):
+        if loss == "short" or (loss == "auth" and url == LOCATIONS_ENDPOINT):
+            raise AlarmRestError("authentication-required", status=401)
+        if loss in ("ownership", "short-owner") and url == DEVICES_ENDPOINT:
+            instance._gateway.devices["base_stations"][0]["owned"] = False
+            instance._gateway.devices["chimes"] = []
+            return await read(url)
+        if loss == "location" and url == LOCATIONS_ENDPOINT:
+            return {"user_locations": []}
+        raise TimeoutError
+
+    try:
+        instance._gateway.request_json = partial
+        if loss.startswith("short"):
+            await instance._refresh_chimes()
+        else:
+            await instance.refresh()
+        assert not snapshot(instance)["can_set_mode"]
+        assert not instance._runtimes["home"].transport.sent
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [1, 5])
+async def test_boot_discovery_retries_then_returns_to_normal_polling(monkeypatch, failures):
+    clock, waits = [0.0], []
+    gateway = Gateway(locations=())
+    read = gateway.request_json
+
+    async def flaky(url):
+        if len(waits) < failures:
+            raise TimeoutError
+        return await read(url)
+
+    async def advance(wait, timeout):
+        wait.close()
+        waits.append(timeout)
+        clock[0] += timeout
+
+    gateway.request_json = flaky
+    instance = NoncameraProvider(
+        None,
+        profile_id=PROFILE,
+        account_generation=2,
+        gateway=gateway,
+        monotonic_clock=lambda: clock[0],
+        admission=lambda: len(waits) <= failures,
+    )
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr("halo_server.devices.provider.asyncio.wait_for", advance)
+            patch.setattr("halo_server.devices.provider.random.uniform", lambda low, high: high)
+            await instance._discovery_loop()
+        assert waits == [5, 15, 30, 60, 60][:failures] + [300]
+        assert instance._rest_valid
+    finally:
+        await instance.close()
 
 
 @pytest.mark.asyncio

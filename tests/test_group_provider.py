@@ -175,11 +175,14 @@ async def test_fresh_rest_owner_revocation_takes_effect_without_group_rediscover
 
 
 @pytest.mark.asyncio
-async def test_rest_failure_revokes_group_before_publishing_and_recovery_refreshes_inventory():
+async def test_rest_failure_keeps_group_until_denial_then_recovery_refreshes_inventory():
     provider, gateway, groups, batches, _ = make()
     try:
         await populate(provider)
         gateway.error = AlarmRestError("network-unavailable")
+        await provider.refresh()
+        assert batches[-1]["lights"][0]["can_set"]
+        gateway.error = AlarmRestError("permission-denied", status=403)
         await provider.refresh()
         assert batches[-1]["lights"][0]["on"] is None
         assert not batches[-1]["lights"][0]["can_set"]
