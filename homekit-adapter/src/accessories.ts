@@ -54,6 +54,7 @@ const key = (scope: MediaScope): string => JSON.stringify([scope.profile_id, sco
   scope.camera_id, scope.device_generation, scope.privacy_generation]);
 const sameIdentity = (left: AccessoryIdentity, right: AccessoryIdentity): boolean =>
   left.camera_id === right.camera_id && left.accessory_id === right.accessory_id && left.username === right.username && left.doorbell === right.doorbell &&
+  left.audio?.microphone === right.audio?.microphone && left.audio?.speaker === right.audio?.speaker &&
   (left.recording?.enabled === true) === (right.recording?.enabled === true);
 const unknownState: MotionState = {motion: null, synchronized: false, source_state: "connecting"};
 

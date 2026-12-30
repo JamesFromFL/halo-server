@@ -151,3 +151,44 @@ async def test_new_generation_notice_cannot_acknowledge_old_completed_configurat
         if changing is not None:
             await changing
         await bridge._broker.retired(boot)
+
+
+async def test_damaged_audio_store_keeps_published_video_without_stale_authority(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from test_homekit_broker import request
+
+    bridge, boot, message = await setup(tmp_path)
+    audio_file = bridge._audio_store.path
+    original = audio_file.read_bytes()
+    bridge._runtime.request = AsyncMock(return_value={"accepted": True, "code": "ok"})
+    try:
+        audio_file.write_text("[]")
+        await bridge._load_registry()
+        await bridge._configure()
+        payload = bridge._runtime.request.await_args.args[1]
+        validate_direction(request(boot, "accessory_config", payload), "python")
+        assert payload["entries"][0]["audio"] is None
+        assert payload["media_ready"]
+        assert audio_file.read_text() == "[]"
+        scope = bridge._broker.controller.inventory().cameras[0].scope
+        assert bridge._audio_for_scope(scope) is None
+        await bridge._load_registry()
+        assert bridge._broker.controller.inventory().cameras[0].scope == scope
+        message["payload"].update(advertised=1, generation=payload["generation"])
+        await bridge._notice(message)
+        status = bridge.status()
+        assert status["camera_ready"] and status["live_video_ready"]
+        assert status["live_audio_ready"] is False and status["live_audio_codec_ready"]
+        assert status["audio_settings_error"] == "homekit/audio-settings.json"
+        assert status["reason"] == "audio_settings_unavailable"
+        audio_file.write_bytes(original)
+        await bridge._load_registry()
+        await bridge._configure()
+        assert bridge._runtime.request.await_args.args[1]["entries"][0]["audio"] is not None
+        assert bridge._audio_for_scope(scope) is not None
+        assert (
+            bridge.status()["live_audio_ready"] and bridge.status()["audio_settings_error"] is None
+        )
+    finally:
+        await bridge._broker.retired(boot)

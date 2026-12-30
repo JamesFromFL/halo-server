@@ -348,10 +348,16 @@ def local_release_healthy(status, reference):
             for key in (
                 "transport_ready",
                 "live_video_ready",
-                "live_audio_ready",
                 "snapshots_ready",
                 "recording_samples_ready",
             )
+        ):
+            return False
+        # A damaged preferences file mutes live audio independently of
+        # the local codec. Older builds expose only live_audio_ready.
+        if native.get("live_audio_ready") is not True and not (
+            native.get("reason") == "audio_settings_unavailable"
+            and native.get("live_audio_codec_ready") is True
         ):
             return False
     if configuration["mode"] in {"compatibility", "dual"}:

@@ -482,3 +482,29 @@ test("audio settings acknowledgement is correlated to exact scope and its bounde
   reply.payload.revision = 8; reply.payload.scope = {...request.payload.scope as MediaScope, privacy_generation: 2};
   assert.throws(() => validateReply(request, reply));
 });
+
+test("missing audio preferences remove only audio and repair restores the same camera identity", async () => {
+  const peer = new AudioPeer(); const unused = await peer.ready(); unused.retire(); await unused.closeStreams();
+  const failures: string[] = [], published: CameraAccessory[] = [];
+  const manager = new AccessoryManager({session: peer.session,
+    store: {preflight: () => {}, close: () => {}} as unknown as PairingStore,
+    publisher: {mediaReady: true, publish: async camera => { published.push(camera); }, unpublish: async () => {}},
+    syncEvents: async () => ({scope: account, epoch: "audio-fixture", sequence: 0, accepted: true, code: "ok"}),
+    onFailure: error => failures.push(error.code)});
+  const identity = {camera_id: "front", accessory_id: "00000000-0000-0000-0000-000000000003", username: "02:11:22:33:44:55", doorbell: false};
+  const configure = (generation: number, audio: AccessoryAudio | null) => manager.configure({
+    scope: account, revision: 1, generation, page_index: 0, total_pages: 1, entries: [{...identity, audio}], media_ready: true});
+  try {
+    await configure(1, initial());
+    await configure(2, null);
+    const silent = manager.accessories()[0]!;
+    assert.equal(silent.policy.streaming, true);
+    assert.equal(silent.policy.live_audio, false); assert.equal(silent.policy.talkback, false);
+    assert.equal(silent.audio, null); assert.equal(published.at(-1), silent);
+    await configure(3, initial());
+    const restored = manager.accessories()[0]!;
+    assert.equal(restored.policy.streaming, true); assert.equal(restored.policy.live_audio, true);
+    assert.equal(restored.accessory.UUID, silent.accessory.UUID);
+    assert.equal(published.at(-1), restored); assert.deepEqual(failures, []);
+  } finally { await manager.close(); peer.session.close(); }
+});

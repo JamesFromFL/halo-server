@@ -9,6 +9,7 @@ from test_homekit_bridge import ADAPTER, NODE, wait_until
 from test_native_service import service_fixture
 
 from halo_server.homekit.bridge import AdapterResources
+from halo_server.homekit.registry import RegistryError
 from halo_server.homekit.runtime import HomeKitRuntime
 
 
@@ -170,4 +171,185 @@ async def test_refresh_transport_loss_does_not_bypass_incomplete_retirement(tmp_
         assert bridge._broker.controller.boot_id is None
     finally:
         runtime._on_retired = retire
+        await bridge.stop()
+
+
+@pytest.mark.parametrize(
+    "stage,target,method,error,reason",
+    [
+        ("live_qualification", "_live", "qualify", OSError, "adapter_io_error"),
+        ("snapshot_qualification", "_snapshots", "qualify", TimeoutError, "adapter_timeout"),
+        (
+            "recording_qualification",
+            "_recording",
+            "qualify",
+            RuntimeError,
+            "adapter_control_failed",
+        ),
+        ("runtime_start", "_runtime", "start", OSError, "adapter_io_error"),
+        ("registry_load", "", "_load_registry", RegistryError, "registry_unavailable"),
+        ("inventory_setup", "_broker", "ready", RuntimeError, "adapter_control_failed"),
+        ("registry_refresh", "", "_load_registry", RegistryError, "registry_unavailable"),
+        ("media_refresh", "_live", "refresh", OSError, "adapter_io_error"),
+        ("inventory_reset", "_broker", "refresh", TimeoutError, "adapter_timeout"),
+        ("recording_policy_refresh", "_recording_policy", "refresh", OSError, "adapter_io_error"),
+        ("accessory_configuration", "", "_configure", TimeoutError, "adapter_timeout"),
+    ],
+)
+async def test_transient_bridge_failure_recovers_without_another_notification(
+    tmp_path, stage, target, method, error, reason, monkeypatch
+):
+    service, client, _ = service_fixture(tmp_path)
+    bridge = service._homekit_bridge
+    bridge._resources = AdapterResources(NODE, ADAPTER / "main.js")
+    bridge._runtime_factory = InventoryRuntime
+    for manager in (bridge._live, bridge._snapshots, bridge._recording):
+        manager.qualify = AsyncMock()
+    broker = bridge._broker
+    internal = stage in ("registry_load", "inventory_setup")
+    cold = stage.endswith("_qualification") or stage == "runtime_start" or internal
+    if not cold:
+        bridge.start()
+        await wait_until(lambda: bridge.state == "control_ready")
+    old = bridge._runtime
+    owner = (
+        InventoryRuntime if target == "_runtime" else getattr(bridge, target) if target else bridge
+    )
+    healthy = getattr(owner, method)
+    fired = asyncio.Event()
+
+    async def fail_once(*args, **kwargs):
+        if not fired.is_set():
+            fired.set()
+            raise error("private content")
+        return await healthy(*args, **kwargs)
+
+    monkeypatch.setattr(owner, method, fail_once)
+    try:
+        if cold:
+            bridge.start()
+        else:
+            bridge.notify_inventory()
+        await asyncio.wait_for(fired.wait(), 2)
+        start = asyncio.get_running_loop().time()
+        await wait_until(lambda: bridge.status()["reason"] == reason or bridge._task.done())
+        status = bridge.status()
+        assert status["reason"] == reason
+        assert status["failure_stage"] == stage
+        assert "private content" not in str(status)
+        assert not bridge._task.done()
+        await wait_until(lambda: bridge.state == "control_ready" and bridge.reason is None)
+        elapsed = asyncio.get_running_loop().time() - start
+        print(f"{stage} recovered in {elapsed:.3f}s")
+        assert elapsed < 30
+        if not internal:  # First boot retries inside the runtime supervisor.
+            assert bridge._broker is not broker
+        if old is not None:
+            assert bridge._runtime is not old and old.state == "stopped"
+        assert bridge.status()["failure_stage"] is None
+        assert bridge._broker.boot_id == bridge._runtime.boot_id
+        assert bridge._runtime.configs[-1][0] == bridge._runtime.boot_id
+        assert client.submissions == 0
+    finally:
+        await bridge.stop()
+
+
+async def test_retry_does_not_replace_runtime_while_retirement_is_pending(tmp_path, monkeypatch):
+    bridge, runtime, _ = await start_bridge(tmp_path)
+    old = bridge._broker
+    stop = runtime.stop
+    attempts = []
+
+    async def blocked_stop():
+        if len(attempts) < 2:
+            attempts.append(bridge._runtime)
+            raise RuntimeError
+        await stop()
+
+    monkeypatch.setattr(runtime, "stop", blocked_stop)
+    old.cleanup_failed = True
+    bridge.notify_inventory()
+    try:
+        await wait_until(lambda: bridge.state == "degraded")
+        await wait_until(lambda: bridge.state == "control_ready", timeout=12)
+        assert attempts == [runtime, runtime]
+        assert runtime.state == "stopped" and runtime.boot_id is None
+        assert bridge._broker is not old and bridge._runtime is not runtime
+    finally:
+        await bridge.stop()
+
+
+async def test_local_recheck_recovers_failed_codec_and_repaired_audio_without_child_restart(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("halo_server.homekit.bridge._LOCAL_RECHECK_SECONDS", 0.1, raising=False)
+    service, _, _ = service_fixture(tmp_path)
+    bridge = service._homekit_bridge
+    bridge._runtime_factory = InventoryRuntime
+    bridge._resources = AdapterResources(NODE, ADAPTER / "main.js")
+    await bridge._load_registry()
+    path = bridge._audio_store.path
+    original = path.read_bytes()
+    path.write_bytes(b"")
+    restored = False
+
+    async def qualify_live():
+        bridge._live.capabilities = SimpleNamespace(ready=True)
+        bridge._live.ready = True
+        bridge._live.audio_ready = restored
+
+    bridge._live.qualify = AsyncMock(side_effect=qualify_live)
+    bridge._snapshots.ready = bridge._recording.ready = True
+    bridge._snapshots.qualify = bridge._recording.qualify = AsyncMock()
+    bridge.start()
+    try:
+        await wait_until(lambda: bridge.state == "control_ready")
+        boot = bridge._runtime.boot_id
+        assert not bridge.status()["live_audio_ready"]
+        assert bridge.status()["audio_settings_error"] == "homekit/audio-settings.json"
+        assert path.read_bytes() == b""
+        restored = True
+        await wait_until(lambda: bridge._live.audio_ready, timeout=2)
+        assert not bridge.status()["live_audio_ready"]
+        path.write_bytes(original)
+        await wait_until(lambda: bridge.status()["live_audio_ready"], timeout=2)
+        assert bridge.status()["audio_settings_error"] is None
+        assert bridge._runtime.boot_id == boot and bridge._runtime.restart_count == 0
+        assert bridge._live.qualify.await_count == 2
+    finally:
+        await bridge.stop()
+
+
+async def test_resource_discovery_retries_with_bounded_jitter_until_available(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import Mock
+
+    from halo_server.homekit import bridge as module
+
+    service, _, _ = service_fixture(tmp_path)
+    bridge = service._homekit_bridge
+    bridge._runtime_factory = InventoryRuntime
+    for manager in (bridge._live, bridge._snapshots, bridge._recording):
+        manager.qualify = AsyncMock()
+    resources = AdapterResources(NODE, ADAPTER / "main.js")
+    unavailable = [FileNotFoundError() for _ in range(7)]
+    discover = Mock(side_effect=[*unavailable, resources])
+    monkeypatch.setattr(module, "development_resources", discover)
+    waits = []
+
+    def record_wait(low, high):
+        waits.append((low, high))
+        return 0
+
+    monkeypatch.setattr(module.random, "uniform", record_wait)
+    bridge.start()
+    try:
+        await wait_until(lambda: bridge.state == "control_ready")
+        assert discover.call_count == 8
+        assert [high for _, high in waits] == [1, 2, 5, 15, 60, 60, 60]
+        assert all(0.8 * high <= low < high for low, high in waits)
+    finally:
         await bridge.stop()

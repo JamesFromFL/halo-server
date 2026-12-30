@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import random
 import shutil
 import stat
 import time
@@ -41,6 +42,7 @@ from halo_server.media.telemetry import safe_diagnostics
 from halo_server.paths import PathSecurityError, open_private_directory
 
 _LOGGER = logging.getLogger(__name__)
+_LOCAL_RECHECK_SECONDS = 15
 _INTEROP_STAGES = frozenset(
     {
         "snapshot",
@@ -215,9 +217,22 @@ class HomeKitBridge:
         )
         self._resources = resources
         self._runtime_factory = runtime_factory
-        self._broker = HomeKitBroker(
+        self._broker = self._new_broker(controller)
+        self._pairing_admin = PairingAdministration(self, paths)
+        self._runtime = None
+        self._task: asyncio.Task | None = None
+        self._updates = asyncio.Event()
+        self._stopping = False
+        self._stop_lock = asyncio.Lock()
+        self._inventory_apply_lock = asyncio.Lock()
+        self.state, self.reason = "stopped", None
+        self._failure_stage = None
+        self._retry_attempt = 0
+
+    def _new_broker(self, controller):
+        return HomeKitBroker(
             controller,
-            backend,
+            self._backend,
             changed=self.notify_inventory,
             live_manager=self._live,
             snapshot_manager=self._snapshots,
@@ -228,14 +243,6 @@ class HomeKitBridge:
             recording_event=self._recording_event_for_scope,
             selection=self._selected_scopes,
         )
-        self._pairing_admin = PairingAdministration(self, paths)
-        self._runtime = None
-        self._task: asyncio.Task | None = None
-        self._updates = asyncio.Event()
-        self._stopping = False
-        self._stop_lock = asyncio.Lock()
-        self._inventory_apply_lock = asyncio.Lock()
-        self.state, self.reason = "stopped", None
 
     def start(self) -> None:
         if self._task is None:
@@ -247,6 +254,8 @@ class HomeKitBridge:
             if self._broker.cleanup_failed:
                 raise RuntimeError("Previous native source retirement is incomplete")
             self._stopping = False
+            self._failure_stage = None
+            self._retry_attempt = 0
             self.state, self.reason = "starting", None
             self._task = asyncio.create_task(self._run(), name="homekit-service")
 
@@ -303,10 +312,13 @@ class HomeKitBridge:
                             )
                             self._install_audio_settings(saved)
                         except AudioSettingsError:
-                            self._audio_available = False
-                            self._fence_audio_settings()
-                            raise
-                        self._audio_available = True
+                            # Revoke any previously granted audio once, without
+                            # repeatedly fencing video while the file is damaged.
+                            if self._audio_available:
+                                self._audio_available = False
+                                self._fence_audio_settings()
+                        else:
+                            self._audio_available = True
                 if self._recording_store is not None:
                     async with self._recording_lock:
                         try:
@@ -495,10 +507,19 @@ class HomeKitBridge:
         # A replacement must not race the previous boot's final refresh or
         # lose an inventory notification while its first config is in flight.
         async with self._inventory_apply_lock:
-            await self._initialize_boot(boot)
+            try:
+                await self._initialize_boot(boot)
+            except Exception as exc:
+                # Child startup retries happen inside the runtime. Preserve
+                # the local cause instead of reporting only a transport error.
+                self._report_failure(exc)
+                raise
+            self._failure_stage = self.reason = None
 
     async def _initialize_boot(self, boot):
+        self._stage = "registry_load"
         await self._load_registry()
+        self._stage = "inventory_setup"
         if self._events is not None:
             self._events.start(boot)
         await self._broker.ready(boot)
@@ -509,6 +530,7 @@ class HomeKitBridge:
                 self._broker.recording_trace.format(camera.scope, "restored")
         self._config_signature = None
         self._publication_status = None
+        self._stage = "accessory_configuration"
         await self._configure()
 
     async def _retired(self, boot):
@@ -756,7 +778,8 @@ class HomeKitBridge:
                     "doorbell": row.doorbell,
                     "audio": (
                         audio.wire()
-                        if (audio := audio_settings.camera(row.profile_id, row.camera_id))
+                        if self._audio_available
+                        and (audio := audio_settings.camera(row.profile_id, row.camera_id))
                         is not None
                         and audio.accessory_id == row.accessory_uuid
                         else None
@@ -792,7 +815,6 @@ class HomeKitBridge:
             self._publication_enabled
             and self._snapshots.ready
             and self._live.ready
-            and self._audio_available
             and (
                 not any(row["audio"] and row["audio"]["microphone"] for row in entries)
                 or self._live.audio_ready
@@ -1143,7 +1165,7 @@ class HomeKitBridge:
             row.phase != "completed" for row in self._pairing_admin.journal.entries
         ):
             reason = "pairing_reset_pending"
-        if runtime is not None and not transport_ready:
+        if not reason and runtime is not None and not transport_ready:
             reason = runtime.reason or "adapter_not_ready"
         if self._broker.cleanup_failed:
             reason = "native_cleanup_failed"
@@ -1159,7 +1181,8 @@ class HomeKitBridge:
             reason = "recording_cleanup_failed"
         if self._recording_store is not None and not self._recording_available and transport_ready:
             reason = "recording_settings_unavailable"
-        if self._audio_store is not None and not self._audio_available and transport_ready:
+        audio_unavailable = self._audio_store is not None and not self._audio_available
+        if not reason and audio_unavailable and transport_ready:
             reason = "audio_settings_unavailable"
         if self._events is not None and self._events.state == "failed":
             reason = "event_delivery_failed"
@@ -1248,7 +1271,7 @@ class HomeKitBridge:
             and self._publication_enabled
             and expected_media
             and expected_entries
-            and not reason
+            and reason in (None, "audio_settings_unavailable")
             and publication["configured"]
             == publication["published"]
             == publication["advertised"]
@@ -1264,6 +1287,10 @@ class HomeKitBridge:
             "pairing_maintenance_available": self._pairing_admin.available,
             "state": "degraded" if reason else "control_ready" if transport_ready else self.state,
             "reason": reason or fallback,
+            "failure_stage": self._failure_stage,
+            "audio_settings_error": (
+                "homekit/audio-settings.json" if audio_unavailable and transport_ready else None
+            ),
             "transport_ready": transport_ready,
             "camera_ready": camera_ready,
             "publication_configured": publication["configured"] if publication is not None else 0,
@@ -1274,7 +1301,8 @@ class HomeKitBridge:
             "live_video_ready": self._live.ready,
             "live_video_resources": self._live.pending_resources,
             "live_video_cleanup_failures": self._live.cleanup_failures,
-            "live_audio_ready": self._live.audio_ready,
+            "live_audio_ready": self._live.audio_ready and not audio_unavailable,
+            "live_audio_codec_ready": self._live.audio_ready,
             "recording_samples_ready": self._recording.ready,
             "recording_delivery_ready": recording_delivery,
             "recording_resources": self._recording.pending_resources,
@@ -1300,100 +1328,159 @@ class HomeKitBridge:
             "event_state": self._events.state if self._events is not None else "disabled",
         }
 
+    def _report_failure(self, exc):
+        if self._stage in ("native_cleanup", "runtime_retirement"):
+            reason = "native_cleanup_failed"
+        elif isinstance(exc, TimeoutError):
+            reason = "adapter_timeout"
+        elif isinstance(exc, RegistryError):
+            reason = "registry_unavailable"
+        elif (
+            self._stage == "resources" and isinstance(exc, (FileNotFoundError, ValueError))
+        ) or getattr(self._runtime, "reason", None) == "adapter_artifacts_unavailable":
+            reason = "adapter_resources_unavailable"
+        elif isinstance(exc, OSError):
+            reason = "adapter_io_error"
+        else:
+            reason = "adapter_control_failed"
+        self.reason, self._failure_stage = reason, self._stage
+        _LOGGER.error(
+            "HomeKit adapter failure reason=%s stage=%s error_class=%s",
+            reason,
+            self._stage,
+            type(exc).__name__,
+        )
+
+    async def _retry_later(self):
+        delays = (1, 2, 5, 15, 60)
+        delay = delays[min(self._retry_attempt, len(delays) - 1)]
+        self._retry_attempt += 1
+        await asyncio.sleep(random.uniform(0.9 * delay, delay))
+
     async def _run(self) -> None:
-        stage = "resources"
-        try:
-            resources = self._resources or development_resources()
-            stage = "live_qualification"
-            await self._live.qualify()
-            stage = "snapshot_qualification"
-            await self._snapshots.qualify()
-            stage = "recording_qualification"
-            await self._recording.qualify()
-            self._runtime = self._runtime_factory(
-                resources.node,
-                resources.entry,
-                build_id=resources.build_id,
-                on_ready=self._ready,
-                on_retired=self._retired,
-                on_request=self._request,
-                on_notice=self._notice,
-                on_replied=self._replied,
-                pairing_directory=self._paths.homekit_pairing_directory
-                if self._paths is not None
-                else None,
-            )
-            self._broker.runtime = self._runtime
-            stage = "runtime_start"
-            await self._runtime.start()
-            self.state, self.reason = "control_ready", None
-            while not self._stopping:
-                await self._updates.wait()
-                self._updates.clear()
-                if self._broker.cleanup_failed:
-                    await self._runtime.stop()
-                    self.state, self.reason = "degraded", "native_cleanup_failed"
-                    _LOGGER.error("HomeKit adapter stopped reason=native_cleanup_failed")
-                    return
-                async with self._inventory_apply_lock:
-                    if self._runtime.state == "ready":
-                        boot = self._broker.boot_id
-                        if boot is None:
-                            continue
-                        stage = "registry_refresh"
-                        await self._load_registry()
-                        stage = "media_refresh"
-                        await self._live.refresh()
-                        self._snapshots.refresh()
-                        await self._recording.refresh()
-                        if self._broker.boot_id != boot:
-                            continue
-                        try:
-                            stage = "inventory_reset"
-                            await self._broker.refresh()
-                            if self._broker.boot_id != boot:
-                                continue
-                            stage = "recording_policy_refresh"
-                            await self._recording_policy.refresh(boot)
-                            stage = "accessory_configuration"
-                            await self._configure()
-                        except (ConnectionError, HomeKitTransportError):
-                            # Both a broken reset write and a failed pending
-                            # acknowledgement belong to this child, not to
-                            # resource discovery or configuration validation.
-                            if self._broker.controller.boot_id == boot:
-                                self._broker.controller.fence()
-                            await self._runtime.retire_transport(boot)
-                            continue
-                        except HomeKitOperationError as exc:
-                            if exc.code != "boot_changed" or self._broker.boot_id == boot:
-                                raise
-                            continue
-                        self.notify_event()
-        except asyncio.CancelledError:
-            raise
-        except (OSError, ValueError) as exc:
-            self.state, self.reason = "degraded", "adapter_resources_unavailable"
-            _LOGGER.error(
-                "HomeKit adapter stopped reason=%s stage=%s error_class=%s",
-                self.reason,
-                stage,
-                type(exc).__name__,
-            )
-        except Exception as exc:
-            self.state, self.reason = "degraded", "adapter_control_failed"
-            _LOGGER.error(
-                "HomeKit adapter stopped reason=%s stage=%s error_class=%s",
-                self.reason,
-                stage,
-                type(exc).__name__,
-            )
-        finally:
-            if self._runtime is not None and self.state == "degraded":
+        while not self._stopping:
+            self._stage = "resources"
+            try:
+                await self._run_once()
+                return
+            except Exception as exc:
+                self.state = "degraded"
+                self._report_failure(exc)
+                rejected = (
+                    isinstance(exc, HomeKitOperationError) and exc.code == "configuration_rejected"
+                ) or getattr(self._runtime, "reason", None) == "adapter_configuration_rejected"
+            # Never replace a runtime until its native resources have actually
+            # retired. A stop that fails must retry against the original owner.
+            if self._runtime is not None:
                 if self._broker.controller.boot_id == self._runtime.boot_id:
                     self._broker.controller.fence()
-                with contextlib.suppress(Exception):
-                    await self._runtime.stop()
+                while not self._stopping:
+                    try:
+                        await self._runtime.stop()
+                        break
+                    except Exception as exc:
+                        self._stage = "runtime_retirement"
+                        self._report_failure(exc)
+                        await self._retry_later()
+            if rejected or self._stopping:
+                return
+            await self._retry_later()
+            self._runtime = None
+            self._broker = self._new_broker(self._broker.controller)
+
+    def _media_probes(self):
+        return (
+            ("live_qualification", self._live, self._live.ready and self._live.audio_ready),
+            ("snapshot_qualification", self._snapshots, self._snapshots.ready),
+            ("recording_qualification", self._recording, self._recording.ready),
+        )
+
+    async def _run_once(self) -> None:
+        resources = self._resources or development_resources()
+        for stage, manager, _ in self._media_probes():
+            self._stage = stage
+            await manager.qualify()
+        self._stage = "runtime_start"
+        self._runtime = self._runtime_factory(
+            resources.node,
+            resources.entry,
+            build_id=resources.build_id,
+            on_ready=self._ready,
+            on_retired=self._retired,
+            on_request=self._request,
+            on_notice=self._notice,
+            on_replied=self._replied,
+            pairing_directory=self._paths.homekit_pairing_directory
+            if self._paths is not None
+            else None,
+        )
+        self._broker.runtime = self._runtime
+        await self._runtime.start()
+        self.state, self.reason = "control_ready", None
+        self._failure_stage = None
+        ready_since = time.monotonic()
+        recheck = ready_since + _LOCAL_RECHECK_SECONDS
+        while not self._stopping:
+            probes = [(s, m) for s, m, ready in self._media_probes() if not ready]
+            if probes or (self._audio_store is not None and not self._audio_available):
+                # A failed codec probe may return ready=False without raising.
+                # Retry locally, even without another inventory notification.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._updates.wait(), recheck - time.monotonic())
+            else:
+                await self._updates.wait()
+            self._updates.clear()
+            # A child can be in slow restart backoff while probes are due.
+            # Move the deadline forward even if there is no boot to update.
+            due = time.monotonic() >= recheck
+            if due:
+                recheck = time.monotonic() + _LOCAL_RECHECK_SECONDS
+            if time.monotonic() - ready_since >= 60:
+                self._retry_attempt = 0
+            if self._broker.cleanup_failed:
+                self._stage = "native_cleanup"
+                raise HomeKitOperationError("cleanup_pending")
+            async with self._inventory_apply_lock:
+                if self._runtime.state == "ready":
+                    boot = self._broker.boot_id
+                    if boot is None:
+                        continue
+                    if due:
+                        for stage, manager in probes:
+                            self._stage = stage
+                            await manager.qualify()
+                        recheck = time.monotonic() + _LOCAL_RECHECK_SECONDS
+                    self._stage = "registry_refresh"
+                    await self._load_registry()
+                    self._stage = "media_refresh"
+                    await self._live.refresh()
+                    self._snapshots.refresh()
+                    await self._recording.refresh()
+                    if self._broker.boot_id != boot:
+                        continue
+                    try:
+                        self._stage = "inventory_reset"
+                        await self._broker.refresh()
+                        if self._broker.boot_id != boot:
+                            continue
+                        self._stage = "recording_policy_refresh"
+                        await self._recording_policy.refresh(boot)
+                        self._stage = "accessory_configuration"
+                        await self._configure()
+                    except (ConnectionError, HomeKitTransportError):
+                        # Both a broken reset write and a failed pending
+                        # acknowledgement belong to this child, not to
+                        # resource discovery or configuration validation.
+                        if self._broker.controller.boot_id == boot:
+                            self._broker.controller.fence()
+                        await self._runtime.retire_transport(boot)
+                        continue
+                    except HomeKitOperationError as exc:
+                        if exc.code != "boot_changed" or self._broker.boot_id == boot:
+                            raise
+                        continue
+                    self.notify_event()
+                    self._retry_attempt = 0
 
     async def stop(self) -> None:
         task = asyncio.create_task(self._stop_owned(), name="homekit-service-stop")

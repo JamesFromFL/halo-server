@@ -378,3 +378,17 @@ async def test_service_stop_captures_before_command_and_closes_proof_on_failure(
     else:
         await service.stop()
         assert calls == ["captured", "stopped", "verified", "closed"]
+
+
+def test_health_distinguishes_damaged_audio_preferences_from_missing_codec():
+    observed = status()
+    native = observed["homekit"]
+    native.update(live_audio_ready=False, reason="audio_settings_unavailable")
+    assert not local_release_healthy(observed, REFERENCE)
+    native["live_audio_codec_ready"] = True
+    assert local_release_healthy(observed, REFERENCE)
+    native["live_audio_codec_ready"] = False
+    assert not local_release_healthy(observed, REFERENCE)
+    native["live_audio_codec_ready"] = True
+    native["reason"] = "audio_output_unavailable"
+    assert not local_release_healthy(observed, REFERENCE)
