@@ -426,6 +426,11 @@ class _KeyframeFeedback:
             # Cumulative loss is signed and can fall after a late repair.
             # Update the baseline even in compounds containing a PLI or FIR.
             previous = self._last_report
+            if previous is None and report.highest_sequence == 0:
+                # Home reports one lost packet before receiving video. Do
+                # not let that placeholder request an IDR or mask real loss
+                # in the first advancing report. Zero after wrap is valid.
+                continue
             if previous is not None:
                 advance = (report.highest_sequence - previous.highest_sequence) & 0xFFFFFFFF
                 if advance >= 0x80000000 or (

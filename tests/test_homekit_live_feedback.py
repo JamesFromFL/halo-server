@@ -119,6 +119,36 @@ async def test_loss_recovery_ignores_duplicate_and_reordered_reports_and_shares_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_loss", [0, 1])
+async def test_opening_receiver_placeholder_cannot_request_or_mask_recovery(first_loss):
+    async with feedback_owner() as (manager, _, session, video, receiver, peer):
+        requests = []
+        session.adapter.request_keyframe = lambda: requests.append(manager._clock())
+        target = ("127.0.0.1", video.port)
+
+        def counts():
+            return session.metrics.snapshot()["counters"]
+
+        # Home can repeat the empty report while waiting for the first IDR.
+        for _ in range(3):
+            receiver.sendto(peer.protect_rtcp(report(video.ssrc, 0, 1)), target)
+        await until(lambda: counts()["receiver_reports"] == 3)
+        assert counts()["loss_refreshes"] == 0 and not requests
+        # The first real sequence can report the same loss count. It must
+        # still trigger recovery immediately when the PLI was also lost.
+        receiver.sendto(peer.protect_rtcp(report(video.ssrc, 503, first_loss)), target)
+        await until(lambda: counts()["receiver_reports"] == 4)
+        assert counts()["loss_refreshes"] == len(requests) == first_loss
+
+
+def test_extended_sequence_wrap_to_zero_remains_loss_evidence():
+    recovery = _KeyframeFeedback()
+    recovery.observe(parse_feedback(report(9, 0xFFFFFFFF, 0), 9))
+    recovery.observe(parse_feedback(report(9, 0, 1), 9))
+    assert recovery.pending == {"loss_refreshes"}
+
+
+@pytest.mark.asyncio
 async def test_missing_pli_then_lost_recovery_idr_is_recovered_from_next_receiver_report():
     # Source has only one IDR. Different source geometry exercises the real
     # live transcoder, packetizer and receiver with no upstream recovery.
