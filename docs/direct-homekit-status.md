@@ -52,6 +52,10 @@ The Doorbell Pro 2 (`lpd_v4`) supplies a square live image. Both HomeKit
 stream services offer 320 × 320 at 15 fps and square sizes of 480, 640,
 720, 960 and 1080 at 30 fps. They retain 320 × 240 at 15 fps for watch
 compatibility. Other camera models keep their existing live formats.
+The Pro 2 stream characteristics include the supported sizes in their
+descriptions so HomeKit signals a configuration change to paired controllers
+when the list changes. Rebuilding the same list keeps the configuration
+number stable.
 
 Home chooses the stream size. Halo fits the complete picture into the
 requested frame and preserves the source proportions. A controller that

@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import {
-  Accessory, AccessoryEventTypes, Characteristic, DoorbellController, HAPStatus, Service, StreamRequestTypes,
+  Accessory, AccessoryEventTypes, AccessoryInfo, Characteristic, DoorbellController, HAPStatus, Service, StreamRequestTypes,
   decode as tlvDecode, decodeWithLists,
 } from "@homebridge/hap-nodejs";
+import { IdentifierCache } from "@homebridge/hap-nodejs/dist/lib/model/IdentifierCache.js";
 import { AccessoryManager, hapPublisher, type AccessoryConfigurationPage, type AccessoryPublisher } from "../src/accessories.js";
 import { CameraAccessory, unavailableStreamingDelegate, type AccessoryIdentity } from "../src/camera.js";
 import type { AccountScope, AccessoryPublicationStatus, JsonObject, MediaScope } from "../src/protocol.js";
@@ -96,10 +97,12 @@ for (const {kind, model, doorbell, expected} of [
   {kind: "lpd_v3", model: "Doorbell Pro", doorbell: true, expected: landscape},
   {kind: "stickup_cam_mini", model: "Indoor Cam", doorbell: false, expected: landscape},
 ]) {
+  const create = () => new CameraAccessory({...identity, doorbell}, camera({
+    kind, model, capabilities: {...camera().capabilities, doorbell,
+      evidence: doorbell ? ["halo:video", "halo:doorbell"] : ["halo:video"]},
+  }));
   test(`both HAP stream services advertise the correct live resolutions for ${model}`, context => {
-    const device = camera({kind, model, capabilities: {...camera().capabilities, doorbell,
-      evidence: doorbell ? ["halo:video", "halo:doorbell"] : ["halo:video"]}});
-    const value = new CameraAccessory({...identity, doorbell}, device);
+    const value = create();
     context.after(() => value.retire());
     const streams = value.accessory.services.filter(service => service.UUID === Service.CameraRTPStreamManagement.UUID);
     assert.equal(streams.length, 2);
@@ -115,6 +118,38 @@ for (const {kind, model, doorbell, expected} of [
       });
       assert.deepEqual(resolutions, expected);
     }
+  });
+
+  const changed = kind === "lpd_v4";
+  test(`HAP configuration number ${changed ? "increments once" : "stays stable"} for ${model}`, context => {
+    const cache = new IdentifierCache(identity.username);
+    const info = AccessoryInfo.create(identity.username);
+    context.mock.method(info, "save", () => {});
+    const check = (legacy = false) => {
+      const value = create();
+      try {
+        const accessory = value.accessory;
+        if (legacy) {
+          for (const service of accessory.services) {
+            if (service.UUID !== Service.CameraRTPStreamManagement.UUID) continue;
+            const characteristic = service.getCharacteristic(Characteristic.SupportedVideoStreamConfiguration);
+            characteristic.setProps({description: characteristic.displayName});
+          }
+        }
+        // HAP hashes the standalone accessory's metadata without characteristic values.
+        accessory._assignIDs(cache);
+        const services = accessory.services.map(service => service.internalHAPRepresentation());
+        return info.checkForCurrentConfigurationNumberIncrement([{aid: accessory.aid!, services}], true);
+      } finally {
+        value.retire();
+      }
+    };
+    assert.equal(check(true), true);
+    const baseline = info.getConfigVersion();
+    assert.equal(check(), changed);
+    assert.equal(info.getConfigVersion(), baseline + Number(changed));
+    assert.equal(check(), false);
+    assert.equal(info.getConfigVersion(), baseline + Number(changed));
   });
 }
 

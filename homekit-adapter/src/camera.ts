@@ -12,11 +12,11 @@ import { CameraControls } from "./controls.js";
 
 const recordingConnections = new PhysicalConnectionBudget(16);
 
-function liveResolutions(camera: NativeCamera): [number, number, number][] {
+function liveResolutions(square: boolean): [number, number, number][] {
   // Ring's Doorbell Pro 2 supplies a square live image. Offering widescreen
   // sizes here would make the encoder add side bars to the negotiated frame.
   // Keep the 320x240 at 15 fps fallback for Apple Watch on both lists.
-  if (camera.kind === "lpd_v4") {
+  if (square) {
     return [[320, 320, 15], [480, 480, 30], [640, 640, 30], [720, 720, 30],
       [960, 960, 30], [1080, 1080, 30], [320, 240, 15]];
   }
@@ -83,6 +83,8 @@ export class CameraAccessory {
       ...(options.reportError === undefined ? {} : {reportError: options.reportError}),
       failure: options.failure ?? (() => {}),
     }) : null;
+    const square = camera.kind === "lpd_v4";
+    const resolutions = liveResolutions(square);
     const controllerOptions = {
       cameraStreamCount: 2,
       delegate: this.streamingDelegate ?? unavailableStreamingDelegate(),
@@ -90,7 +92,7 @@ export class CameraAccessory {
         supportedCryptoSuites: [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
         video: {codec: {profiles: [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
           levels: [H264Level.LEVEL3_1, H264Level.LEVEL3_2, H264Level.LEVEL4_0]},
-          resolutions: liveResolutions(camera)},
+          resolutions},
         ...(identity.audio?.microphone ? {audio: {codecs: [AudioBitrate.VARIABLE, AudioBitrate.CONSTANT].map(bitrate => ({
           type: AudioStreamingCodecType.OPUS, audioChannels: 1, bitrate,
           samplerate: [AudioStreamingSamplerate.KHZ_8, AudioStreamingSamplerate.KHZ_16, AudioStreamingSamplerate.KHZ_24],
@@ -129,6 +131,14 @@ export class CameraAccessory {
       if (!(error instanceof PolicyUnavailableError)) options.failure?.();
     };
     for (const service of this.accessory.services.filter(service => service.UUID === Service.CameraRTPStreamManagement.UUID)) {
+      if (square) {
+        // HAP excludes characteristic values from its configuration number.
+        // Describe the actual sizes in the metadata so paired controllers are
+        // told to refresh when the supported video list changes.
+        const formats = resolutions.map(([w, h, fps]) => `${w}x${h}@${fps}`).join(", ");
+        service.getCharacteristic(Characteristic.SupportedVideoStreamConfiguration)
+          .setProps({description: `Supported video formats (${formats})`});
+      }
       service.getCharacteristic(Characteristic.Active).on("change", () => {
         void this.streamingDelegate?.activeChanged().catch(policyFailure);
       });
