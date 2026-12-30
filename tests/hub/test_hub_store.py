@@ -1240,3 +1240,48 @@ def test_explicit_alarm_evidence_dominates_malformed_transition(state):
     assert location.phase is (
         AlarmPhase.ENTRY_DELAY if state == "entry-delay" else AlarmPhase.ALARMING
     )
+
+
+def test_detector_reconnect_requires_a_new_baseline_and_ignores_old_clears():
+    store, epoch = _registered_store("base")
+    panel = _device("panel", "security-panel", mode="none")
+
+    def detector(**components):
+        return _device(
+            "combo",
+            "comp.bluejay.sensor_bluejay_wsc",
+            components={
+                f"alarm.{key}": {"alarmStatus": value} for key, value in components.items()
+            },
+        )
+
+    def apply(message, source):
+        return store.apply_message("location-1", message, source).find_location("location-1")
+
+    initial = detector(smoke="active", co="inactive")
+    apply(DeviceInfoDocList("base", (panel, initial)), epoch)
+    new_epoch = store.begin_epoch("location-1")
+    apply(SessionInfo((AssetSessionInfo("base", AlarmConnectionStatus.ONLINE),)), new_epoch)
+    clear = DeviceInfoDocUpdate("base", (detector(smoke="clear"),))
+    assert not apply(clear, new_epoch).can_set_mode
+    # The complete replacement omits smoke. Neither epoch's earlier reading is current.
+    partial = detector(co="inactive")
+    location = apply(DeviceInfoDocList("base", (panel, partial)), new_epoch)
+    assert location.find_device("combo").smoke is TriState.UNKNOWN
+    assert location.find_device("combo").carbon_monoxide is TriState.INACTIVE
+    assert location.command_unavailable_reason == "panel-state-unknown"
+    assert not apply(clear, epoch).can_set_mode
+    assert apply(clear, new_epoch).can_set_mode
+
+
+@pytest.mark.parametrize("patch", [{"commStatus": "down"}, {"deviceType": "sensor.contact"}])
+def test_detector_supervision_loss_or_type_change_requires_reconciliation(patch):
+    store, epoch = _registered_store("base")
+    panel = _device("panel", "security-panel", mode="none")
+    detector = _device("sensor", "alarm.co", alarmStatus="active", commStatus="ok")
+    store.apply_message("location-1", DeviceInfoDocList("base", (panel, detector)), epoch)
+    update = DeviceDocument("sensor", {"zid": "sensor", **patch})
+    changed = store.apply_message("location-1", DeviceInfoDocUpdate("base", (update,)), epoch)
+    assert changed.find_location("location-1").command_unavailable_reason == "panel-state-unknown"
+    removed = store.apply_message("location-1", DeviceInfoDocList("base", (panel,)), epoch)
+    assert removed.find_location("location-1").can_set_mode

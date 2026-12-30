@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from halo_server.homekit.controller import CONTROL_SECONDS
+from halo_server.homekit.controller import CONTROL_SECONDS, MAX_CONTROLS
 from halo_server.homekit.ipc import (
     KINDS,
     REPLY_KINDS,
@@ -81,6 +81,15 @@ MAX_CHILD_CLEANUP = 16
 MAX_RETIRING_REQUESTS = 16
 
 
+def _siren_stop(message):
+    data = message["payload"]
+    return (
+        message["kind"] == "control_request"
+        and data["control"] == "siren"
+        and data["enabled"] is False
+    )
+
+
 def _retirement(message):
     kind = message["kind"]
     return kind in {
@@ -103,6 +112,9 @@ MAX_REQUEST_HISTORY = 256
 MAX_RECENT_REQUESTS = 256
 HEARTBEAT_SECONDS = 5.0
 REQUEST_SECONDS = 5.0
+# The accepted reply can still be waiting on the writer. Cover the adapter's
+# full 30-second request deadline and one state read, with a bounded history.
+STOP_CONFIRMATION_SECONDS = 30.0 + REQUEST_SECONDS
 SNAPSHOT_REQUEST_SECONDS = 16.0
 RECORDING_OPEN_SECONDS = 28.0
 RECORDING_PULL_SECONDS = 16.0
@@ -191,6 +203,7 @@ class HomeKitRuntime:
         self._pending: dict[str, _PendingRequest] = {}
         self._retired_requests: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._child_history: OrderedDict[str, None] = OrderedDict()
+        self._stop_confirmations: OrderedDict[str, tuple[dict, float]] = OrderedDict()
         self._active_child_ids: set[str] = set()
         self._write_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
@@ -471,6 +484,7 @@ class HomeKitRuntime:
         self._handshake_complete = False
         self._retired_requests.clear()
         self._child_history.clear()
+        self._stop_confirmations.clear()
         # Do not forward Ring credentials, user import paths, Node options or
         # runtime injection from the daemon's environment into the child.
         env = {name: os.environ[name] for name in ("LANG", "LC_ALL", "TZ") if name in os.environ}
@@ -689,12 +703,23 @@ class HomeKitRuntime:
             self._run_notice_consumer()
 
     def _admit_child(self, message):
-        lane = "cleanup" if _retirement(message) else "active"
-        limit = MAX_CHILD_CLEANUP if lane == "cleanup" else MAX_CHILD_REQUESTS
+        data = message["payload"]
+        lane, limit = "active", MAX_CHILD_REQUESTS
+        if _retirement(message):
+            lane, limit = "cleanup", MAX_CHILD_CLEANUP
+        elif _siren_stop(message):
+            lane, limit = "siren_stop", MAX_CONTROLS
+        elif message["kind"] == "control_state_request":
+            # Only the matching follow-up read can spend a Stop reservation.
+            # The bridge still checks current authority and observed state.
+            proof = self._stop_confirmations.get(data["operation_id"])
+            if proof and proof[0] == data["scope"] and asyncio.get_running_loop().time() < proof[1]:
+                lane, limit = "siren_confirmation", MAX_CONTROLS
         active = [item for task, item in self._child_tasks.items() if not task.done()]
         if sum(item.lane == lane for item in active) >= limit:
             raise HomeKitProtocolError("too many HomeKit adapter requests")
-        data = message["payload"]
+        if lane == "siren_confirmation":
+            del self._stop_confirmations[data["operation_id"]]
         child = _ChildRequest(lane, message["kind"], data.get("job_id"), data.get("scope"))
         targets = {
             "recording_stop": {"recording_open", "recording_next"},
@@ -801,6 +826,21 @@ class HomeKitRuntime:
                     raise HomeKitProtocolError("invalid HomeKit error correlation")
             else:
                 validate_reply(message, reply)
+            if (
+                _siren_stop(message)
+                and reply["kind"] == "control_result"
+                and reply["payload"]["status"] == "accepted"
+                and reply["payload"]["code"] == "ok"
+            ):
+                # Register before sending. The peer can read the result and
+                # request confirmation while our writer is still draining.
+                data = message["payload"]
+                self._stop_confirmations[data["operation_id"]] = (
+                    data["scope"],
+                    asyncio.get_running_loop().time() + STOP_CONFIRMATION_SECONDS,
+                )
+                while len(self._stop_confirmations) > MAX_CHILD_REQUESTS:
+                    self._stop_confirmations.popitem(last=False)
             await self._send_envelope(
                 reply,
                 retirement_reply=_retirement(message),
@@ -932,6 +972,7 @@ class HomeKitRuntime:
         self._boot_id = None
         self._retired_requests.clear()
         self._child_history.clear()
+        self._stop_confirmations.clear()
         self._notice_queue.clear()
         self._active_child_ids.clear()
         self._process = None

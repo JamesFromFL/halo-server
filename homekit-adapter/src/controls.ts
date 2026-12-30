@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Characteristic, HAPStatus, HapStatusError, Service, type Accessory } from "@homebridge/hap-nodejs";
 import type { CameraDelegate, NativeCamera } from "./session.js";
 
@@ -35,10 +36,14 @@ export class CameraControls {
         try {
           if (typeof value !== "boolean" && value !== 0 && value !== 1) throw new Error("invalid");
           this.admit(control, service);await this.synchronize();this.admit(control, service);
-          const result = await this.native!.setControl(control, value === true || value === 1);this.admit(control, service);
+          const enabled = value === true || value === 1;
+          // Link just this Stop and its observed-state check across IPC.
+          // Each message still has its own unique request ID.
+          const stopId = control === "siren" && !enabled ? randomUUID() : undefined;
+          const result = await this.native!.setControl(control, enabled, stopId);this.admit(control, service);
           if (result !== "accepted") throw new Error("uncertain");
-          const state = await this.native!.controlState();this.admit(control, service);
-          if (state[control] === null || state[control] !== (value === true || value === 1)) throw new Error("unconfirmed");
+          const state = await this.native!.controlState(stopId);this.admit(control, service);
+          if (state[control] !== enabled) throw new Error("unconfirmed");
           service.updateCharacteristic(Characteristic.StatusFault, Characteristic.StatusFault.NO_FAULT);
         } catch {
           service.updateCharacteristic(Characteristic.StatusFault, Characteristic.StatusFault.GENERAL_FAULT);

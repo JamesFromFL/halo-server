@@ -44,6 +44,15 @@ The first message is Python `hello`; Node echoes boot/request/build correlation 
 
 The shared S05 decoder also validates inventory, privacy, lease, snapshot, talkback, control and transfer metadata with scoped reply correlation. These operations are wired into bounded synthetic camera delegates without accessory publication. Inventory must paginate by encoded bytes as well as the 32-camera page limit to remain below the control byte cap.
 
+Camera siren Stop has two dedicated request slots and two for confirmation
+on each side of the IPC channel. Ordinary camera work and media cleanup have
+separate limits. An accepted Stop and its follow-up `control_state_request`
+share an operation UUID and camera scope, with distinct wire request IDs.
+Python reserves one matching read for up to 35 seconds within the same boot.
+That read checks current authority and the result of the daemon's observation.
+HomeKit reports success only after observing Off. An uncertain command is never
+replayed automatically.
+
 After hello, same-boot `ping` and `shutdown` reply `pong` and `shutdown_ack`. Inventory notices discover account state and drive scoped, byte-aware pagination. Camera delegates synchronize policy before lease/control/talkback work; snapshots use the bounded S10 service. Exact duplicate complete inventory notices preserve current leases. Repeated hello, stale boot, unknown direction or malformed frame closes the channel. Shutdown acknowledgment is flushed before descriptor closure. Child startup handshake and partial-frame budgets are 5 s; partial deadlines do not extend with each received byte. Writes have a 5 s whole queue/flush budget, at most 32 pending messages and 256 KiB retained output. The parent's specified heartbeat interval is 5 s; child idle expiry is 15 s. Parent identity is rechecked periodically. EOF, signals, framing/I/O failure and parent retirement close owned channels and timers; Python owns escalation/reap and retires that boot's work.
 
 No cancellation can undo bytes already handed to a kernel/peer. This control-only lifecycle has no actuator retries or accepted source writes to replay.

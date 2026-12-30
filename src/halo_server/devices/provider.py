@@ -35,10 +35,12 @@ from halo_server.devices.models import DeviceIdentity, DeviceObservation, Device
 from halo_server.homekit.text import literal_text
 from halo_server.ring.device_rest import RingDeviceRestGateway
 from halo_server.ring.hub.models import (
+    AlarmCapability,
     AlarmConnectionStatus,
     AlarmDeviceKind,
     AlarmInventoryStatus,
     AlarmPhase,
+    AlarmSignal,
     AlarmWriteAuthorization,
     TriState,
 )
@@ -50,7 +52,7 @@ from halo_server.ring.hub.protocol import (
 )
 from halo_server.ring.hub.provider import AlarmLocationSeed, location_seeds_from_base_stations
 from halo_server.ring.hub.rest import DEVICES_ENDPOINT, LOCATIONS_ENDPOINT, RingAlarmRestGateway
-from halo_server.ring.hub.store import AlarmStateStore, panel_inventory_baseline
+from halo_server.ring.hub.store import AlarmStateStore, detector_readings, panel_inventory_baseline
 from halo_server.ring.hub.transport import AlarmTransportError, RingAlarmTransport
 from halo_server.ring.lighting import LightingReservation
 
@@ -989,6 +991,16 @@ class NoncameraProvider:
             for name, source_fields in _OBSERVATION_FIELDS.items():
                 if source_fields.intersection(document.data):
                     receipts[name] = now
+            raw_type = document.device_type
+            if "alarmStatus" in document.data and "deviceType" not in document.data:
+                location = self._store.snapshot.find_location(location_id)
+                asset = location.find_asset(message.asset_id) if location else None
+                device = asset.find_device(document.zid) if asset else None
+                if device is not None:
+                    raw_type = device.raw_type
+            for field, reading in detector_readings(document.data, raw_type).items():
+                if reading is not None:
+                    receipts[f"{field}_detected"] = now
             if isinstance(message, DeviceInfoDocList) and panel_inventory_baseline(document.data):
                 # A complete panel document reports normal state by omitting the
                 # optional alarm fields. A sparse mode/health patch cannot do so.
@@ -1186,6 +1198,8 @@ class NoncameraProvider:
             elif isinstance(value, str):
                 value = None if value == "unknown" else str(value)
             observed = receipts.get(name)
+            if name == "alarm_signal" and device.kind is not AlarmDeviceKind.SECURITY_PANEL:
+                observed = _detector_signal_time(device, receipts)
             if name == "motion_detected" and device.kind is AlarmDeviceKind.MOTION_SENSOR:
                 observed = receipts.get("sensor_motion")
             source = "hub"
@@ -1422,6 +1436,22 @@ def _stale(record, reason):
     )
 
 
+def _detector_signal_time(device, receipts):
+    """A combined signal can be only as fresh as the readings it depends on."""
+    if device.signal is AlarmSignal.FIRE:
+        return receipts.get("smoke_detected")
+    if device.signal is AlarmSignal.CARBON_MONOXIDE:
+        return receipts.get("co_detected")
+    if device.signal is AlarmSignal.UNKNOWN:
+        return None
+    times = []
+    if AlarmCapability.SMOKE in device.capabilities:
+        times.append(receipts.get("smoke_detected"))
+    if AlarmCapability.CARBON_MONOXIDE in device.capabilities:
+        times.append(receipts.get("co_detected"))
+    return min(times) if times and None not in times else None
+
+
 # Receipt freshness follows fields actually reported, not arbitrary device patches.
 _OBSERVATION_FIELDS = {
     "contact_open": {"faulted"},
@@ -1432,12 +1462,10 @@ _OBSERVATION_FIELDS = {
     "tampered": {"tamperStatus"},
     "alarm_mode": {"mode"},
     "alarm_state": {"alarmStatus", "alarmInfo"},
-    "alarm_signal": {"alarmStatus", "alarmInfo", "smoke", "co", "components"},
+    "alarm_signal": {"alarmStatus", "alarmInfo"},
     "light_on": {"on"},
     "leak_detected": {"flood"},
     "freeze_detected": {"freeze"},
-    "smoke_detected": {"smoke", "components", "alarmStatus"},
-    "co_detected": {"co", "components", "alarmStatus"},
     "lock_state": {"locked"},
     "temperature_celsius": {"celsius"},
     "keypad_brightness": {"brightness"},

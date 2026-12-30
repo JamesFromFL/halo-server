@@ -1063,3 +1063,95 @@ async def test_administrative_records_cannot_refresh_stale_sensor_fault_receipts
         assert not transport.sent
     finally:
         await instance.close()
+
+
+def detector(**fields):
+    return DeviceDocument("detector", {"zid": "detector", **fields})
+
+
+def combo_detector(**components):
+    return detector(
+        deviceType="comp.bluejay.sensor_bluejay_wsc",
+        commStatus="ok",
+        components={f"alarm.{key}": {"alarmStatus": value} for key, value in components.items()},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active,other", [("smoke", "co"), ("co", "smoke")])
+async def test_sparse_detector_updates_keep_mode_blocked_until_explicit_clear(active, other):
+    instance = await setup()
+    transport = instance._runtimes["home"].transport
+    try:
+        initial = combo_detector(**{active: "active", other: "inactive"})
+        await transport.message(DeviceInfoDocList("asset", (panel(), initial)))
+        assert snapshot(instance)["reason"] == "life-safety-active"
+
+        for components in (
+            {f"alarm.{other}": {"alarmStatus": "inactive"}},
+            {f"alarm.{active}": {"batteryLevel": 75}},
+            {"unrelated": {"alarmStatus": "clear"}},
+            {},
+        ):
+            await transport.message(
+                DeviceInfoDocUpdate("asset", (detector(components=components),))
+            )
+            state = snapshot(instance)
+            assert state["allowed_targets"] == []
+            assert state["reason"] == "life-safety-active"
+            for mode in ("disarmed", "home", "away"):
+                result = await command(instance, mode)
+                assert result["code"] == "life-safety-active"
+                assert result["possibly_sent"] is False
+            assert not transport.sent
+
+        clear = detector(components={f"alarm.{active}": {"alarmStatus": "clear"}})
+        await transport.message(DeviceInfoDocUpdate("asset", (clear,)))
+        assert snapshot(instance)["allowed_targets"] == ["disarmed", "home", "away"]
+        assert (await command(instance))["status"] == "confirmed"
+        assert len(transport.sent) == 1
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [None, {"alarmStatus": None}, {"alarmStatus": "future"}])
+async def test_unconfirmed_detector_clear_cannot_lift_active_restriction(invalid):
+    instance = await setup()
+    transport = instance._runtimes["home"].transport
+    try:
+        initial = combo_detector(smoke="active", co="inactive")
+        await transport.message(DeviceInfoDocList("asset", (panel(), initial)))
+        patch = detector(components={"alarm.smoke": invalid})
+        await transport.message(DeviceInfoDocUpdate("asset", (patch,)))
+        assert snapshot(instance)["allowed_targets"] == []
+        assert (await command(instance))["status"] == "rejected"
+        assert not transport.sent
+        recovered = combo_detector(smoke="inactive", co="clear")
+        await transport.message(DeviceInfoDocList("asset", (panel(), recovered)))
+        assert snapshot(instance)["allowed_targets"] == ["disarmed", "home", "away"]
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
+async def test_pending_mode_write_rechecks_detector_after_active_and_sibling_patches():
+    instance = await setup()
+    transport = instance._runtimes["home"].transport
+    try:
+        clear = combo_detector(smoke="inactive", co="inactive")
+        await transport.message(DeviceInfoDocList("asset", (panel(), clear)))
+
+        async def activate_smoke():
+            for component, status in (("alarm.smoke", "active"), ("alarm.co", "inactive")):
+                patch = detector(components={component: {"alarmStatus": status}})
+                await transport.message(DeviceInfoDocUpdate("asset", (patch,)))
+
+        transport.before_send = activate_smoke
+        result = await command(instance)
+        assert result["status"] == "rejected"
+        assert result["possibly_sent"] is False
+        assert not transport.sent
+        assert snapshot(instance)["reason"] == "life-safety-active"
+    finally:
+        await instance.close()

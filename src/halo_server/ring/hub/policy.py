@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from halo_server.ring.hub.models import (
+    AlarmCapability,
     AlarmConnectionStatus,
     AlarmInventoryStatus,
     AlarmMode,
@@ -32,13 +33,22 @@ def asset_reason(asset, *, check_stale: bool) -> str | None:
         return "panel-stale"
     if asset.inventory is not AlarmInventoryStatus.COMPLETE:
         return "panel-inventory-incomplete"
-    if any(
-        not device.stale
-        and (device.smoke is TriState.ACTIVE or device.carbon_monoxide is TriState.ACTIVE)
-        for device in asset.devices
-    ):
-        return "life-safety-active"
-    return None
+    uncertain = False
+    for device in asset.devices:
+        if not device.stale and (
+            device.smoke is TriState.ACTIVE or device.carbon_monoxide is TriState.ACTIVE
+        ):
+            return "life-safety-active"
+        # Only a current inactive report establishes a clear detector.
+        if (
+            AlarmCapability.SMOKE in device.capabilities
+            and (device.stale or device.smoke is TriState.UNKNOWN)
+        ) or (
+            AlarmCapability.CARBON_MONOXIDE in device.capabilities
+            and (device.stale or device.carbon_monoxide is TriState.UNKNOWN)
+        ):
+            uncertain = True
+    return "panel-state-unknown" if uncertain else None
 
 
 def panel_reason(mode, phase, signal, *, faults_valid: bool, alarming_first: bool) -> str | None:

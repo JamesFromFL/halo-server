@@ -201,12 +201,12 @@ _RETAINED_NESTED_FIELDS = {
     "siren": ("state",),
     "flood": ("faulted",),
     "freeze": ("faulted",),
-    "smoke": ("alarmStatus",),
-    "co": ("alarmStatus",),
 }
 
 
-def _retained_device_patch(document: DeviceDocument) -> dict[str, Any]:
+def _retained_device_patch(
+    document: DeviceDocument, previous: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     data = document.data
     retained: dict[str, Any] = {"zid": document.zid}
     for field_name, limit in _RETAINED_TEXT_FIELDS.items():
@@ -221,8 +221,15 @@ def _retained_device_patch(document: DeviceDocument) -> dict[str, Any]:
     for field_name, nested_fields in _RETAINED_NESTED_FIELDS.items():
         if field_name in data:
             retained[field_name] = _retained_mapping(data.get(field_name), nested_fields)
-    if "components" in data:
-        retained["components"] = _retained_components(data.get("components"))
+    # Flatten the two detector channels before shallow merging. Metadata alone
+    # may establish a capability but cannot overwrite an earlier alarm status.
+    prior = previous or {}
+    raw_type = retained.get("deviceType", prior.get("deviceType", ""))
+    for channel, reading in detector_readings(data, raw_type).items():
+        if reading is not None:
+            retained[channel] = reading
+        elif channel not in prior:
+            retained[channel] = TriState.UNKNOWN
     if "transitionDelayEndTimestamp" in data:
         value = data["transitionDelayEndTimestamp"]
         # Preserve malformed presence: None is a valid explicit transition clear.
@@ -259,17 +266,6 @@ def _retained_mapping(
         field_name: _retained_scalar(mapping.get(field_name))
         for field_name in fields
         if field_name in mapping
-    }
-
-
-def _retained_components(value: object) -> dict[str, Any] | None:
-    components = _mapping(value)
-    if components is None:
-        return None
-    return {
-        component_name: _retained_mapping(components.get(component_name), ("alarmStatus",))
-        for component_name in ("alarm.smoke", "alarm.co")
-        if component_name in components
     }
 
 
@@ -372,50 +368,38 @@ def _nested_tri(
     return TriState.UNKNOWN
 
 
-def _combined_tri(*states: TriState) -> TriState:
-    if TriState.ACTIVE in states:
-        return TriState.ACTIVE
-    if TriState.INACTIVE in states:
-        return TriState.INACTIVE
-    return TriState.UNKNOWN
+def detector_readings(data: Mapping[str, Any], raw_type: str) -> dict[str, TriState | None]:
+    """Use only this document's detector evidence for values and receipt times.
 
-
-def _component_alarm_tri(data: Mapping[str, Any], component_name: str) -> TriState:
-    components = _mapping(data.get("components"))
-    component = _mapping(components.get(component_name)) if components is not None else None
-    return _tri_from_status(
-        component.get("alarmStatus") if component is not None else None,
-        active={"active"},
-        inactive={"inactive", "clear"},
-    )
-
-
-def _life_safety_tri(
-    data: Mapping[str, Any],
-    raw_type: str,
-    *,
-    field: str,
-    direct_type: str,
-) -> TriState:
-    states = [
-        _nested_tri(
-            data,
-            field,
-            "alarmStatus",
-            active={"active"},
-            inactive={"inactive", "clear"},
-        ),
-        _component_alarm_tri(data, f"alarm.{field}"),
-    ]
-    if raw_type == direct_type:
-        states.append(
-            _tri_from_status(
-                data.get("alarmStatus"),
-                active={"active"},
-                inactive={"inactive", "clear"},
+    None means a component is present without a status. An explicitly malformed
+    status is unknown. If aliases disagree, an active report always wins.
+    """
+    if not ("components" in data or "smoke" in data or "co" in data or "alarmStatus" in data):
+        return {}
+    components = _mapping(data.get("components")) or {}
+    result: dict[str, TriState | None] = {}
+    for channel in ("smoke", "co"):
+        component = f"alarm.{channel}"
+        statuses = []
+        for container, key in ((data, channel), (components, component)):
+            if key not in container:
+                continue
+            nested = _mapping(container[key])
+            if nested is not None and "alarmStatus" not in nested:
+                result[channel] = None
+                continue
+            statuses.append(nested.get("alarmStatus") if nested is not None else None)
+        if raw_type == component and "alarmStatus" in data:
+            statuses.append(data["alarmStatus"])
+        if "active" in statuses:
+            result[channel] = TriState.ACTIVE
+        elif statuses:
+            result[channel] = (
+                TriState.INACTIVE
+                if all(value in ("inactive", "clear") for value in statuses)
+                else TriState.UNKNOWN
             )
-        )
-    return _combined_tri(*states)
+    return result
 
 
 def _mode(value: object) -> AlarmMode:
@@ -637,12 +621,6 @@ def _capabilities(data: Mapping[str, Any], raw_type: str) -> frozenset[AlarmCapa
     for key, capability in field_capabilities.items():
         if key in data:
             capabilities.add(capability)
-    components = _mapping(data.get("components"))
-    if components is not None:
-        if _mapping(components.get("alarm.smoke")) is not None:
-            capabilities.add(AlarmCapability.SMOKE)
-        if _mapping(components.get("alarm.co")) is not None:
-            capabilities.add(AlarmCapability.CARBON_MONOXIDE)
     if raw_type == "security-keypad":
         # A keypad's generic fields do not prove exported proximity events.
         capabilities.discard(AlarmCapability.MOTION)
@@ -739,18 +717,8 @@ def _normalize_device(
     room = _bounded_text(data.get("roomName"), 256) or None
     parent_zid = _bounded_text(data.get("parentZid"), 512) or None
     phase = _phase(data)
-    smoke = _life_safety_tri(
-        data,
-        raw_type,
-        field="smoke",
-        direct_type="alarm.smoke",
-    )
-    carbon_monoxide = _life_safety_tri(
-        data,
-        raw_type,
-        field="co",
-        direct_type="alarm.co",
-    )
+    smoke = data.get("smoke", TriState.UNKNOWN)
+    carbon_monoxide = data.get("co", TriState.UNKNOWN)
     faulted_device_ids, faulted_devices_valid = _faulted_device_ids(data)
     signal = (
         _signal(data)
@@ -1163,9 +1131,15 @@ class AlarmStateStore:
         replacement = dict(asset.devices)
         changed = False
         for document in documents:
-            patch = _retained_device_patch(document)
             previous = asset.devices.get(document.zid)
             merged = dict(previous.data) if previous else {}
+            patch = _retained_device_patch(document, merged)
+            if "deviceType" in patch and patch["deviceType"] != merged.get("deviceType"):
+                # A sparse type change cannot establish removal or transfer
+                # detector readings to another device. Await new evidence.
+                for channel in ("smoke", "co"):
+                    if channel in merged:
+                        merged[channel] = TriState.UNKNOWN
             merged.update(patch)
             motion = _motion_reading(
                 patch,

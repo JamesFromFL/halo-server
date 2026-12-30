@@ -25,6 +25,9 @@ const MAX_LIVE_SESSIONS = 8;
 // Leave room in the 32-write channel for notices and transfer fences during
 // mass retirement. The queue is bounded by one stop per owned resource.
 const MAX_CLEANUP_REQUESTS = 8;
+// Match the controller's independent per-kind limit. A pending observation
+// must never hold up the next Stop or spend a media cleanup slot.
+const MAX_SIREN_STOPS = 2;
 const MAX_QUEUED_STOPS = MAX_INVENTORY_DEVICES + MAX_LIVE_SESSIONS + 1;
 const MAX_LATE_REPLIES = MAX_INVENTORY_DEVICES + MAX_SESSION_REQUESTS;
 const RECORDING_CLEANUP_MS = 60_000;
@@ -111,6 +114,8 @@ const sameScope = (left: MediaScope, right: MediaScope): boolean =>
 /** Private camera delegates only. No HAP accessory, storage or network publication is created. */
 export class AdapterSession {
   private readonly pending = new Map<string, Pending>();
+  private readonly sirenStops = new Map<string, Pending>();
+  private readonly sirenConfirmations = new Map<string, Pending>();
   private readonly cleanup = new Map<string, Pending>();
   private readonly queuedStops = new Map<string, Pending>();
   private readonly late = new Map<string, Pick<Pending, "request" | "timer" | "observe">>();
@@ -147,7 +152,10 @@ export class AdapterSession {
   }
 
   get isClosed(): boolean { return this.closed; }
-  get pendingRequests(): number { return this.pending.size + this.cleanup.size + this.queuedStops.size; }
+  get pendingRequests(): number {
+    return this.pending.size + this.cleanup.size + this.queuedStops.size +
+      this.sirenStops.size + this.sirenConfirmations.size;
+  }
   get lateReplies(): number { return this.late.size; }
   get activeRecordings(): number {return [...this.recordings.values()].filter(job=>!job.finished&&(!job.retired||!job.cleanupProven)).length;}
   get inventoryComplete(): boolean { return this.complete; }
@@ -167,7 +175,7 @@ export class AdapterSession {
   async receive(value: Envelope): Promise<boolean> {
     if (this.closed) return false;
     const message = validateDirection(value, "python");
-    const active = this.pending.get(message.request_id) ?? this.cleanup.get(message.request_id);
+    const active = this.activeRequest(message.request_id);
     const pending = active ?? this.late.get(message.request_id);
     if (message.boot_id !== this.bootId) {
       if (pending) this.fail(new ProtocolError("invalid-reply-correlation"));
@@ -302,6 +310,17 @@ export class AdapterSession {
       this.pending.size + this.queuedStops.size >= this.maximumPending ||
       (retain && this.late.size + this.pending.size >= MAX_LATE_REPLIES))
       return Promise.reject(new ProtocolError("request-capacity"));
+    const lane = stop ? this.cleanup : this.pending;
+    return this.enqueue(lane, kind, payload, timeout, retain, observe);
+  }
+  private sirenRequest(kind: "control_request" | "control_state_request", payload: JsonObject): Promise<Envelope> {
+    if (this.closed) return Promise.reject(new ProtocolError("session-closed"));
+    const lane = kind === "control_request" ? this.sirenStops : this.sirenConfirmations;
+    if (lane.size >= MAX_SIREN_STOPS) return Promise.reject(new ProtocolError("request-capacity"));
+    return this.enqueue(lane, kind, payload, this.timeout, false);
+  }
+  private enqueue(lane: Map<string, Pending>, kind: Kind, payload: JsonObject, timeout: number,
+    retain: boolean, observe?: Pending["observe"]): Promise<Envelope> {
     const message = structuredClone(validateDirection({v: 1, kind, boot_id: this.bootId, request_id: randomUUID(), payload}, "hap"));
     return new Promise<Envelope>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -311,8 +330,8 @@ export class AdapterSession {
       }, timeout);
       const item: Pending = {request: message, timer, resolve, reject};
       if (observe) item.observe = observe;
-      if (stop && this.cleanup.size >= MAX_CLEANUP_REQUESTS) this.queuedStops.set(message.request_id, item);
-      else this.dispatchRequest(stop ? this.cleanup : this.pending, item);
+      if (lane === this.cleanup && lane.size >= MAX_CLEANUP_REQUESTS) this.queuedStops.set(message.request_id, item);
+      else this.dispatchRequest(lane, item);
     });
   }
   private dispatchRequest(lane: Map<string, Pending>, item: Pending): void {
@@ -332,10 +351,14 @@ export class AdapterSession {
     timer.unref();
     this.late.set(id, {request: item.request, timer, ...(item.observe ? {observe: item.observe} : {})});
   }
+  private activeRequest(id: string): Pending | undefined {
+    return this.pending.get(id) ?? this.cleanup.get(id) ?? this.sirenStops.get(id) ?? this.sirenConfirmations.get(id);
+  }
   private retirePending(id: string): void {
-    const item = this.pending.get(id) ?? this.cleanup.get(id) ?? this.queuedStops.get(id) ?? this.late.get(id);
+    const item = this.activeRequest(id) ?? this.queuedStops.get(id) ?? this.late.get(id);
     if (item) clearTimeout(item.timer);
     this.pending.delete(id); this.late.delete(id); this.queuedStops.delete(id);
+    this.sirenStops.delete(id); this.sirenConfirmations.delete(id);
     if (this.cleanup.delete(id) && !this.closed) {
       const next = this.queuedStops.values().next().value;
       if (next) {
@@ -792,16 +815,21 @@ export class AdapterSession {
     return resource;
   }
 
-  async setControl(cameraId: string, identity: string, control: "light" | "siren", enabled: boolean): Promise<"accepted" | "unknown"> {
+  async setControl(cameraId: string, identity: string, control: "light" | "siren", enabled: boolean,
+    stopId?: string): Promise<"accepted" | "unknown"> {
     const scope = {...this.entry(cameraId, identity, "controls").camera.scope};
-    const reply = await this.request("control_request", {scope, operation_id: randomUUID(), control, enabled});
+    const stop = control === "siren" && !enabled;
+    const payload = {scope, operation_id: stop && stopId ? stopId : randomUUID(), control, enabled};
+    const reply = await (stop ? this.sirenRequest("control_request", payload) : this.request("control_request", payload));
     if (!sameScope(this.entry(cameraId, identity, "controls").camera.scope, scope)) throw new ProtocolError("resource-retired");
     if (reply.payload.status === "rejected" || (reply.payload.status === "accepted" && reply.payload.code !== "ok")) throw new ProtocolError("control-rejected");
     return reply.payload.status as "accepted" | "unknown";
   }
-  async controlState(cameraId: string, identity: string): Promise<{light: boolean | null; siren: boolean | null}> {
+  async controlState(cameraId: string, identity: string, stopId?: string): Promise<{light: boolean | null; siren: boolean | null}> {
     const scope = {...this.entry(cameraId, identity, "controls").camera.scope};
-    const reply = await this.request("control_state_request", {scope, operation_id: randomUUID()});
+    const reply = await (stopId
+      ? this.sirenRequest("control_state_request", {scope, operation_id: stopId})
+      : this.request("control_state_request", {scope, operation_id: randomUUID()}));
     if (!sameScope(this.entry(cameraId, identity, "controls").camera.scope, scope)) throw new ProtocolError("resource-retired");
     if (reply.payload.status !== "accepted" || reply.payload.code !== "ok") throw new ProtocolError("control-state-unavailable");
     return {light: reply.payload.light as boolean | null, siren: reply.payload.siren as boolean | null};
@@ -995,7 +1023,7 @@ export class AdapterSession {
     if (this.closed) return;
     this.closed = true; this.complete = false; this.noticeEpoch += 1;
     this.options.onInvalidate?.();
-    for (const lane of [this.pending, this.cleanup, this.queuedStops]) {
+    for (const lane of [this.pending, this.cleanup, this.queuedStops, this.sirenStops, this.sirenConfirmations]) {
       for (const item of lane.values()) { clearTimeout(item.timer); item.reject(new ProtocolError("session-closed")); }
       lane.clear();
     }
@@ -1036,11 +1064,11 @@ export class CameraDelegate {
   snapshot(width: number, height: number, reason?: SnapshotReason, signal?: AbortSignal): Promise<Buffer> {
     return this.session.snapshot(this.cameraId, this.identity, width, height, reason, signal);
   }
-  setControl(control: "light" | "siren", enabled: boolean): Promise<"accepted" | "unknown"> {
-    return this.session.setControl(this.cameraId, this.identity, control, enabled);
+  setControl(control: "light" | "siren", enabled: boolean, stopId?: string): Promise<"accepted" | "unknown"> {
+    return this.session.setControl(this.cameraId, this.identity, control, enabled, stopId);
   }
-  controlState(): Promise<{light: boolean | null; siren: boolean | null}> {
-    return this.session.controlState(this.cameraId, this.identity);
+  controlState(stopId?: string): Promise<{light: boolean | null; siren: boolean | null}> {
+    return this.session.controlState(this.cameraId, this.identity, stopId);
   }
   acquireTalkback(): Promise<TalkbackDelegate> { return this.session.acquireTalkback(this.cameraId, this.identity); }
 }

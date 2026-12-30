@@ -938,3 +938,63 @@ async def test_exact_null_panel_alarm_info_is_an_observed_clear(prior, message_t
         assert normalized.faulted_device_ids is None  # Clear does not invent bypass safety.
     finally:
         await instance.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_type,initial,patch",
+    [
+        (
+            "comp.bluejay.sensor_bluejay_wsc",
+            {
+                "components": {
+                    "alarm.smoke": {"alarmStatus": "active"},
+                    "alarm.co": {"alarmStatus": "inactive"},
+                }
+            },
+            {"components": {"alarm.co": {"alarmStatus": "inactive"}}},
+        ),
+        (
+            "listener.smoke-co",
+            {"smoke": {"alarmStatus": "active"}, "co": {"alarmStatus": "inactive"}},
+            {"co": {"alarmStatus": "inactive"}},
+        ),
+        (
+            "alarm.co",
+            {"smoke": {"alarmStatus": "active"}, "alarmStatus": "inactive"},
+            {"alarmStatus": "inactive"},
+        ),
+    ],
+)
+async def test_detector_receipts_and_signal_keep_original_component_ages(raw_type, initial, patch):
+    now = [100.0]
+    gateway = Gateway({"base_stations": [{"id": 1, "location_id": "home"}]})
+    instance = provider(gateway, clock=lambda: now[0])
+    try:
+        await instance.refresh()
+        transport = instance._runtimes["home"].transport
+        await transport.ready.wait()
+        first = DeviceDocument(
+            "sensor", {"zid": "sensor", "deviceType": raw_type, "commStatus": "ok", **initial}
+        )
+        await transport.message(DeviceInfoDocList("asset-home", (first,)))
+        now[0] = 200.0
+        update = DeviceDocument("sensor", {"zid": "sensor", **patch})
+        await transport.message(DeviceInfoDocUpdate("asset-home", (update,)))
+        now[0] = 300.0
+        unrelated = DeviceDocument(
+            "sensor", {"zid": "sensor", "components": {"alarm.smoke": {"batteryLevel": 80}}}
+        )
+        await transport.message(DeviceInfoDocUpdate("asset-home", (unrelated,)))
+        sensor = next(row for row in instance.snapshot() if row.identity.device_id == "sensor")
+        assert observation(sensor, "smoke_detected").value is True
+        assert observation(sensor, "smoke_detected").observed_at == 100
+        assert observation(sensor, "co_detected").value is False
+        assert observation(sensor, "co_detected").observed_at == 200
+        assert observation(sensor, "alarm_signal").value == "fire"
+        assert observation(sensor, "alarm_signal").observed_at == 100
+        for name in ("alarm_signal", "smoke_detected", "co_detected"):
+            detail = observation(sensor, name).as_dict(now=now[0], max_age=150)
+            assert detail["status"] == ("current" if name == "co_detected" else "stale")
+    finally:
+        await instance.close()

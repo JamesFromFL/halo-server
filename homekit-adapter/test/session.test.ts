@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
+import { Accessory, Characteristic, Service } from "@homebridge/hap-nodejs";
+import { CameraControls } from "../src/controls.js";
 import { BulkChannel } from "../src/bulk.js";
 import { duplexPair } from "node:stream";
 import { AdapterSession, type NativeCamera } from "../src/session.js";
@@ -52,14 +54,14 @@ class Peer {
       next_cursor: null, revision, total: devices.length, complete, devices});
     await tick();
   }
-  async ready(privacy = 9): Promise<ReturnType<AdapterSession["camera"]>> {
-    await this.reset(); await this.inventory();
+  async ready(privacy = 9, device = camera()): Promise<ReturnType<AdapterSession["camera"]>> {
+    await this.reset(); await this.inventory([device]);
     const delegate = this.session.camera("front");
     assert.equal(delegate.ready, false);
     const update = delegate.updatePolicy(policy);
     const request = await this.request("policy_update");
     await this.reply(request, "policy_ack", {scope: request.payload.scope, accepted: true, code: "ok"});
-    await this.inventory([camera("front", privacy)], 2);
+    await this.inventory([{...device, scope: {...device.scope, privacy_generation: privacy}}], 2);
     await update;
     assert.equal(delegate.ready, true);
     return delegate;
@@ -494,4 +496,124 @@ test("reset quiescence closes admission synchronously while owned stop correlati
   await assert.rejects(delegate.controlState(),/stale-camera/);await assert.rejects(delegate.setControl("light",true),/stale-camera/);
   const stop=await peer.request("lease_stop");await peer.reply(stop,"lease_stop_result",{scope:stop.payload.scope,session_id:stop.payload.session_id,status:"stopped",code:"ok"});
   assert.equal(peer.session.isClosed,false);peer.session.close();
+});
+
+async function sirenFixture(peer: Peer) {
+  const device = camera();
+  device.capabilities.siren = true;
+  device.capabilities.evidence.push("sdk:siren");
+  const delegate = await peer.ready(9, device);
+  const accessory = new Accessory("Fixture", randomUUID());
+  new CameraControls(accessory, delegate.info, delegate, () => true, () => delegate.ensurePolicy(policy));
+  const siren = accessory.getService(Service.Switch)!.getCharacteristic(Characteristic.On);
+  return {delegate, siren};
+}
+
+test("HAP siren Stop and observed Off both pass a full request queue without freeing other work", async () => {
+  const peer = new Peer();
+  const {delegate, siren} = await sirenFixture(peer);
+  const reads = Promise.allSettled(Array.from({length: 16}, () => siren.handleGetRequest()));
+  try {
+    await tick();
+    const held = peer.writes.splice(0);
+    assert.equal(held.length, 16);
+    assert.ok(held.every(request => request.kind === "control_state_request"));
+    await assert.rejects(delegate.controlState(), /request-capacity/);
+    await assert.rejects(delegate.setControl("light", false), /request-capacity/);
+    await assert.rejects(delegate.setControl("siren", true), /request-capacity/);
+    for (const outcome of ["unknown", "rejected", null, true, false]) {
+      const result = Promise.allSettled([siren.handleSetRequest(false)]);
+      const command = await peer.request("control_request");
+      const {scope, operation_id} = command.payload;
+      assert.equal(command.payload.control, "siren");
+      assert.equal(command.payload.enabled, false);
+      assert.equal(peer.session.pendingRequests, 17);
+      if (typeof outcome === "string") {
+        await peer.reply(command, "control_result", {scope, operation_id, status: outcome,
+          code: outcome === "unknown" ? "timeout" : "busy"});
+      } else {
+        await peer.reply(command, "control_result", {scope, operation_id, status: "accepted", code: "ok"});
+        const confirmation = await peer.request("control_state_request");
+        assert.notEqual(confirmation.request_id, command.request_id);
+        assert.deepEqual(confirmation.payload, {scope, operation_id});
+        assert.equal(peer.session.pendingRequests, 17);
+        await assert.rejects(delegate.controlState(), /request-capacity/);
+        await peer.reply(confirmation, "control_state_result", {scope, operation_id,
+          status: "accepted", code: "ok", light: null, siren: outcome});
+      }
+      assert.equal((await result)[0]!.status, outcome === false ? "fulfilled" : "rejected");
+      assert.equal(peer.session.pendingRequests, 16);
+      assert.deepEqual(peer.writes, []);
+    }
+    for (const request of held) await peer.reply(request, "control_state_result", {...request.payload,
+      status: "accepted", code: "ok", light: null, siren: false});
+    assert.ok((await reads).every(r => r.status === "fulfilled" && r.value === false));
+    assert.equal(peer.session.pendingRequests, 0);
+    assert.deepEqual(peer.failures, []);
+  } finally {
+    peer.session.close();
+    await reads;
+  }
+});
+
+test("siren Stop capacity is finite and releases on timeout or shutdown", async () => {
+  const peer = new Peer({timeout: 80}), {delegate} = await sirenFixture(peer);
+  const stop = () => delegate.setControl("siren", false);
+  const pending = Promise.all([assert.rejects(stop(), /request-timeout/), assert.rejects(stop(), /request-timeout/)]);
+  try {
+    await assert.rejects(stop(), /request-capacity/);
+    assert.equal(peer.session.pendingRequests, 2);
+    const first = await peer.request("control_request");
+    await pending;
+    assert.equal(peer.session.pendingRequests, 0);
+    const {scope, operation_id} = first.payload;
+    assert.equal(await peer.session.receive({...first, kind: "control_result", payload: {
+      scope, operation_id, status:"accepted", code:"ok"}}), false);
+    const retry = assert.rejects(stop(), /session-closed/);
+    peer.session.close();
+    await retry;
+    assert.equal(peer.session.pendingRequests, 0);
+  } finally {
+    peer.session.close();
+  }
+});
+
+test("pending siren confirmations leave Stop and media cleanup independent", async () => {
+  const peer = new Peer({capacity: 1});
+  const {delegate, siren} = await sirenFixture(peer);
+  try {
+    const opening = delegate.acquireLive(1000), lease = await peer.request("lease_request");
+    await peer.reply(lease, "lease_result", {scope: lease.payload.scope, session_id: lease.payload.session_id,
+      status: "accepted", code: "ok", ttl_ms: 1000});
+    const live = await opening;
+    const reads = Promise.allSettled([delegate.controlState()]);
+    const ordinary = await peer.request("control_state_request");
+    const closing = live.close(), cleanup = await peer.request("lease_stop");
+    const confirmations = [];
+    for (let i = 0; i < 2; i++) {
+      const result = Promise.allSettled([siren.handleSetRequest(false)]);
+      const command = await peer.request("control_request");
+      const {scope, operation_id} = command.payload;
+      await peer.reply(command, "control_result", {scope, operation_id, status: "accepted", code: "ok"});
+      confirmations.push({request: await peer.request("control_state_request"), result});
+    }
+    const next = siren.handleSetRequest(false);
+    const command = await peer.request("control_request");
+    const {scope, operation_id} = command.payload;
+    assert.equal(peer.session.pendingRequests, 5);
+    await peer.reply(command, "control_result", {scope, operation_id, status: "unknown", code: "timeout"});
+    await assert.rejects(next);
+    await peer.reply(cleanup, "lease_stop_result", {scope, session_id: live.sessionId, status: "stopped", code: "ok"});
+    await closing;
+    for (const {request, result} of confirmations.reverse()) {
+      await peer.reply(request, "control_state_result", {...request.payload,
+        status: "accepted", code: "ok", light: null, siren: false});
+      assert.equal((await result)[0]!.status, "fulfilled");
+    }
+    await peer.reply(ordinary, "control_state_result", {...ordinary.payload,
+      status: "accepted", code: "ok", light: null, siren: false});
+    assert.equal((await reads)[0]!.status, "fulfilled");
+    assert.equal(peer.session.pendingRequests, 0);
+    assert.deepEqual(peer.writes, []);
+  } finally { peer.session.close(); }
 });

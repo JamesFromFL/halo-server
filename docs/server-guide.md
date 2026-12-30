@@ -374,7 +374,13 @@ invented controls. Generic switches/outlets, locks, valves, thermostats, newer
 Chimes and access-control products require model-specific support.
 
 Normal alarm controls require opt-in, owner-role evidence and fresh panel state.
-They permit Home/Away/Disarmed; unknown/shared roles stay read-only. Night is not
+Halo also checks each supported smoke and carbon monoxide channel on that base
+station. Active, unknown or stale detector readings block mode changes. Each
+channel keeps its own reading and observation time. A carbon monoxide update
+cannot clear a smoke alarm. Check Ring for current detector status if Halo
+withholds the controls.
+
+Halo permits Home, Away and Disarmed. Unknown and shared roles stay read-only. Night is not
 silently mapped to another mode. Panic, dispatch, bypass and active-alarm
 cancellation are blocked; use Ring's app/keypad for those workflows. Triggered
 state reaches HomeKit, while notifications/interruption behavior depend on Apple
