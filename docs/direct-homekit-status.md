@@ -9,7 +9,8 @@ the Apple protocols. Direct HomeKit works independently of the optional plugin
 and RTSP service. A fresh source checkout defaults to `homekit`. Existing saved
 modes take precedence.
 
-The source pins `ring-doorbell==0.9.14`, `aiortc==1.15.0` and `av==17.1.0`.
+The source pins `ring-doorbell==0.9.14`, `aiortc==1.15.0`, `aioice==0.10.2`
+and `av==17.1.0`.
 Before changing HAP, run the [vendor upgrade gate](../homekit-adapter/vendor/README.md#reproduce-and-maintain)
 from the repository root on the qualified toolchain.
 
@@ -28,6 +29,22 @@ target server before using the [camera checklist](homekit-acceptance.md) or
 [Halo Bridge checklist](noncamera-acceptance.md). The local test run used
 synthetic identities. It cannot establish playback quality, speaker behavior,
 timeline clips or phone notification delivery.
+
+## Ring live stream startup
+
+Halo gathers ICE candidates before sending the offer to Ring. On hosts with
+multiple interfaces, one unanswered STUN request could delay both tracks by
+five seconds even after other paths responded. Halo keeps all local addresses
+that bind successfully. Each transport waits up to five seconds for its first
+STUN mapping, then allows up to 100 ms for other replies within the same deadline.
+It finishes immediately if every request settles. A mapping that arrives after
+the window closes is omitted from that offer. TURN and host-only configurations
+use the library's normal gathering behavior.
+
+The [loopback regression](../tests/test_ring_ice_integration.py) checks the
+actual audio and video offer sent to a simulated Ring device. The
+[gathering tests](../tests/test_ring_ice.py) cover slow paths, cancellation,
+cleanup and compatibility with the pinned libraries.
 
 ## Current recording policy
 

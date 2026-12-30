@@ -270,5 +270,7 @@ jobs:
           uv run --frozen pytest -q -p pytest_asyncio.plugin -p no:cacheprovider \
             tests/test_media_audio.py tests/test_media_buffer.py \
             tests/test_media_leases.py tests/test_ring_snapshots.py \
+            tests/test_ring_ice.py tests/test_ring_ice_integration.py \
+            tests/test_receiver_selected_coverage.py \
             tests/test_plugin_api.py tests/test_ring_client.py \
             tests/test_diagnostics.py

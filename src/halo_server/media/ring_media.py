@@ -696,6 +696,8 @@ def validate_media_compatibility() -> None:
         errors.append(f"aiortc {aiortc_version} is not validated")
     if not rtc.connect_supported():
         errors.append("aiortc connection task contract changed")
+    if not rtc.ice_gathering_supported():
+        errors.append("aioice candidate gathering contract changed")
     if not getattr(RTCRtpReceiver, "_halo_jitter_buffer_patch_applied", False):
         errors.append("aiortc video jitter-buffer patch is missing")
     if not getattr(H264Decoder, "_halo_output_corrupt_patch_applied", False):
@@ -1837,8 +1839,11 @@ class RingStreamReceiver:
 
                 try:
                     async with asyncio.timeout(WEBRTC_OFFER_TIMEOUT):
+                        offer_started = loop.time()
                         offer = await pc.createOffer()
-                        await pc.setLocalDescription(offer)
+                        local_started = loop.time()
+                        await rtc.set_local_description(pc, offer)
+                        local_finished = loop.time()
                     if pipeline is not None:
                         _diagnostic_notify(pipeline.install_lower_boundaries)
                 except TimeoutError as exc:
@@ -1846,11 +1851,14 @@ class RingStreamReceiver:
                         "Ring WebRTC local offer preparation timed out"
                     ) from exc
                 _log.info(
-                    "Ring WebRTC offer camera_id=%s kind=%s session=%s codecs=%s",
+                    "Ring WebRTC offer camera_id=%s kind=%s session=%s codecs=%s "
+                    "create_ms=%.1f set_local_ms=%.1f",
                     camera_id,
                     camera_kind,
                     session_reference,
                     summarize_sdp_codecs(pc.localDescription.sdp),
+                    (local_started - offer_started) * 1000,
+                    (local_finished - local_started) * 1000,
                 )
                 signaling = asyncio.create_task(submit_offer())
                 try:

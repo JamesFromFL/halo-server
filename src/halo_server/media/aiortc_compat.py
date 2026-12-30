@@ -7,8 +7,13 @@ require packet-level tests of keyframes, sender reports, feedback and shutdown.
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
+from functools import partial
+from ipaddress import ip_address
 
+import aioice
 import aiortc
+from aioice import ice
 from aiortc.rtcpeerconnection import RTCPeerConnection
 from aiortc.rtcrtpreceiver import RTCRtpReceiver, TimestampMapper
 
@@ -25,6 +30,7 @@ RTX = "_RTCRtpReceiver__rtx_ssrc"
 LOCAL = "_RTCRtpReceiver__rtcp_ssrc"
 _KIND = "_RTCRtpReceiver__kind"
 _CONNECT = "_RTCPeerConnection__connect"
+_STUN_GRACE_SECONDS = 0.100
 
 
 def supported():
@@ -77,7 +83,6 @@ def feedback_supported(receiver):
 
 
 def lower_observation_supported():
-    import aioice
     from aioice.ice import Connection, StunProtocol
     from aiortc.rtcdtlstransport import RTCDtlsTransport
 
@@ -90,6 +95,98 @@ def lower_observation_supported():
         and accepts(getattr(RTCDtlsTransport, "_handle_rtp_data", None), 3)
         and accepts(getattr(RTCDtlsTransport, "_handle_rtcp_data", None), 2)
     )
+
+
+def ice_gathering_supported():
+    return (
+        supported()
+        and getattr(aioice, "__version__", None) == AIOICE_VERSION
+        and accepts(getattr(ice.Connection, "get_component_candidates", None), 4)
+        and accepts(getattr(ice, "server_reflexive_candidate", None), 2)
+    )
+
+
+async def _mapping(protocol, server):
+    try:
+        candidate, _ = await ice.server_reflexive_candidate(protocol, server)
+    except Exception:
+        # As in aioice, one failed binding doesn't invalidate the other paths.
+        return None
+    return candidate
+
+
+async def _mapped_candidates(protocols, server, timeout):
+    """Keep aioice's full budget until this transport has a STUN mapping."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    mapped = []
+    async with asyncio.TaskGroup() as group:
+        pending = {
+            group.create_task(_mapping(protocol, server))
+            for protocol in protocols
+            if ip_address(protocol.local_candidate.host).version == 4
+        }
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, timeout=max(0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                for task in pending:
+                    task.cancel()
+                break
+            for task in done:
+                if task.cancelled() or (candidate := task.result()) is None:
+                    continue
+                if not mapped:
+                    # A silent interface mustn't hold the whole offer for five
+                    # seconds. Give other paths one shared window to answer.
+                    deadline = min(deadline, loop.time() + _STUN_GRACE_SECONDS)
+                mapped.append(candidate)
+    return mapped
+
+
+async def _gather_component(connection, component, addresses, timeout=5):
+    # aioice takes ownership at the end of each call. Bind one address at a
+    # time so cancelling a later bind can't strand sockets from earlier ones.
+    candidates = []
+    start = len(connection._protocols)
+    server = connection.stun_server
+    connection.stun_server = None
+    try:
+        for address in addresses:
+            hosts = await ice.Connection.get_component_candidates(
+                connection, component, [address], timeout
+            )
+            candidates.extend(hosts)
+    finally:
+        connection.stun_server = server
+    candidates.extend(await _mapped_candidates(connection._protocols[start:], server, timeout))
+    return candidates
+
+
+async def set_local_description(peer, offer):
+    """Scope accelerated gathering to this Ring offer, before SDP is finalized."""
+    if not isinstance(peer, RTCPeerConnection):
+        return await peer.setLocalDescription(offer)
+    if not ice_gathering_supported():
+        raise RuntimeError("aioice candidate gathering contract changed")
+
+    gatherers = {tr.receiver.transport.transport.iceGatherer for tr in peer.getTransceivers()}
+    with ExitStack() as restore:
+        for gatherer in gatherers:
+            connection = gatherer._connection
+            if (
+                gatherer.state != "new"
+                or type(connection) is not ice.Connection
+                or not connection.stun_server
+                or connection.turn_server
+                or connection._components != {1}
+                or "get_component_candidates" in vars(connection)
+            ):
+                continue
+            connection.get_component_candidates = partial(_gather_component, connection)
+            restore.callback(delattr, connection, "get_component_candidates")
+        await peer.setLocalDescription(offer)
 
 
 def connect_supported():

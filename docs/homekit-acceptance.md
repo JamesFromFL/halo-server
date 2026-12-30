@@ -85,6 +85,11 @@ separate. Leave a stream open for ten minutes, then close it and verify live own
 workers retire. With no other active request, verify zero source sessions and
 no automatic reopening. Recording permission alone must never keep a source open.
 
+For cold starts, compare the `Ring WebRTC offer` log fields for the same
+session. `create_ms` measures offer creation and `set_local_ms` includes local
+ICE gathering. Both finish before Halo sends the offer to Ring. Record the
+first video sent by Halo and the first moving frame in Home separately.
+
 Open and refresh Home camera tiles. A cached periodic image can legitimately be older
 than a new event image; a stale tile must not be reported as fresh capture. Check a
 notification image as well as the tile. Record missing-image errors without allowing an

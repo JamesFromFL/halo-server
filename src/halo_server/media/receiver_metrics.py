@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import socket
 import threading
 import time
 from collections import deque
@@ -263,6 +264,17 @@ LOWER_TIMINGS = (
 MAX_LOWER_CONNECTIONS = 2
 MAX_LOWER_PROTOCOLS = 16
 MAX_QUEUE_TIMES = 512
+
+
+def _datagram_transport(protocol):
+    transport = protocol.transport
+    # Python 3.11's selector UDP transport inherits Transport directly.
+    # Verify the actual socket and protocol before accepting that form.
+    return isinstance(transport, asyncio.DatagramTransport) or (
+        isinstance(transport, asyncio.Transport)
+        and getattr(transport.get_extra_info("socket"), "type", None) == socket.SOCK_DGRAM
+        and transport.get_protocol() is protocol
+    )
 
 
 def _datagram_kind(data):
@@ -537,7 +549,7 @@ class LowerReceiverBoundary:
                 if (
                     type(protocol) is not StunProtocol
                     or protocol.receiver is not connection
-                    or not isinstance(protocol.transport, asyncio.DatagramTransport)
+                    or not _datagram_transport(protocol)
                     or "datagram_received" in protocol.__dict__
                 ):
                     raise ReceiverMetricsError("Lower receive protocol changed")
@@ -667,7 +679,7 @@ class LowerReceiverBoundary:
                 )
                 protocols_covered = all(
                     hooked(item, "datagram_received")
-                    and isinstance(item.transport, asyncio.DatagramTransport)
+                    and _datagram_transport(item)
                     and item.transport is self._udp_transports.get(item)
                     and any(item.receiver is connection for connection in connections)
                     for item in protocols
