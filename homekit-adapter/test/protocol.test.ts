@@ -26,6 +26,7 @@ test("canonical Python IPC fixtures pass and invalid fixtures fail", () => {
 test("START reuse flags are an optional pair of strictly bounded integers", () => {
   const sample = structuredClone(fixtures.valid.find(m => m.kind === "video_start" && m.payload.negotiation)!);
   const timing = sample.payload.negotiation as Record<string, unknown>;
+  delete timing.pre_setup;
   for (const key of ["same_previous_connection", "connection_seen"]) {
     const original = timing[key];
     for (const bad of [true, "1", 0.5, -2, 2, null]) {
@@ -39,6 +40,28 @@ test("START reuse flags are an optional pair of strictly bounded integers", () =
   delete timing.same_previous_connection;
   delete timing.connection_seen;
   assert.deepEqual(decodeEnvelope(encodeEnvelope(sample).subarray(4)), sample);
+});
+
+test("pre-setup timings require the complete numeric block and connection flags", () => {
+  const sample = structuredClone(fixtures.valid.find(m => m.kind === "video_start" && m.payload.negotiation)!);
+  const timing = sample.payload.negotiation as Record<string, unknown>;
+  const ages = timing.pre_setup as Record<string, number>;
+  for (const key of Object.keys(ages)) {
+    for (const bad of [-2, 86_400_001, true, null, "1", 0.01]) {
+      timing.pre_setup = {...ages, [key]: bad};
+      assert.throws(() => encodeEnvelope(sample), ProtocolError);
+    }
+    const partial = {...ages};
+    delete partial[key];
+    timing.pre_setup = partial;
+    assert.throws(() => encodeEnvelope(sample), ProtocolError);
+  }
+  timing.pre_setup = {...ages, address: "private"};
+  assert.throws(() => encodeEnvelope(sample), ProtocolError);
+  timing.pre_setup = ages;
+  delete timing.same_previous_connection;
+  delete timing.connection_seen;
+  assert.throws(() => encodeEnvelope(sample), ProtocolError);
 });
 
 test("split header/body and coalesced frames preserve exact message sequence", () => {

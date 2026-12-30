@@ -10,6 +10,7 @@ import pytest
 from aiortc.rtp import RtcpPacket
 from test_diagnostic_output import Trace
 from test_homekit_live import native_crypto, observe_video_clock, prepared, reconstruct
+from test_homekit_video_recovery import controlled, output
 
 from halo_server.media import homekit_live
 from halo_server.media.diagnostic_capture import _validated_fields
@@ -289,6 +290,10 @@ async def test_media_and_mtu_live_changes_clear_repairs_but_only_codec_changes_r
         )
         codec_change = "mtu" not in change
         assert session.awaiting_idr is codec_change
+        update = manager.diagnostics()["active"][0]["last_reconfiguration"]
+        assert update["reset"] == update["waiting_for_idr"] == int(codec_change)
+        # This fixture has no active clock anchor. Unknown timings stay unknown.
+        assert update["requested_ms"] is update["applied_ms"] is update["first_idr_ms"] is None
         assert session.recovery_revision == int(codec_change)
         assert session.adapter.configuration_generation == 1 + int(codec_change)
         assert not session.retransmit and session.retransmit_bytes == 0
@@ -296,6 +301,91 @@ async def test_media_and_mtu_live_changes_clear_repairs_but_only_codec_changes_r
     finally:
         await manager.close()
         receiver.close()
+
+
+@pytest.mark.asyncio
+async def test_reconfiguration_clock_includes_lock_wait_and_only_complete_matching_idr(monkeypatch):
+    async with controlled(monkeypatch) as (manager, _, session, clock, sink):
+        session.state, session.active_started_at = "active", clock() - 1
+        session.adapter = AccessUnitAdapter(session.config)
+        args = session.boot, session.scope, session.identity
+        async with session.adapter_lock:
+            task = asyncio.create_task(
+                manager.reconfigure(*args, replace(session.config, max_bit_rate=132))
+            )
+            await asyncio.sleep(0)
+            assert session.reconfiguration_revision == 1 and not task.done()
+            assert manager.diagnostics()["active"][0]["last_reconfiguration"] is None
+            clock.now += 0.125
+        await task
+        waiting = manager.diagnostics()["active"][0]["last_reconfiguration"]
+        assert waiting == {
+            "revision": 1,
+            "requested_ms": 1000,
+            "applied_ms": 1125,
+            "first_idr_ms": None,
+            "previous_width": 320,
+            "previous_height": 240,
+            "previous_bitrate_kbps": 300,
+            "width": 320,
+            "height": 240,
+            "bitrate_kbps": 132,
+            "reset": 1,
+            "waiting_for_idr": 1,
+            "overlap": 0,
+            "superseded_revision": None,
+        }
+        frame = output(configuration_generation=session.adapter.configuration_generation)
+        assert not await manager._access_unit(
+            session, frame, session.capture_epoch, received_at=clock() - 5
+        )
+        assert not sink.sent and session.last_reconfiguration == waiting
+        clock.now += 0.040
+        assert await manager._access_unit(session, frame, session.capture_epoch)
+        sent = manager.diagnostics()["active"][0]["last_reconfiguration"]
+        assert sent == {
+            **waiting,
+            "first_idr_ms": round((sink.sent[-1][0] - 99) * 1000),
+            "waiting_for_idr": 0,
+        }
+        assert waiting["first_idr_ms"] is None  # A prior status snapshot stays immutable.
+        await manager.stop(*args)
+        assert manager.diagnostics()["recent"][0]["last_reconfiguration"] == sent
+
+
+@pytest.mark.asyncio
+async def test_overlapping_resets_and_transport_update_do_not_steal_pending_idr(monkeypatch):
+    async with controlled(monkeypatch) as (manager, _, session, clock, _):
+        session.state, session.active_started_at = "active", clock()
+        session.adapter = AccessUnitAdapter(session.config)
+        args = session.boot, session.scope, session.identity
+        async with session.adapter_lock:
+            tasks = [
+                asyncio.create_task(
+                    manager.reconfigure(*args, replace(session.config, max_bit_rate=rate))
+                )
+                for rate in (132, 299)
+            ]
+            await asyncio.sleep(0)
+            assert session.reconfiguration_revision == 2
+        await asyncio.gather(*tasks)
+        change = manager.diagnostics()["active"][0]["last_reconfiguration"]
+        assert change["revision"] == 2 and change["superseded_revision"] == 1
+        assert change["overlap"] == change["reset"] == change["waiting_for_idr"] == 1
+        assert (change["previous_bitrate_kbps"], change["bitrate_kbps"]) == (132, 299)
+        await manager.reconfigure(*args, replace(session.config, rtcp_interval=1))
+        active = manager.diagnostics()["active"][0]
+        assert active["video_format"]["rtcp_interval_us"] == 1_000_000
+        transport = active["last_reconfiguration"]
+        assert transport["revision"] == 3 and transport["superseded_revision"] is None
+        assert transport["overlap"] == transport["reset"] == transport["waiting_for_idr"] == 0
+        assert transport["first_idr_ms"] is None
+        generation = session.adapter.configuration_generation
+        assert session.pending_reconfiguration == (2, generation)
+        frame = output(configuration_generation=generation)
+        assert await manager._access_unit(session, frame, session.capture_epoch)
+        assert session.pending_reconfiguration is None
+        assert manager.diagnostics()["active"][0]["last_reconfiguration"] == transport
 
 
 @pytest.mark.asyncio
@@ -324,6 +414,10 @@ async def test_live_quality_changes_keep_srtp_sequence_and_emit_exact_transition
                         controller.boot, controller.scope, identity, replace(CONFIG, fps=12)
                     )
                 await manager.reconfigure(controller.boot, controller.scope, identity, selected)
+                change = manager.diagnostics()["active"][0]["last_reconfiguration"]
+                assert change["superseded_revision"] == (2 if index == 3 else None)
+                assert change["overlap"] == 0 and change["waiting_for_idr"] == 1
+                assert (change["width"], change["height"]) == (selected.width, selected.height)
                 assert session.adapter._worker.pid == pid
                 assert (session.socket, session.secure, session.timeline) == transport
             controller.handle.buffer.append_video(payload, pts)

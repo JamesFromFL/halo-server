@@ -394,6 +394,7 @@ class _Session:
     diagnostic_stream_id: int = 0
     reconfiguration_revision: int = 0
     pending_reconfiguration: tuple[int, int] | None = None
+    last_reconfiguration: dict[str, int | None] | None = None
 
 
 class _KeyframeFeedback:
@@ -547,6 +548,7 @@ class HomeKitLiveManager:
                 "profile": _trace_label(config.profile, {"baseline", "main", "high"}),
                 "level": _trace_label(config.level, {"3.1", "3.2", "4.0"}),
                 "bitrate_kbps": config.max_bit_rate,
+                "rtcp_interval_us": round(config.rtcp_interval * 1_000_000),
                 "mtu": config.mtu,
             }
             if config is not None
@@ -570,6 +572,7 @@ class HomeKitLiveManager:
             "source_age_ms": _trace_age(now, session.last_source),
             "feedback_age_ms": _trace_age(now, session.last_feedback),
             "video_format": video_format,
+            "last_reconfiguration": copy.copy(session.last_reconfiguration),
             "actual_source_format": _format_diagnostics(session.adapter, "source_format"),
             "actual_output_format": _format_diagnostics(session.adapter, "output_format"),
             "codec_source_time_window": session.codec_rate.snapshot(),
@@ -1019,6 +1022,12 @@ class HomeKitLiveManager:
             session.retired = True
             raise
 
+    def _reconfiguration_ms(self, session):
+        """Match active_elapsed_ms without making a clock sample a delivery condition."""
+        with contextlib.suppress(Exception):
+            return _trace_age(self._clock(), session.active_started_at)
+        return None
+
     async def reconfigure(self, boot, scope, session_id, config):
         from halo_server.media.h264 import VideoConfiguration
 
@@ -1030,6 +1039,8 @@ class HomeKitLiveManager:
             raise HomeKitOperationError("invalid_request")
         session.reconfiguration_revision += 1
         revision = session.reconfiguration_revision
+        requested_ms = self._reconfiguration_ms(session)
+        at_request = session.last_reconfiguration
         _diagnostic(
             session,
             "reconfigure_request",
@@ -1071,8 +1082,8 @@ class HomeKitLiveManager:
                         session.retransmit_bytes = 0
                         session.repair_queue.clear()
                     generation = self._configuration_generation(session)
+                    previous = session.pending_reconfiguration
                     if reset_video:
-                        previous = session.pending_reconfiguration
                         if previous is not None:
                             _diagnostic(
                                 session,
@@ -1081,6 +1092,28 @@ class HomeKitLiveManager:
                                 config_epoch=previous[1],
                             )
                         session.pending_reconfiguration = revision, generation
+                    # A concurrent command may have committed while we waited
+                    # for the locks, or arrived while this one was applying.
+                    overlap = (
+                        at_request is not session.last_reconfiguration
+                        or revision != session.reconfiguration_revision
+                    )
+                    session.last_reconfiguration = {
+                        "revision": revision,
+                        "requested_ms": requested_ms,
+                        "applied_ms": self._reconfiguration_ms(session),
+                        "first_idr_ms": None,
+                        "previous_width": old_fields["width"],
+                        "previous_height": old_fields["height"],
+                        "previous_bitrate_kbps": old_fields["bit_rate"],
+                        "width": config.width,
+                        "height": config.height,
+                        "bitrate_kbps": config.max_bit_rate,
+                        "reset": int(reset_video),
+                        "waiting_for_idr": int(reset_video),
+                        "overlap": int(overlap),
+                        "superseded_revision": previous[0] if reset_video and previous else None,
+                    }
                     decoder_after = getattr(session.adapter, "decoder_generation", None)
                     _diagnostic(
                         session,
@@ -1698,6 +1731,12 @@ class HomeKitLiveManager:
         if idr:
             pending = session.pending_reconfiguration
             if pending is not None and pending[1] == output.configuration_generation:
+                # A transport-only update can follow a reset before its first
+                # complete IDR. Never credit the older IDR to the newer command.
+                change = session.last_reconfiguration
+                if change is not None and change["revision"] == pending[0]:
+                    change["first_idr_ms"] = self._reconfiguration_ms(session)
+                    change["waiting_for_idr"] = 0
                 _diagnostic(
                     session,
                     "reconfigure_first_idr",

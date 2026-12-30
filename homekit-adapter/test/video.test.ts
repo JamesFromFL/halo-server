@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import {
   encode as tlvEncode, decode as tlvDecode, writeUInt16, writeUInt32, uuid,
-  AudioBitrate, AudioStreamingCodecType, Characteristic, H264Level, H264Profile, Service, SRTPCryptoSuites, StreamRequestTypes,
+  AudioBitrate, AudioStreamingCodecType, Characteristic, EventedHTTPServer, H264Level, H264Profile, Service, SRTPCryptoSuites, StreamRequestTypes,
   VideoCodecPacketizationMode, VideoCodecType, type PrepareStreamRequest, type PrepareStreamResponse, type StartStreamRequest, type StreamingRequest,
 } from "@homebridge/hap-nodejs";
 import { CameraAccessory } from "../src/camera.js";
@@ -513,7 +513,10 @@ test("setup, endpoint read and delayed START stay scoped to each HAP stream slot
   await a.selected.handleSetRequest(a.values.start, a.connection as never);
   const starts = peer.sent.filter(m => m.kind === "video_start");
   assert.equal(starts.length, 2);
-  const delayed = starts[1]!.payload.negotiation as Record<string, number>;
+  const {pre_setup, ...offsets} = starts[1]!.payload.negotiation as JsonObject;
+  const delayed = offsets as Record<string, number>;
+  assert.deepEqual(pre_setup, {accept_age_ms: -1, first_request_age_ms: -1, auth_age_ms: -1,
+    prior_request_age_ms: -1, setup_request_age_ms: -1, burst_age_ms: -1});
   const other = starts[0]!.payload.negotiation as Record<string, number>;
   assert.deepEqual(Object.keys(delayed).sort(), ["sent_ms", "prepare_ms", "policy_ms", "reply_ms", "ready_ms",
     "read_ms", "read_done_ms", "selected_ms", "start_ms", "dispatch_ms", "status_ms", "subscribed", "same_peer", "same_connection",
@@ -531,6 +534,43 @@ test("setup, endpoint read and delayed START stay scoped to each HAP stream slot
   await a.selected.handleSetRequest(a.values.reconfigure, a.connection as never);
   for (const s of slots) await s.selected.handleSetRequest(s.values.stop, s.connection as never);
   assert.ok(peer.sent.every(m => m.kind === "video_start" || !("negotiation" in m.payload)));
+});
+
+test("a published camera snapshots its setup writer before a delayed prepare and later requests", async context => {
+  const peer = new Peer(); await peer.ready();
+  const camera = new CameraAccessory({camera_id: "front", accessory_id: randomUUID(), username: "02:11:22:33:44:56", doorbell: true},
+    peer.current, {native: peer.session.camera("front")});
+  context.after(async () => { camera.retire(); await camera.closeStreams(); peer.session.close(); });
+  const bus = new EventedHTTPServer();
+  Object.assign(camera.accessory, {_server: {httpServer: bus, sendEventNotifications() {}}});
+  camera.accessory.emit("listening", 50000, "127.0.0.1");
+  const writer = Object.assign(new EventEmitter(), {localAddress: "127.0.0.1"});
+  const request = () => bus.emit("request", writer as never, {} as never, {} as never);
+  bus.emit("connection-opened", writer as never);
+  request();
+  writer.emit("authenticated", "omitted");
+  const values = publicStreamValues(randomUUID());
+  const service = camera.accessory.services.find(s => s.UUID === Service.CameraRTPStreamManagement.UUID)!;
+  const selected = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration);
+  peer.hold = "video_prepare";
+  request();
+  const pending = service.getCharacteristic(Characteristic.SetupEndpoints).handleSetRequest(values.setup, writer as never);
+  await tick();
+  assert.equal(peer.held.length, 1);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  request();
+  peer.hold = null;
+  await peer.answer(peer.held.shift()!);
+  await pending;
+  await selected.handleSetRequest(values.start, writer as never);
+  const {pre_setup} = peer.sent.at(-1)!.payload.negotiation as JsonObject;
+  const ages = pre_setup as Record<string, number>;
+  assert.ok(Object.values(ages).every(v => Number.isSafeInteger(v) && v >= 0));
+  assert.equal(ages.prior_request_age_ms, ages.first_request_age_ms);
+  assert.equal(ages.burst_age_ms, ages.first_request_age_ms);
+  assert.ok(ages.accept_age_ms! >= ages.auth_age_ms! && ages.auth_age_ms! >= ages.setup_request_age_ms!);
+  await selected.handleSetRequest(values.stop, writer as never);
+  bus.emit("connection-closed", writer as never);
 });
 
 test("a cancelled preparation and unavailable status information cannot contaminate a new view", async context => {

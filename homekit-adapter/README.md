@@ -151,6 +151,43 @@ identifiers, characteristic values, keys and media. A long gap between the
 read response and the selection spans the controller exchange. It cannot
 identify the controller's decision rule or tell when video became visible.
 
+### Connection timing before endpoint setup
+
+The optional `pre_setup` block contains six ages in milliseconds at the
+SetupEndpoints write. Each is measured on the connection that wrote setup,
+even if a different connection later sends START. Values saturate at
+86,400,000 ms (one day). Unknown observations use `-1`. Subtract ages only
+when both are known and below the cap.
+
+| Field | Event timed |
+| --- | --- |
+| `accept_age_ms` | HAP announced a newly accepted control connection. |
+| `first_request_age_ms` | First parsed HTTP request observed on that connection. |
+| `auth_age_ms` | HAP reported the connection authenticated. |
+| `prior_request_age_ms` | Parsed request immediately before the latest one. |
+| `setup_request_age_ms` | Latest parsed request observed before the setup handler ran. |
+| `burst_age_ms` | First request in the latest sequence with at most one second between consecutive requests. |
+
+The observer finds the event emitter through the pinned library's internal
+`Accessory._server.httpServer` reference at LISTENING. A missing or changed
+emitter leaves the measurements unavailable. The observer leaves request
+handling to HAP, ignores request contents and the authentication argument,
+and detaches on teardown. The request sequence may include unrelated
+traffic. Its duration is a heuristic. An existing connection can predate a
+tap by hours. Only a START carries the timing to the broker.
+
+### Quality changes during playback
+
+The server's live diagnostics expose the requested `video_format.rtcp_interval_us`
+and the latest successful `last_reconfiguration`. Its request, application and
+first complete matching IDR send times are measured from sender activation,
+in the same milliseconds as `active_elapsed_ms`. The request time begins at
+Python's live manager before it waits for the encoder lock. An unknown or
+inapplicable timestamp is null. An IDR is a keyframe that allows the receiver
+to restart decoding. A transport-only update may need no new IDR. Inspect the
+reset, waiting, overlap and superseded revision fields before comparing
+intervals. Only the latest record is retained, so polling can miss changes.
+
 ## S09 audio and saved settings
 
 The same public stream delegate negotiates mono Opus with classic HAP sample-rate

@@ -56,10 +56,37 @@ def test_connection_flags_reject_invalid_values(start, field, value):
 
 def test_negotiation_requires_core_fields_and_both_connection_flags_or_neither(start):
     timing = start["payload"]["negotiation"]
+    del timing["pre_setup"]
     for name in timing:
         start["payload"]["negotiation"] = {k: v for k, v in timing.items() if k != name}
         with pytest.raises(HomeKitProtocolError):
             encode_frame(start)
+
+
+@pytest.mark.parametrize("value", [-2, 86_400_001, True, 0.1, None, "0"])
+def test_pre_setup_requires_bounded_ages_only(start, value):
+    timing = start["payload"]["negotiation"]
+    ages = timing["pre_setup"]
+    for name in ages:
+        timing["pre_setup"] = ages | {name: value}
+        with pytest.raises(HomeKitProtocolError):
+            decode_body(json.dumps(start).encode())
+
+
+def test_pre_setup_is_optional_but_complete_and_has_no_identifiers(start):
+    timing = start["payload"]["negotiation"]
+    ages = timing["pre_setup"]
+    for name in ages:
+        timing["pre_setup"] = {k: v for k, v in ages.items() if k != name}
+        with pytest.raises(HomeKitProtocolError):
+            encode_frame(start)
+    timing["pre_setup"] = ages | {"address": "private"}
+    with pytest.raises(HomeKitProtocolError):
+        encode_frame(start)
+    timing["pre_setup"] = ages
+    del timing["same_previous_connection"], timing["connection_seen"]
+    with pytest.raises(HomeKitProtocolError):
+        encode_frame(start)
 
 
 def test_negotiation_only_on_start(start):
@@ -87,6 +114,11 @@ async def test_timing_only_logs_selected_values_and_relative_offsets(
     data = start["payload"]
     data["scope"]["camera_id"] = "private-camera"
     previous, seen = flags or (-1, -1)
+    early = data["negotiation"].pop("pre_setup")
+    if flags == (0, 1):
+        data["negotiation"]["pre_setup"] = early
+    else:
+        early = dict.fromkeys(early, -1)
     if flags is None:
         del data["negotiation"]["same_previous_connection"], data["negotiation"]["connection_seen"]
     else:
@@ -102,7 +134,9 @@ async def test_timing_only_logs_selected_values_and_relative_offsets(
         "prepare_ms=0 policy_ms=1 reply_ms=2 ready_ms=3 read_ms=13 read_done_ms=14 "
         "selected_ms=292 start_ms=293 dispatch_ms=294 status_ms=-1 "
         f"subscribed=1 same_peer=0 same_connection=-1 same_previous_connection={previous} "
-        f"connection_seen={seen} handoff_ms=7"
+        f"connection_seen={seen} "
+        + " ".join(f"{k}={v}" for k, v in early.items())
+        + " handoff_ms=7"
     )
     # Diagnostics must never affect the stream request or its reply.
     first = owner.live_manager.calls[0]

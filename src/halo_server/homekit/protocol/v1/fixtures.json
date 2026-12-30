@@ -2570,7 +2570,15 @@
           "same_peer": 0,
           "same_connection": -1,
           "same_previous_connection": 0,
-          "connection_seen": 1
+          "connection_seen": 1,
+          "pre_setup": {
+            "accept_age_ms": 86400000,
+            "first_request_age_ms": 86399999,
+            "auth_age_ms": 86399980,
+            "prior_request_age_ms": 26,
+            "setup_request_age_ms": 0,
+            "burst_age_ms": 73
+          }
         }
       }
     },

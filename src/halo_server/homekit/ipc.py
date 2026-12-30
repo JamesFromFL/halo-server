@@ -542,15 +542,30 @@ _negotiation_fields = dict(
     same_peer=_integer(-1, 1),
     same_connection=_integer(-1, 1),
 )
-_negotiation = _object(
+_reuse_fields = dict(
     **_negotiation_fields,
     same_previous_connection=_integer(-1, 1),
     connection_seen=_integer(-1, 1),
 )
+_connection_age = _integer(-1, 86_400_000)
+_negotiation = _object(
+    **_reuse_fields,
+    pre_setup=_object(
+        accept_age_ms=_connection_age,
+        first_request_age_ms=_connection_age,
+        auth_age_ms=_connection_age,
+        prior_request_age_ms=_connection_age,
+        setup_request_age_ms=_connection_age,
+        burst_age_ms=_connection_age,
+    ),
+)
+_reuse_negotiation = _object(**_reuse_fields)
 _legacy_negotiation = _object(**_negotiation_fields)
 _video_start_with_timing = _object(
     **_video_start_fields,
-    negotiation=lambda value: _negotiation(value) or _legacy_negotiation(value),
+    negotiation=lambda value: (
+        _negotiation(value) or _reuse_negotiation(value) or _legacy_negotiation(value)
+    ),
 )
 _video_endpoint = _object(
     address=_address,

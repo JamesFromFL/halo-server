@@ -83,6 +83,9 @@ export class CameraAccessory {
       ...(options.reportError === undefined ? {} : {reportError: options.reportError}),
       failure: options.failure ?? (() => {}),
     }) : null;
+    this.accessory.on("listening", () => {
+      if (!this.retired) this.streamingDelegate?.negotiations.connections.listen(this.accessory);
+    });
     const square = camera.kind === "lpd_v4";
     const resolutions = liveResolutions(square);
     const controllerOptions = {

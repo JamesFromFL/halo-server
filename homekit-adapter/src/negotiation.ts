@@ -1,8 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Characteristic, type Accessory, type CharacteristicChange, type Service } from "@homebridge/hap-nodejs";
+import { ConnectionTiming } from "./connection-timing.js";
 
 type Connection = NonNullable<CharacteristicChange["originator"]>;
-type Setup = {begin: number; status: number; subscribed: number; connection: Connection};
+type PreSetup = ReturnType<ConnectionTiming["snapshot"]>;
+type Setup = {begin: number; status: number; subscribed: number; connection: Connection; preSetup: PreSetup};
 function now(): number {
   try { return Number(process.hrtime.bigint() / 1_000_000n); } catch { return -1; }
 }
@@ -27,6 +29,7 @@ export class Negotiation {
   samePeer = -1;
   samePreviousConnection = -1;
   connectionSeen = -1;
+  preSetup: PreSetup | undefined;
 
   mark(phase: "policy" | "reply" | "ready" | "start"): void {
     this[phase] = now();
@@ -44,6 +47,7 @@ export class Negotiation {
       status_ms: at(this.status), subscribed: this.subscribed,
       same_peer: this.samePeer, same_connection: this.sameConnection,
       same_previous_connection: this.samePreviousConnection, connection_seen: this.connectionSeen,
+      ...(this.preSetup && {pre_setup: this.preSetup}),
     };
   }
 }
@@ -56,6 +60,7 @@ export class Negotiation {
  * the optional measurements absent. The timing record carries no addresses or identifiers.
  */
 export class NegotiationObserver {
+  readonly connections = new ConnectionTiming(now);
   private answering: {timing: Negotiation; target: string} | undefined;
   private readonly cleanups: (() => void)[] = [];
   // Shared by both slots of this camera. Never keep a socket alive or assign a viewer ID.
@@ -83,7 +88,10 @@ export class NegotiationObserver {
     this.cleanups.push(clear);
 
     endpoints.prependListener("set", (_value, _callback, _context, connection?: Connection) => {
-      pending = connection ? {begin: now(), status: -1, subscribed: -1, connection} : undefined;
+      const begin = now();
+      // Freeze the request ages before preparation can await policy or IPC.
+      pending = connection ? {begin, status: -1, subscribed: -1, connection,
+        preSetup: this.connections.snapshot(connection, begin)} : undefined;
     });
     endpoints.on("set", () => { pending = undefined; });
     status.on("change", () => {
@@ -104,6 +112,7 @@ export class NegotiationObserver {
       if (!current || !slot || change.reason !== "write" || slot.connection !== change.originator) return;
       timing = current;
       current.setup = slot.begin;
+      current.preSetup = slot.preSetup;
       current.status = slot.status;
       current.subscribed = slot.subscribed;
       const connection = slot.connection;
@@ -157,6 +166,7 @@ export class NegotiationObserver {
   }
 
   close(): void {
+    this.connections.close();
     for (const clear of this.cleanups) clear();
     this.previousStart = undefined;
     this.seenStarts = new WeakSet();

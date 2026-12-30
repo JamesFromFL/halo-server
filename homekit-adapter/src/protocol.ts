@@ -313,8 +313,14 @@ const timingFields = {sent_ms:revision, prepare_ms:offset, policy_ms:offset, rep
   ready_ms:offset, read_ms:offset, read_done_ms:offset, selected_ms:offset, start_ms:offset,
   dispatch_ms:offset, status_ms:offset, subscribed:flag, same_peer:flag, same_connection:flag};
 const timingOnly = object(timingFields);
-const timingWithReuse = object({...timingFields, same_previous_connection:flag, connection_seen:flag});
-const negotiation: Check = value => timingWithReuse(value) || timingOnly(value);
+const reuseFields = {...timingFields, same_previous_connection:flag, connection_seen:flag};
+const timingWithReuse = object(reuseFields);
+const age = integer(-1,86_400_000);
+const timingWithConnection = object({...reuseFields, pre_setup:object({
+  accept_age_ms:age, first_request_age_ms:age, auth_age_ms:age,
+  prior_request_age_ms:age, setup_request_age_ms:age, burst_age_ms:age,
+})});
+const negotiation: Check = value => timingWithConnection(value) || timingWithReuse(value) || timingOnly(value);
 const videoStart = {...resource,config:videoConfiguration,audio_config:nullable(audioConfiguration)};
 const videoResultFields = object({...resource,status:choice("accepted","rejected"),code});
 const videoResult: Check = value => videoResultFields(value) && record(value) && ((value.status === "accepted") === (value.code === "ok"));
