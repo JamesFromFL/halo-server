@@ -206,7 +206,12 @@ def open_encoder(config, *, source=None, nominal_fps=None):
     # preset/VBV above that geometry; fast failed the 1080p30 CPU benchmark.
     # The separate monitor observes actual encoded windows and transport owns
     # its finite byte/burst budget.
-    payload_rate = max(1, config["max_bit_rate"] * 82 // 100)
+    # At Home's low square-stream rates the normal 18% buffer starves the
+    # two-second IDRs. Reserve 30% for bursts and favor intra frames without
+    # extending the GOP, adding lookahead or raising the one-second budget.
+    square_refresh = width == height and width in (480, 960) and config["max_bit_rate"] <= 299
+    target_percent = 70 if square_refresh else 82
+    payload_rate = max(1, config["max_bit_rate"] * target_percent // 100)
     qualified_fast = width * height <= 1280 * 720
     vbv_size = (
         max(1, config["max_bit_rate"] - payload_rate)
@@ -226,7 +231,8 @@ def open_encoder(config, *, source=None, nominal_fps=None):
         "level": config["level"],
         "forced-idr": "1",
         "x264-params": f"force-cfr=1:bframes=0:scenecut=0:repeat-headers=1:keyint={fps * 2}:"
-        f"vbv-maxrate={payload_rate}:vbv-bufsize={vbv_size}",
+        f"vbv-maxrate={payload_rate}:vbv-bufsize={vbv_size}"
+        + (":ipratio=3.5" if square_refresh else ""),
     }
     encoder.open()
     if encoder.options:

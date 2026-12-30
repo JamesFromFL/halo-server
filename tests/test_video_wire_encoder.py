@@ -54,7 +54,9 @@ def moving_source(request):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("width,height,kbps", [(640, 360, 132), (1280, 720, 299)])
+@pytest.mark.parametrize(
+    "width,height,kbps", [(640, 360, 132), (1280, 720, 299), (480, 480, 132), (960, 960, 299)]
+)
 async def test_native_moving_video_has_small_decodable_idrs_and_bounded_protected_rate(
     moving_source, width, height, kbps
 ):

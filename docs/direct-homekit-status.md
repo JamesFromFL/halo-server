@@ -76,6 +76,16 @@ The live diagnostics retain Home's request in `video_format` and report
 the observed H.264 dimensions in `actual_source_format` and
 `actual_output_format`. The controller determines the player layout.
 
+At 480 × 480 and 960 × 960 with a live limit of 299 kbps or less,
+Halo reserves about 30% of the one-second bitrate budget for bursts
+and gives full reference frames more bits relative to predicted frames.
+This reduces the periodic loss of detail seen in low-rate synthetic scenes.
+It leaves less sustained bitrate for complex motion. The two-second
+refresh interval and immediate output remain intact. The
+[picture quality tests](../tests/test_video_square_quality.py) measure
+decoded detail before and during each refresh, and the
+[wire tests](../tests/test_video_wire_encoder.py) check timing and packet sizes.
+
 Snapshots follow the requested JPEG dimensions. Secure Video recording
 separately offers 1280 × 720 and 1920 × 1080 at 15, 24 and 30 fps. Fitting
 the full square source into these frames leaves 720 × 720 or 1080 × 1080
