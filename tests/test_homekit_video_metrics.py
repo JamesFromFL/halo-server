@@ -22,6 +22,7 @@ from test_homekit_live import (
     reconstruct,
     wire_idr,
 )
+from test_homekit_video_recovery import controlled, output
 
 from halo_server.media import homekit_live as module
 from halo_server.media.rtp import (
@@ -143,6 +144,60 @@ async def test_live_srtcp_report_is_evidence_only_after_authentication_and_match
     finally:
         receiver.close()
         await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_finished_view_compares_arrival_and_first_packet_gaps(monkeypatch, enabled):
+    async with controlled(monkeypatch) as (manager, _, session, clock, sink):
+        # Drive the packetizer independently of how the source queue picks its delay.
+        session.timeline.playout = object() if enabled else None
+        arrivals = (0, 0.300, 0.340, 0.420)
+        delays = (0, 0.200, 0.220, 0.190) if enabled else (0,) * 4
+        sent = []
+        for index, (arrival, delay) in enumerate(zip(arrivals, delays, strict=True)):
+            receipt = 100 + arrival
+            frame = output(wire_idr(3000 if index == 0 else 1500), index * 6000)
+            packet = SimpleNamespace(
+                payload=frame.payload, rtp_timestamp=frame.timestamp, received_at=receipt
+            )
+            clock.now = receipt + delay
+            manager._observe_source(session, packet)
+            session.playout_delay = delay
+            if index == 1:
+                session.next_packet_at = clock() + 0.025  # Wire send differs from encoder release.
+            before = len(sink.sent)
+            assert await manager._access_unit(
+                session, frame, session.capture_epoch, received_at=receipt
+            )
+            assert len(sink.sent) > before + 1
+            sent.append(sink.sent[before][0])
+        # A fragmented frame that never completed must not introduce an extra gap.
+        clock.now += 0.100
+        clock.overshoot = 0.550
+        assert not await manager._access_unit(
+            session, output(wire_idr(1500), 24000), session.capture_epoch, received_at=clock()
+        )
+        await manager.stop(session.boot, session.scope, session.identity)
+        recent = manager.diagnostics()["recent"][0]
+        video = recent["video"]
+        arrival_gap = video["timings"]["source_receipt_step"]
+        wire_gap = video["timings"]["sent_frame_gap"]
+        assert video["counters"]["sent_access_units"] == 4
+        assert arrival_gap["count"] == wire_gap["count"] == 3
+        assert arrival_gap["max_us"] == 300_000
+        assert wire_gap["max_us"] == round((sent[1] - sent[0]) * 1_000_000)
+        assert wire_gap["sum_us"] == round((sent[-1] - sent[0]) * 1_000_000)
+        for gap, over in [(arrival_gap, [1, 1, 0]), (wire_gap, [1, 1, int(enabled)])]:
+            assert [
+                sum(gap["buckets"][video["bucket_bounds_us"].index(limit) + 1 :])
+                for limit in (100_000, 250_000, 500_000)
+            ] == over
+        assert recent["playout"] == {
+            "enabled": enabled,
+            "delay_us": 190_000 if enabled else 0,
+            "peak_us": 220_000 if enabled else 0,
+        }
 
 
 @pytest.mark.asyncio

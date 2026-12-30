@@ -230,6 +230,7 @@ def _video_metrics():
         timings=(
             "source_pts_step",
             "source_receipt_step",
+            "sent_frame_gap",
             "output_pts_step",
             "source_read",
             "adapter_feed",
@@ -398,6 +399,10 @@ class _Session:
     codec_rate: CodecRateMonitor = field(default_factory=CodecRateMonitor)
     diagnostic_source_pts: int | None = None
     diagnostic_source_receipt: float | None = None
+    diagnostic_sent_at: float | None = None
+    playout_delay: float = 0.0
+    diagnostic_playout_us: int = 0
+    diagnostic_peak_playout_us: int = 0
     diagnostic_output_pts: int | None = None
     diagnostic_keyframe_pts: int | None = None
     terminal: dict | None = None
@@ -617,6 +622,11 @@ class HomeKitLiveManager:
             "timeline": session.timeline.snapshot() if session.timeline is not None else None,
             "terminal": copy.deepcopy(session.terminal),
             "video": session.metrics.snapshot(),
+            "playout": {
+                "enabled": getattr(session.timeline, "playout", None) is not None,
+                "delay_us": session.diagnostic_playout_us,
+                "peak_us": session.diagnostic_peak_playout_us,
+            },
             "receiver_report": session.receiver_stats.snapshot(now),
             "repair_queue": session.repair_queue.snapshot(),
             "audio": safe_diagnostics(session.audio),
@@ -1547,7 +1557,7 @@ class HomeKitLiveManager:
                     if session.capture_epoch is not None:
                         _measure(session, "count", "epoch_changes")
                     session.diagnostic_source_pts = session.diagnostic_output_pts = None
-                    session.diagnostic_source_receipt = session.diagnostic_keyframe_pts = None
+                    session.diagnostic_keyframe_pts = None
                     self._reset_video_recovery(session)
                     session.capture_epoch = batch.capture_epoch
                 elif batch.resynchronized:
@@ -1771,6 +1781,7 @@ class HomeKitLiveManager:
                     clock_rate=90000,
                 )
             revision, before = session.recovery_revision, session.packets
+            first_sent_at = None
             try:
                 for item in datagrams:
                     self._current(session)
@@ -1787,9 +1798,11 @@ class HomeKitLiveManager:
                             pts=output.timestamp,
                         )
                     protected = session.secure.protect(item.packet)
-                    await self._paced_send(
+                    packet_at = await self._paced_send(
                         session, protected, epoch=epoch, deadline=deadline, reserved=True
                     )
+                    if first_sent_at is None:
+                        first_sent_at = packet_at
                     session.timeline.sent("video", capture_epoch=epoch, source_pts=output.timestamp)
                     session.last_timestamp = item.timestamp
                     session.last_packet_at = presentation
@@ -1838,6 +1851,18 @@ class HomeKitLiveManager:
                 session.recovery_attempts = 0
         _measure(session, "count", "sent_access_units")
         _measure(session, "observe", "access_unit_send", max(0, self._clock() - send_started))
+        # Use the first wire packet of each completed picture. Neither fragmented
+        # tails, unsuccessful pictures nor retransmissions are new frames.
+        with contextlib.suppress(Exception):
+            if session.diagnostic_sent_at is not None:
+                session.metrics.observe(
+                    "sent_frame_gap", first_sent_at - session.diagnostic_sent_at
+                )
+            session.diagnostic_sent_at = first_sent_at
+            session.diagnostic_playout_us = round(session.playout_delay * 1_000_000)
+            session.diagnostic_peak_playout_us = max(
+                session.diagnostic_peak_playout_us, session.diagnostic_playout_us
+            )
         if idr:
             pending = session.pending_reconfiguration
             if pending is not None and pending[1] == output.configuration_generation:
@@ -1917,7 +1942,8 @@ class HomeKitLiveManager:
         await self._send(
             session, protected, epoch=epoch, deadline=admission_deadline, repair=repair
         )
-        session.next_packet_at = self._clock() + service
+        sent_at = self._clock()
+        session.next_packet_at = sent_at + service
         if getattr(session, "diagnostic_trace", None) is not None:
             _diagnostic(
                 session,
@@ -1928,6 +1954,7 @@ class HomeKitLiveManager:
                 repair=repair is not None,
                 capture_epoch=epoch,
             )
+        return sent_at
 
     def _prune_retransmit(self, session):
         cutoff = self._clock() - RETRANSMIT_SECONDS
