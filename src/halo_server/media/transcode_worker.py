@@ -12,8 +12,10 @@ import json
 import math
 import os
 import resource
+import socket
 import struct
 import sys
+import time
 from collections import OrderedDict, deque
 from fractions import Fraction
 from pathlib import Path
@@ -302,6 +304,65 @@ class RateCadence:
         return self.target
 
 
+class QualitySample:
+    """Send bounded numeric measurements to one owner, with no media storage."""
+
+    def __init__(self, path):
+        self.start = None
+        self.deadline = time.monotonic() + 60
+        self.remaining = 1800
+        self.channel = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            self.channel.setblocking(False)
+            self.channel.connect(path)
+            _, uid, _ = struct.unpack(
+                "3i", self.channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            )
+            if uid != os.getuid():
+                raise ValueError
+            spec = importlib.util.spec_from_file_location(
+                "_halo_video_quality", Path(__file__).with_name("video_quality.py")
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self.comparison = module.PictureComparison()
+        except BaseException:
+            self.channel.close()
+            raise
+
+    def observe(self, frame, source, source_key, packets):
+        # Never compare against the wrong picture if encoder delay changes.
+        if self.remaining <= 0 or time.monotonic() >= self.deadline:
+            return False
+        if (
+            len(packets) != 1
+            or packets[0].pts != source
+            or packets[0].time_base != Fraction(1, 90000)
+        ):
+            return False
+        if self.start is None:
+            self.start = source
+        self.remaining -= 1
+        packet = packets[0]
+        began = time.monotonic_ns()
+        values = self.comparison.compare(frame, bytes(packet))
+        if values is not None:
+            elapsed_us = (time.monotonic_ns() - began) // 1000
+            data = struct.pack(
+                "!q13i",
+                source - self.start,
+                frame.width,
+                frame.height,
+                int(source_key),
+                int(packet.is_keyframe),
+                packet.size,
+                elapsed_us,
+                *values,
+            )
+            return self.channel.send(data) == len(data)
+        return True
+
+
 class Encoder:
     """Finite decoder/encoder provenance, including delayed native output."""
 
@@ -322,6 +383,7 @@ class Encoder:
         self.terminal = False
         self.configuration_revision = 0
         self.last_output_source = None
+        self.sample = None
 
     def reconfigure(self, config, revision):
         """Atomically change output settings without flushing source pictures."""
@@ -394,7 +456,17 @@ class Encoder:
                 self.config["height"],
                 source_sar=self.decoder.sample_aspect_ratio,
             )
-            packets.extend(self.encode(output, source))
+            source_key = frame.key_frame if self.sample is not None else False
+            encoded = self.encode(output, source)
+            if self.sample is not None:
+                try:
+                    keep = self.sample.observe(output, source, source_key, encoded)
+                except Exception:
+                    keep = False
+                if not keep:
+                    self.sample.channel.close()
+                    self.sample = None
+            packets.extend(encoded)
         return self.resolve(packets)
 
     def encode(self, output, source):
@@ -491,6 +563,10 @@ def main():
         raise ValueError
     config = decode_configuration(read_exact(size))
     worker = Encoder(config)
+    endpoint = os.environ.pop("HALO_VIDEO_COMPARISON", None)
+    if endpoint:
+        with contextlib.suppress(Exception):
+            worker.sample = QualitySample(endpoint)
     write(b"S")
     while True:
         try:

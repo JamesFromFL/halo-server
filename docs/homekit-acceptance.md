@@ -123,6 +123,33 @@ Where practical, repeat a live view across a real day/night IR
 transition and a source reconnect. Record changed source format, buffering, stalls
 and recovery; do not infer actual Ring epoch behavior from synthetic media tests.
 
+### Optional live picture comparison
+
+With the camera owner's permission, run the following from a matching
+checkout under the local Halo service account, then open the camera in Home.
+
+```sh
+.venv/bin/python tools/measure_live_quality.py --model "Doorbell Pro 2"
+```
+
+The model must identify exactly one camera. This waits up to ten minutes
+for the next transcoded live session without opening the camera. The local
+listener accepts one encoder connection, removes its socket, and receives
+at most 1,800 numeric rows over 60 seconds. Copy mode has no encoder to
+measure. Without the listener the comparison stays off.
+
+The worker decodes its own output and compares it in memory with the
+matching scaled input. It adds CPU work during the test. The listener
+receives no image or audio data. Each row includes relative 90 kHz time,
+dimensions, input and output keyframe flags, encoded bytes, measurement
+time in microseconds and sampled luma PSNR in hundredths of a decibel.
+The other fields are hundredths of a luma level. Detail measures neighboring
+pixel contrast. Block contrast measures excess contrast across an eight-pixel
+grid. Change measures the difference from the previous detail reading.
+Compare dips around source and output keyframes separately. Scaling may
+shift the original block grid, and these statistics cannot show how the
+controller displayed the video.
+
 ## Microphone and talkback
 
 For a camera with the corresponding saved graph/capability, test camera-to-Home sound

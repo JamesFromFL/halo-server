@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import math
+import os
+import stat
 import struct
 import threading
 from collections import OrderedDict
@@ -49,6 +52,31 @@ class VideoTransformError(H264Error):
     """The managed output cannot safely finish or retire its current operation."""
 
 
+def comparison_endpoint(directory: Path, camera_id: str) -> Path:
+    """One local listener per camera. Keep device identifiers out of child arguments."""
+    tag = hashlib.sha256(camera_id.encode()).hexdigest()[:24]
+    return directory / f"quality-{tag}.sock"
+
+
+def requested_comparison(camera_id: str) -> Path | None:
+    """Only a listening owner can opt in. Diagnostics must never block live startup."""
+    from halo_server.paths import ServerPaths
+
+    with contextlib.suppress(Exception):
+        directory = ServerPaths.from_environment().runtime_directory
+        path = comparison_endpoint(directory, camera_id)
+        endpoint = path.lstat()
+        parent = directory.lstat()
+        if (
+            stat.S_ISSOCK(endpoint.st_mode)
+            and stat.S_ISDIR(parent.st_mode)
+            and endpoint.st_uid == parent.st_uid == os.getuid()
+            and (endpoint.st_mode | parent.st_mode) & 0o077 == 0
+        ):
+            return path
+    return None
+
+
 @dataclass(frozen=True)
 class OutputAccessUnit:
     payload: bytes
@@ -74,6 +102,7 @@ class VideoWorker:
 
     def __init__(self, configuration: VideoConfiguration):
         self.configuration = configuration
+        self.comparison: Path | None = None
         self._process = None
         self._spawn: asyncio.Task | None = None
         self._reserved = False
@@ -112,6 +141,8 @@ class VideoWorker:
             if self._process is not None:
                 return
             environment = worker_environment()
+            if self.comparison is not None:
+                environment["HALO_VIDEO_COMPARISON"] = str(self.comparison)
             command = python_worker_command(Path(__file__).with_name("transcode_worker.py"))
             inherited = inherited_guard_fds()
             with _COUNT_LOCK:
@@ -328,6 +359,7 @@ class VideoWorker:
 class AccessUnitAdapter:
     def __init__(self, configuration: VideoConfiguration):
         self.configuration = configuration
+        self.comparison: Path | None = None
         self._worker: VideoWorker | None = None
         self._closed = False
         self._operation = asyncio.Lock()
@@ -624,6 +656,8 @@ class AccessUnitAdapter:
             self._current()
             if self._worker is None:
                 self._worker = VideoWorker(self.configuration)
+                if self.comparison is not None:
+                    self._worker.comparison, self.comparison = self.comparison, None
                 self._decoder_generation += 1
             if not self._source.progressive:
                 raise VideoTransformError("Interlaced source video is not qualified")

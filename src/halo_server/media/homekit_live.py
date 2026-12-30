@@ -893,7 +893,7 @@ class HomeKitLiveManager:
             raise
 
     async def _start(self, session):
-        from halo_server.media.transcode import AccessUnitAdapter
+        from halo_server.media.transcode import AccessUnitAdapter, requested_comparison
 
         try:
             self._current(session)
@@ -920,6 +920,10 @@ class HomeKitLiveManager:
             # Retain Home's selection in session.config for idempotency and
             # diagnostics. The encoded SPS is reported separately.
             session.adapter = factory(_encoder_configuration(session.handle, session.config))
+            if self._adapter_factory is None:
+                endpoint = requested_comparison(session.scope.camera_id)
+                if endpoint is not None:
+                    session.adapter.comparison = endpoint
             session.timeline = LiveTimeline(
                 audio_rate=session.audio_config.sample_rate if session.audio_config else None,
                 video_origin=session.output_base,
