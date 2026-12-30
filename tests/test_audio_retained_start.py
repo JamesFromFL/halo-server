@@ -114,6 +114,37 @@ def test_reordered_receipt_expiration_removes_old_interior_without_refresh():
 
 
 @pytest.mark.asyncio
+async def test_contiguous_startup_burst_resumes_pacing_after_retained_anchor_expires(monkeypatch):
+    context = setup(monkeypatch, cold=0)
+    track = context.track
+    track._view_started_at = 100
+    context.now[0] = 100.24
+    try:
+        await track._audio_batch(retained_batch())
+        await drain(track)
+        # Simulate 60 ms source packets arriving every 10 ms on a quick reopen.
+        # After the burst, contiguous PTS keep the original nominal schedule
+        # beyond every receipt's deadline even as fresh packets arrive.
+        for i in range(61):
+            receipt = 100.24 + min(i, 20) * 0.01 + max(i - 20, 0) * 0.06
+            context.now[0] = max(context.now[0], receipt)
+            packet = source(i + 4, receipt)
+            await track._audio_batch(NS(packets=(packet,), capture_epoch=1, resynchronized=False))
+            await drain(track)
+
+        counts = track.diagnostics()["metrics"]["counters"]
+        assert counts["output_budget_rejected_packets"] == 0
+        assert counts["output_sent_packets"] == 65 * 3
+        assert counts["output_stale_samples"] == counts["source_stale_discarded_samples"] == 0
+        times = [at for at, _ in context.sent]
+        assert max(b - a for a, b in zip(times, times[1:], strict=False)) <= 0.08
+        rtp = [struct.unpack("!I", data[4:8])[0] for _, data in context.sent]
+        assert [(ts - rtp[0]) % 2**32 for ts in rtp] == [i * 480 for i in range(65 * 3)]
+    finally:
+        await track.close()
+
+
+@pytest.mark.asyncio
 async def test_output_discontinuity_reanchors_without_permanent_budget_mute(monkeypatch):
     context = setup(monkeypatch, cold=0)
     track = context.track

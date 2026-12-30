@@ -413,9 +413,7 @@ class AudioTrack:
         self._live_edge_pending = True
         self._submitted_any = False
         self._view_started_at = self._clock()
-        self._retained_start = False
-        self._retained_anchor = None
-        self._retained_expected_pts = None
+        self._clear_retained_start()
         self._outputs = deque()
         self._output_bytes = 0
         self._output_ready = asyncio.Event()
@@ -692,6 +690,9 @@ class AudioTrack:
         self._input_spans.clear()
         self._input_end = None
         self._live_edge_pending = True
+        self._clear_retained_start()
+
+    def _clear_retained_start(self):
         self._retained_start = False
         self._retained_anchor = None
         self._retained_expected_pts = None
@@ -795,9 +796,7 @@ class AudioTrack:
             self._audio_allowed_after = float("inf")
             self._delivery_generation += 1
             self._discard_outputs("output_send_fenced")
-            self._retained_start = False
-            self._retained_anchor = None
-            self._retained_expected_pts = None
+            self._clear_retained_start()
             self._metric("count", "permission_pauses")
 
     async def _ready_audio(self):
@@ -887,9 +886,7 @@ class AudioTrack:
                 if retained_start:
                     self._retained_start = True
             if self._live_edge_pending and packets and not retained_start:
-                self._retained_start = False
-                self._retained_anchor = None
-                self._retained_expected_pts = None
+                self._clear_retained_start()
                 self._trace("count", "live_edge_skipped", len(packets) - 1)
                 category = (
                     "source_recovery_skipped" if self._submitted_any else "source_initial_skipped"
@@ -1169,6 +1166,14 @@ class AudioTrack:
                 self._retained_expected_pts = output.timestamp + output.duration
                 origin_pts, origin_at = self._retained_anchor
                 nominal_at = origin_at + (output.timestamp - origin_pts) / 48000
+                if nominal_at + CATCHUP_AGE >= received_at + MAX_AUDIO_AGE:
+                    # A burst can advance contiguous PTS faster than receipts.
+                    # Leave a catchup window before this schedule pushes even
+                    # fresh packets past their deadlines. Keep the original
+                    # receipts, RTP clock and pacing credit.
+                    self._clear_retained_start()
+                    nominal_at = now
+            if self._retained_start:
                 # The initial source prefetch is intentional and already
                 # incurred. Do not consume it merely because packets are old
                 # or queued; recover only lateness against this same clock.
