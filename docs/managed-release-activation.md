@@ -40,13 +40,20 @@ prefix. Selection writes use atomic replace, file fsync, directory fsync and
 revision CAS. An uncertain write reports uncertainty; it never claims the old
 selector survived. A canceled caller waits for the owned operation to settle.
 
-After the gate is released, health checks require the exact selected release
+After the gate is released, daemon health checks require the exact selected release
 identity and local mode/resource/adapter readiness. Ring login, cloud reachability,
 camera availability, recording warm demand and Home hub connectivity are not
 upgrade health checks. A local failure may restore previous code only after it
 is verified against the latest reader floor. A newer incompatible state reader
 leaves the service stopped instead of launching old code. Mutable files are
 never rolled back.
+
+After safe retirement, a companion startup or readiness failure is reported
+separately as `web_warning`. Check the certificate for `certificate_expired`
+or `certificate_unavailable`, and the saved LAN address for `address_unavailable`.
+For `web_start_failed` or `web_health_failed`, check the web unit and its logs.
+These warnings preserve a healthy daemon on activation and on rollback.
+The pre-switch checks still require safe managed units and a drained console.
 
 ### Recovering an interrupted activation
 

@@ -7,8 +7,11 @@ Neither this controller nor the web companion releases a live process lease.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
 import os
 import re
+import socket
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import UUID
@@ -281,6 +284,30 @@ def web_release_healthy(status, reference):
     )
 
 
+def _console_problem(paths):
+    """Diagnose a startup failure without exposing settings or listening on any port."""
+    from halo_server.web.settings import SettingsStore, certificate_check
+
+    check = certificate_check(paths)
+    if check is None:
+        return None
+    if check["code"] == "expired":
+        return "certificate_expired"
+    if check["status"] == "fail":
+        return "certificate_unavailable"
+    # A stale LAN address is independent of the release. Probe the configured
+    # literal on a temporary port to avoid conflicting with a live companion.
+    host = SettingsStore(paths).load().host
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind((host, 0))
+        except OSError as error:
+            if error.errno == errno.EADDRNOTAVAIL:
+                return "address_unavailable"
+    return None
+
+
 class ManagedServicesController:
     """Restore active separately from enabled, including an unsupported web rollback."""
 
@@ -309,6 +336,7 @@ class ManagedServicesController:
         self.original = self.desired = None
         self.target_web = False
         self.stop_attempted = False
+        self.web_warning: str | None = None
 
     async def _inspect(self, unit):
         return await inspect_unit(
@@ -415,6 +443,9 @@ class ManagedServicesController:
         daemon = desired[UNIT_NAME]
         if first_install or daemon.failed or daemon.enabled:
             desired[UNIT_NAME] = replace(daemon, active=True)
+        web = desired[WEB_UNIT_NAME]
+        if web.failed:
+            desired[WEB_UNIT_NAME] = replace(web, active=True)
         self.original, self.desired = original, desired
         self._intent = ServiceIntent(
             version=2 if rollback_from is not None else 1,
@@ -524,66 +555,85 @@ class ManagedServicesController:
             await asyncio.sleep(min(0.25, max(0, deadline - asyncio.get_running_loop().time())))
         return False
 
-    async def start(self, reference):
-        if not isinstance(reference, ReleaseReference) or self.desired is None:
-            raise ActivationError("Managed start has no recorded intent", code="bad_parameters")
-        await self._phase("starting")
-        for unit in (UNIT_NAME, WEB_UNIT_NAME):
-            if unit == WEB_UNIT_NAME and not self.target_web:
-                continue
-            state = await self._inspect(unit)
-            target = self.desired[unit]
-            if not state.exists and (target.active or target.enabled):
-                raise ActivationError(
-                    "Managed unit must be restored explicitly", code="unit_missing"
-                )
-            if state.exists and state.enabled != target.enabled:
-                await self.command(unit, "enable" if target.enabled else "disable")
-        desired = self.desired[WEB_UNIT_NAME]
-        if self.target_web:
-            saved = await owned_thread(self.startup.load)
-            if saved.suppressed:
-                await owned_thread(self.startup.update, lambda row: replace(row, suppressed=False))
-        if self.daemon_wanted:
-            original = self.original[UNIT_NAME]
+    async def _start_unit(self, unit):
+        state = await self._inspect(unit)
+        target = self.desired[unit]
+        if not state.exists and (target.active or target.enabled):
+            raise ActivationError("Managed unit must be restored explicitly", code="unit_missing")
+        if state.exists and state.enabled != target.enabled:
+            await self.command(unit, "enable" if target.enabled else "disable")
+        if target.active:
+            original = self.original[unit]
             if original.exists and not original.active:
                 # A crash loop may have exhausted systemd's start limit. Even a
                 # previously failed unit can look inactive on a repair retry.
-                await self.command(UNIT_NAME, "reset-failed")
-            await self.command(UNIT_NAME, "start")
-            if not await self._poll(self.client, reference, local_release_healthy):
-                raise ActivationError("Daemon local health failed", code="local_health_failed")
-        if self.target_web and desired.active:
-            await self.command(WEB_UNIT_NAME, "start")
+                await self.command(unit, "reset-failed")
+            await self.command(unit, "start")
+
+    async def _warn_console(self, fallback):
+        # A failed diagnostic must never decide daemon recovery. Return only
+        # bounded reason codes, never exception strings, addresses or paths.
+        self.web_warning = fallback
+        if self.target_web and self.desired[WEB_UNIT_NAME].active:
+            with contextlib.suppress(Exception):
+                self.web_warning = await owned_thread(_console_problem, self.paths) or fallback
+
+    async def start(self, reference):
+        if not isinstance(reference, ReleaseReference) or self.original is None:
+            raise ActivationError("Managed start has no recorded intent", code="bad_parameters")
+        self.web_warning = None
+        await self._phase("starting")
+        await self._start_unit(UNIT_NAME)
+        if self.daemon_wanted and not await self._poll(
+            self.client, reference, local_release_healthy
+        ):
+            raise ActivationError("Daemon local health failed", code="local_health_failed")
+        if self.target_web:
+            try:
+                await self._start_unit(WEB_UNIT_NAME)
+            except Exception:
+                await self._warn_console("web_start_failed")
+
+    async def _unit_healthy(self, unit, reference):
+        current = await self._inspect(unit)
+        target = self.desired[unit]
+        supported = unit == UNIT_NAME or self.target_web
+        if (current.active, current.enabled) != (
+            supported and target.active,
+            supported and target.enabled,
+        ):
+            return False
+        client = self.client if unit == UNIT_NAME else self.web_client
+        if current.active:
+            predicate = local_release_healthy if unit == UNIT_NAME else web_release_healthy
+            if not await self._poll(client, reference, predicate):
+                return False
+        else:
+            try:
+                await verify_stopped(client, None)
+            except ActivationError:
+                return False
+        # A health reply from an invocation which exited during the poll is stale.
+        return await self._inspect(unit) == current
 
     async def healthy(self, reference):
         if self.desired is None:
             return False
         await self._phase("checking")
-        for client, wanted, predicate in (
-            (self.client, self.desired[UNIT_NAME].active, local_release_healthy),
-            (
-                self.web_client,
-                self.target_web and self.desired[WEB_UNIT_NAME].active,
-                web_release_healthy,
-            ),
-        ):
-            if wanted:
-                if not await self._poll(client, reference, predicate):
-                    return False
-            else:
-                try:
-                    await verify_stopped(client, None)
-                except ActivationError:
-                    return False
-        # The other unit may have exited during an extended health poll.
-        for unit, target in self.desired.items():
-            current = await self._inspect(unit)
-            supported = unit != WEB_UNIT_NAME or self.target_web
-            if (current.active, current.enabled) != (
-                supported and target.active,
-                supported and target.enabled,
-            ):
-                return False
+        if self.web_warning is None:
+            try:
+                if not await self._unit_healthy(WEB_UNIT_NAME, reference):
+                    await self._warn_console("web_health_failed")
+                elif self.target_web:
+                    saved = await owned_thread(self.startup.load)
+                    if saved.suppressed:
+                        await owned_thread(
+                            self.startup.update, lambda row: replace(row, suppressed=False)
+                        )
+            except Exception:
+                await self._warn_console("web_health_failed")
+        # Recheck daemon ownership and readiness after even a long console poll.
+        if not await self._unit_healthy(UNIT_NAME, reference):
+            return False
         await self._finish()
         return True

@@ -407,7 +407,11 @@ async def test_failed_health_retains_intent_until_successful_rollback(units):
     poll = op.service._poll
 
     async def unhealthy(client, reference, predicate):
-        if reference == B and client is op.service.web_client:
+        if (
+            reference == B
+            and client is op.service.client
+            and op.service.intent.load().phase == "checking"
+        ):
             assert op.service.intent.load().phase == "checking"
             return False
         return await poll(client, reference, predicate)

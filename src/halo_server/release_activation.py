@@ -327,6 +327,7 @@ class ActivationResult:
     selection: ReleaseSelection
     policy: ReleasePolicy
     code: str = "ok"
+    web_warning: str | None = None
 
     def as_dict(self):
         return {
@@ -335,6 +336,7 @@ class ActivationResult:
             "selection": self.selection.as_dict(),
             "policy": self.policy.as_dict(),
             "mutable_state_restored": False,
+            **({"web_warning": self.web_warning} if self.web_warning else {}),
         }
 
 
@@ -622,10 +624,19 @@ class ReleaseActivator:
                     await self.service.stop()
                     gate = self.guard()
                     return ActivationResult("stopped", selected, policy, "rollback_health_failed")
-                return ActivationResult("rolled_back", selected, policy, "local_health_failed")
+                return ActivationResult(
+                    "rolled_back",
+                    selected,
+                    policy,
+                    "local_health_failed",
+                    web_warning=getattr(self.service, "web_warning", None),
+                )
+            warning = getattr(self.service, "web_warning", None)
             if not getattr(self.service, "daemon_wanted", True):
-                return ActivationResult("selected_not_running", selected, policy, "daemon_inactive")
-            return ActivationResult("active", selected, policy)
+                return ActivationResult(
+                    "selected_not_running", selected, policy, "daemon_inactive", web_warning=warning
+                )
+            return ActivationResult("active", selected, policy, web_warning=warning)
         finally:
             if gate is not None:
                 gate.close()
