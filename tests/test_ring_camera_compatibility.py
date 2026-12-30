@@ -235,7 +235,7 @@ def test_observed_mini_v3_is_an_explicit_halo_override_not_a_pinned_sdk_kind():
     assert supports_ring_camera_snapshot(camera) is True
     assert supports_ring_camera_intercom(camera) is True
     assert summary is not None
-    assert summary.model == "Unknown Stickup Cam"
+    assert summary.model == "Indoor Cam Plus"
     assert summary.battery_percent is None
     assert camera.has_capability("siren") is False
     assert summary.has_light is False

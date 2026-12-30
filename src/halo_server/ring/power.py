@@ -8,6 +8,9 @@ MAINS_ONLY_KINDS = frozenset(
         "floodlight_v2",
         "floodlight_pro",
         "cocoa_floodlight",
+        # Outdoor Cam 4K Pro uses hardwired, plug-in or PoE+ power.
+        # https://ring.com/support/products/cameras/outdoor-cam-4k-pro
+        "cocoa_camera_v3",
         "stickup_cam_mini",
         "stickup_cam_mini_v2",
         "stickup_cam_mini_ptz_v1",

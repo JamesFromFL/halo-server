@@ -19,11 +19,10 @@ MAX_DEVICE_NAME_UNITS = 256
 MAX_DEVICE_KIND_UNITS = 128
 MAX_DEVICE_MODEL_UNITS = 128
 SDK_MODEL_FALLBACKS = {
-    "stickup_cam_mini_v3": "Unknown Stickup Cam",
+    "stickup_cam_mini_v3": "Indoor Cam Plus",
     "cocoa_camera_v3": "Outdoor Cam Pro",
 }
-# The observed mini_v3 is Halo's 2K Indoor Cam Plus media override; Ring's
-# public product contract includes a siren, but its internal-kind map is private.
+# Match the 0.11.2 kind tables while retaining the pinned 0.9.14 SDK.
 INFERRED_KIND_CAPABILITY_FALLBACKS = {
     "stickup_cam_mini_v3": frozenset({"siren"}),
     # ring-doorbell 0.11.2 OUTDOOR_CAM_PRO_KINDS. The 0.9.14 SDK lacks this entry.

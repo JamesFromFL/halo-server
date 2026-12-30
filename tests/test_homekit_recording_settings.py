@@ -127,6 +127,11 @@ def test_recording_cas_has_one_durable_winner_and_corrupt_state_never_grants_opt
         store.load()
 
 
+def test_outdoor_cam_pro_has_only_externally_powered_variants():
+    assert "cocoa_camera_v3" in MAINS_ONLY_KINDS
+    assert "cocoa_camera" not in MAINS_ONLY_KINDS
+
+
 @pytest.mark.parametrize("kind", sorted(MAINS_ONLY_KINDS))
 def test_reviewed_mains_hardware_is_informational_power_evidence(kind):
     camera = inventory().cameras[0]

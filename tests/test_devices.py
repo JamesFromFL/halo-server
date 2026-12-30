@@ -142,7 +142,7 @@ def test_device_summary_uses_quiet_fallback_for_sdk_unknown_model():
     summary = summarize_device(NewCamera())
 
     assert summary.kind == "stickup_cam_mini_v3"
-    assert summary.model == "Unknown Stickup Cam"
+    assert summary.model == "Indoor Cam Plus"
     assert model_accesses == []
 
 
