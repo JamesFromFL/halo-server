@@ -32,6 +32,7 @@ _DIAGNOSTIC_SCOPE_ONLY = object()
 
 @dataclass
 class _LiveMediaConsumer(BufferedMediaConsumer):
+    observe_live: Callable | None = None
     offline_silence_callback: Callable[[], float | None] | None = None
 
 
@@ -378,6 +379,7 @@ class ServiceHomeKitBackend:
                 session, "video_configuration_snapshot", None
             )
         else:
+            consumer.observe_live = getattr(session, "observe_live", None)
             consumer.offline_silence_callback = lambda: self._offline_video_silence(scope, session)
         return consumer
 

@@ -21,6 +21,7 @@ from halo_server.homekit.models import HomeKitOperationError, MediaScope
 from halo_server.media.buffer import MediaStreamKind
 from halo_server.media.h264 import H264Error, SpsInfo, parse_sps, pps_sequence_id
 from halo_server.media.homekit_audio import AudioEndpointRequest, AudioTrack, PreparedAudio
+from halo_server.media.live_pauses import LivePauses
 from halo_server.media.live_timeline import LiveTimeline
 from halo_server.media.manager import settle_owned
 from halo_server.media.rtp import (
@@ -399,6 +400,8 @@ class _Session:
     codec_rate: CodecRateMonitor = field(default_factory=CodecRateMonitor)
     diagnostic_source_pts: int | None = None
     diagnostic_source_receipt: float | None = None
+    pauses: LivePauses | None = None
+    detach_pauses: Callable | None = None
     diagnostic_sent_at: float | None = None
     playout_delay: float = 0.0
     diagnostic_playout_us: int = 0
@@ -604,6 +607,7 @@ class HomeKitLiveManager:
             "source_age_ms": _trace_age(now, session.last_source),
             "feedback_age_ms": _trace_age(now, session.last_feedback),
             "video_format": video_format,
+            "pauses": session.pauses.snapshot() if session.pauses is not None else None,
             "last_reconfiguration": copy.copy(session.last_reconfiguration),
             "actual_source_format": _format_diagnostics(session.adapter, "source_format"),
             "actual_output_format": _format_diagnostics(session.adapter, "output_format"),
@@ -711,6 +715,10 @@ class HomeKitLiveManager:
         if session.trace_terminal:
             return
         session.trace_terminal = True
+        if session.detach_pauses is not None:
+            with contextlib.suppress(Exception):
+                session.detach_pauses()
+            session.detach_pauses = None
         if session.diagnostic_trace is not None:
             _diagnostic(session, "stream_end")
             with contextlib.suppress(BaseException):
@@ -755,7 +763,8 @@ class HomeKitLiveManager:
                 "HomeKit live terminal stage=%s reason=%s error_class=%s error_code=%s "
                 "errno=%s state=%s mode=%s first_frame=%s video_packets=%d video_octets=%d "
                 "audio_packets=%d audio_octets=%d elapsed_ms=%s "
-                "source_age_ms=%s feedback_age_ms=%s trace_id=%s",
+                "source_age_ms=%s feedback_age_ms=%s source_video_gaps=%s source_audio_gaps=%s "
+                "quality_requests=%s trace_id=%s",
                 _trace_label(stage, _TRACE_STAGES),
                 _trace_label(reason, _TRACE_REASONS),
                 error_class,
@@ -773,6 +782,7 @@ class HomeKitLiveManager:
                 _trace_age(now, session.prepared_at),
                 _trace_age(now, session.last_source),
                 _trace_age(now, session.last_feedback),
+                *(session.pauses.totals() if session.pauses is not None else (None, None, None)),
                 session.trace_id,
             )
         except Exception:
@@ -1075,6 +1085,11 @@ class HomeKitLiveManager:
                 )
             session.last_source = session.last_feedback = session.last_renewal = self._clock()
             session.active_started_at = session.last_source
+            with contextlib.suppress(Exception):
+                session.pauses = LivePauses(session.active_started_at)
+                observe = getattr(session.handle, "observe_live", None)
+                if observe is not None:
+                    session.detach_pauses = observe(session.pauses)
             session.state = "active"
             session.sender = asyncio.create_task(
                 self._send_video(session), name="homekit-video-send"
@@ -1111,6 +1126,9 @@ class HomeKitLiveManager:
         session.reconfiguration_revision += 1
         revision = session.reconfiguration_revision
         requested_ms = self._reconfiguration_ms(session)
+        with contextlib.suppress(Exception):
+            if session.pauses is not None:
+                session.pauses.request(self._clock(), revision, session.config, config)
         at_request = session.last_reconfiguration
         _diagnostic(
             session,
@@ -1944,6 +1962,8 @@ class HomeKitLiveManager:
                 session.metrics.observe(
                     "sent_frame_gap", first_sent_at - session.diagnostic_sent_at
                 )
+            if session.pauses is not None:
+                session.pauses.sent(first_sent_at, session.diagnostic_sent_at, idr)
             session.diagnostic_sent_at = first_sent_at
             session.diagnostic_playout_us = round(session.playout_delay * 1_000_000)
             session.diagnostic_peak_playout_us = max(

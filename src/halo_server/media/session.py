@@ -173,6 +173,7 @@ class CameraMediaSession:
         self._diagnostic_clock = time.monotonic
         self._diagnostic_lock = threading.Lock()
         self._diagnostic_revision = object()
+        self._live_observers = set()
         self._ingress_local = threading.local()
         self._last_ingress = {}
         self._last_pts = {}
@@ -273,7 +274,36 @@ class CameraMediaSession:
             if started is not None and acquired is not None:
                 self._metric("observe", name, max(0, acquired - started))
 
-    def _encoded_ingress(self, generation, kind, timestamp, entered):
+    def observe_live(self, observer):
+        """Subscribe only for the active part of a HomeKit view."""
+        with self._diagnostic_lock:
+            observer.stream_info(self._ring_stream_info)
+            if self._video_sps is not None:
+                # A second consumer may join partway through a stable format.
+                with suppress(Exception):
+                    from halo_server.media.h264 import parse_sps
+
+                    info = parse_sps(self._video_sps)
+                    observer.size(self._clock(), info.width, info.height)
+            self._live_observers.add(observer)
+
+        def remove():
+            with self._diagnostic_lock:
+                self._live_observers.discard(observer)
+
+        return remove
+
+    def _audio_gap(self, generation, previous, now):
+        with self._diagnostic_lock:
+            if (
+                generation == self._runner_generation
+                and self._stop is not None
+                and not self._stop.is_set()
+            ):
+                for view in self._live_observers:
+                    view.audio_gap(previous, now)
+
+    def _encoded_ingress(self, generation, kind, timestamp, entered, span=None):
         if (
             generation != self._runner_generation
             or kind not in {"audio", "video"}
@@ -286,7 +316,7 @@ class CameraMediaSession:
         with self._diagnostic_lock:
             if generation != self._runner_generation or self._stop is None or self._stop.is_set():
                 return None
-            token = (generation, kind, timestamp, entered, self._diagnostic_revision)
+            token = (generation, kind, timestamp, entered, self._diagnostic_revision, span)
             previous = self._last_ingress.get(kind)
             self._last_ingress[kind] = entered
         self._ingress_local.entry = token
@@ -325,6 +355,15 @@ class CameraMediaSession:
         with self._diagnostic_lock:
             previous = self._last_pts.get(kind)
             self._last_pts[kind] = packet.capture_epoch, packet.rtp_timestamp
+            if (
+                kind == "video"
+                and self._live_observers
+                and (1 in packet.h264_nal_types or 5 in packet.h264_nal_types)
+            ):
+                span = self._ingress_local.entry[5] if entered is not None else None
+                when = entered if entered is not None else packet.received_at
+                for view in self._live_observers:
+                    view.picture(when, 5 in packet.h264_nal_types, len(packet.payload), span)
         if previous is not None and previous[0] == packet.capture_epoch:
             delta = packet.rtp_timestamp - previous[1]
             if delta > 0:
@@ -386,6 +425,8 @@ class CameraMediaSession:
             self._receiver_statistics = safe
             self._receiver_pipeline = pipeline
             self._ring_stream_info = stream_info
+            for view in self._live_observers:
+                view.stream_info(stream_info)
             self._codec_negotiation = codec_negotiation
             self._video_assembly = video_assembly
             self._receiver_statistics_at = self._diagnostic_time()
@@ -510,6 +551,9 @@ class CameraMediaSession:
         with self._diagnostic_lock:
             # One opaque revision slot: no counter growth, wrap or ABA reuse.
             self._diagnostic_revision = object()
+            for view in self._live_observers:
+                with suppress(Exception):
+                    view.reset()
             self._last_ingress.clear()
             self._last_pts.clear()
             self._receiver_statistics = self._receiver_statistics_at = None
@@ -1045,9 +1089,10 @@ class CameraMediaSession:
             "on_source_clock": lambda observation: self._source_clock(
                 action.generation, observation
             ),
-            "on_encoded_ingress": lambda kind, timestamp, entered: self._encoded_ingress(
-                action.generation, kind, timestamp, entered
+            "on_encoded_ingress": lambda kind, timestamp, entered, span=None: self._encoded_ingress(
+                action.generation, kind, timestamp, entered, span
             ),
+            "on_audio_gap": lambda previous, now: self._audio_gap(action.generation, previous, now),
             "on_receiver_stats": lambda snapshot, lag, duration: self._receiver_stats(
                 action.generation, snapshot, lag, duration
             ),
@@ -1280,6 +1325,15 @@ class CameraMediaSession:
             self._video_pps = bytes(pps)
             changed = True
         if changed:
+            if sps is not None:
+                with suppress(Exception):
+                    from halo_server.media.h264 import parse_sps
+
+                    with self._diagnostic_lock:
+                        if self._live_observers:
+                            info = parse_sps(sps)
+                            for view in self._live_observers:
+                                view.size(received_at, info.width, info.height)
             self._video_configuration_epoch += 1
             self._video_configuration_floor = received_at
             self._recording_seen_idr = False

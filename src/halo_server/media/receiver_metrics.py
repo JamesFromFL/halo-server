@@ -16,6 +16,7 @@ from halo_server.media.diagnostic_ingress import (
     install_audio_jitter_trace,
     trace_rtp,
 )
+from halo_server.media.live_pauses import AUDIO_GAP_US
 from halo_server.media.send_clock import SendClock
 from halo_server.media.telemetry import StreamMetrics
 from halo_server.sdk_contracts import accepts
@@ -39,7 +40,13 @@ def _safe(callback, *args):
 
 class ReceiverPipeline:
     def __init__(
-        self, audio_receiver, video_receiver, *, clock=time.monotonic, diagnostic_trace=None
+        self,
+        audio_receiver,
+        video_receiver,
+        *,
+        clock=time.monotonic,
+        diagnostic_trace=None,
+        on_audio_gap=None,
     ):
         self.metrics = StreamMetrics(
             counters=("audio_rtp", "video_rtp", "audio_frames", "video_frames"),
@@ -54,6 +61,7 @@ class ReceiverPipeline:
             ),
         )
         self._clock = clock
+        self._on_audio_gap = on_audio_gap
         self._started = clock()
         self._lock = threading.Lock()
         self._fenced = False
@@ -102,6 +110,12 @@ class ReceiverPipeline:
             item[1][name] = min(_LIMIT, item[1][name] + 1)
             previous = self._previous.get(name)
             self._previous[name] = now
+        if (
+            name == "audio_rtp"
+            and self._on_audio_gap is not None
+            and (previous is None or round((now - previous) * 1_000_000) >= AUDIO_GAP_US)
+        ):
+            _safe(self._on_audio_gap, previous, now)
         self._metric("count", name)
         if previous is not None:
             self._metric(

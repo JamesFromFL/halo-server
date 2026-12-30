@@ -930,6 +930,12 @@ class NativeLiveHandle:
         resource = self._claim.resource
         return self._controller._valid(self._claim) and bool(resource.is_current())
 
+    def observe_live(self, observer):
+        attach = getattr(self._claim.resource, "observe_live", None)
+        if not self._recording and attach is not None and self.is_current():
+            return attach(observer)
+        return None
+
     def offline_video_silence(self) -> float | None:
         probe = getattr(self._claim.resource, "offline_silence_callback", None)
         if not self._recording and probe is not None and self.is_current():

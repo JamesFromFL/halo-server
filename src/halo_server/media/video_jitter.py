@@ -124,6 +124,7 @@ class H264JitterBuffer:
         self._gap_since = None
         self.clock = clock
         self._packets = {}
+        self.last_packet_span = None
         self._bytes = 0
         self._high = None
         self._next = None
@@ -184,9 +185,17 @@ class H264JitterBuffer:
 
     def _remove(self, end):
         self._gap_since = None
+        first = last = None
         for sequence in [s for s in self._packets if s <= end]:
-            _, _, size = self._packets.pop(sequence)
+            _, when, size = self._packets.pop(sequence)
             self._bytes -= size
+            if first is None or when < first:
+                first = when
+            if last is None or when > last:
+                last = when
+        # Consumed synchronously only for the AU returned by this add(). RTP
+        # order need not be arrival order, and a marker may be missing.
+        self.last_packet_span = last - first if first is not None else None
         self._retired = end if self._retired is None else max(end, self._retired)
         self._next = end + 1
 
@@ -391,6 +400,10 @@ class VideoJitterBuffer:
     @property
     def capacity(self):
         return self._capacity
+
+    @property
+    def last_packet_span(self):
+        return self._h264.last_packet_span if self._kind == "video/h264" else None
 
     def add(self, packet):
         codec = self._codecs.get(packet.payload_type)

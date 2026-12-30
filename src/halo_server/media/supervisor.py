@@ -94,6 +94,7 @@ async def supervise_receiver(
             "on_keyframe_requester",
             "on_encoded_ingress",
             "on_receiver_stats",
+            "on_audio_gap",
             "on_decoded_audio",
         ):
             if callback_name in attempt_kwargs:

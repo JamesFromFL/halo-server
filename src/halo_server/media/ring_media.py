@@ -78,7 +78,17 @@ def _encoded_source_callback(
             except BaseException:
                 entered = None
             if type(entered) in {int, float} and math.isfinite(entered) and entered >= 0:
-                cleanup = _diagnostic_notify(on_ingress, kind, timestamp, entered)
+                span = None
+                if kind == "video":
+                    with contextlib.suppress(Exception):
+                        span = getattr(
+                            getattr(receiver, rtc.JITTER, None), "last_packet_span", None
+                        )
+                cleanup = (
+                    _diagnostic_notify(on_ingress, kind, timestamp, entered, span)
+                    if span is not None
+                    else _diagnostic_notify(on_ingress, kind, timestamp, entered)
+                )
             if observe is not None:
                 observe(timestamp)
             return callback(payload, timestamp, **frame_metadata)
@@ -1426,6 +1436,7 @@ class RingStreamReceiver:
         on_keyframe_requester: Callable | None = None,
         on_encoded_ingress: Callable | None = None,
         on_receiver_stats: Callable | None = None,
+        on_audio_gap: Callable | None = None,
         on_decoded_audio: Callable | None = None,
         decode_video: bool = True,
         decode_audio: bool = True,
@@ -1449,6 +1460,7 @@ class RingStreamReceiver:
         self._on_keyframe_requester = on_keyframe_requester
         self._on_encoded_ingress = on_encoded_ingress
         self._on_receiver_stats = on_receiver_stats
+        self._on_audio_gap = on_audio_gap
         self._on_decoded_audio = on_decoded_audio
         self._decode_video = decode_video
         self._decode_audio = decode_audio
@@ -1821,6 +1833,11 @@ class RingStreamReceiver:
                         audio_transceiver.receiver,
                         video_transceiver.receiver,
                         **(
+                            {"on_audio_gap": self._on_audio_gap}
+                            if self._on_audio_gap is not None
+                            else {}
+                        ),
+                        **(
                             {"diagnostic_trace": diagnostic_trace}
                             if diagnostic_trace is not None
                             else {}
@@ -1833,11 +1850,11 @@ class RingStreamReceiver:
                         raise EncodedFrameAdapterError("RTP observation contract changed") from exc
 
                 def source_callback(receiver, kind, callback):
-                    def ingress(kind, timestamp, entered):
+                    def ingress(kind, timestamp, entered, *span):
                         if pipeline is not None:
                             _diagnostic_notify(pipeline.frame, kind, entered)
                         return _diagnostic_notify(
-                            self._on_encoded_ingress, kind, timestamp, entered
+                            self._on_encoded_ingress, kind, timestamp, entered, *span
                         )
 
                     return _encoded_source_callback(
