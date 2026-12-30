@@ -7,6 +7,7 @@ requires an isolated subprocess to check the release's native dependencies.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -529,9 +530,85 @@ def read_protected_json(path: Path):
         raise ReleaseError("unsafe_selection") from error
 
 
+def _trial_owned(prefix):
+    """A crash or reboot drops the operator's trial lock. Never create it on read."""
+    directory = _open_directory(prefix)
+    try:
+        try:
+            descriptor = os.open(
+                "reader-trial.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
+        except FileNotFoundError:
+            return False
+        try:
+            info = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+                or info.st_size
+            ):
+                raise ReleaseError("unsafe_selection")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(directory)
+
+
+def resolve_reader_trial(prefix, selection, floor, state_directory):
+    """Resolve the two durable sides of a reader transition, without changing state."""
+    _keys(selection, {"version", "revision", "active", "previous", "legacy", "target_reader"})
+    target = _number(selection["target_reader"])
+    if type(selection["version"]) is not int or selection["version"] != 2 or target < 14:
+        raise ReleaseError("unsafe_selection")
+    _number(selection["revision"])
+    identities = set()
+    for role in ("active", "previous", "legacy"):
+        ref = selection[role]
+        _keys(ref, {"release_id", "manifest_sha256"})
+        identities.add(_hex(ref["release_id"]))
+        _hex(ref["manifest_sha256"])
+    if len(identities) != 3:
+        raise ReleaseError("unsafe_selection")
+    # Before the policy write, boot the original release. After it, only a
+    # live operator can try the candidate. An interrupted trial boots recovery.
+    active, previous = selection["legacy"], None
+    if floor >= target:
+        # The previous operator could have died after replacing the policy
+        # but before syncing its directory. Never let a writer get ahead of it.
+        try:
+            directory = _open_directory(state_directory)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as error:
+            raise ReleaseError("reader_floor_unconfirmed") from error
+        active, previous = selection["previous"], selection["active"]
+        if floor == target and _trial_owned(prefix):
+            active, previous = selection["active"], selection["previous"]
+    return {"version": 1, "revision": selection["revision"], "active": active, "previous": previous}
+
+
 def installed_selection(prefix: Path, state_directory: Path):
     """Read and validate the selected release references and the protected reader floor."""
     selection = read_protected_json(prefix / "selection.json")
+    policy = read_protected_json(state_directory / "release-policy.json")
+    _keys(policy, {"version", "revision", "minimum_reader"})
+    if type(policy["version"]) is not int or policy["version"] != 1:
+        raise ReleaseError()
+    _number(policy["revision"])
+    floor = _number(policy["minimum_reader"])
+    if floor < 14:
+        raise ReleaseError("invalid_reader_floor")
+    if isinstance(selection, dict) and selection.get("version") == 2:
+        selection = resolve_reader_trial(prefix, selection, floor, state_directory)
     _keys(selection, {"version", "revision", "active", "previous"})
     if type(selection["version"]) is not int or selection["version"] != 1:
         raise ReleaseError()
@@ -543,14 +620,6 @@ def installed_selection(prefix: Path, state_directory: Path):
             _hex(record["manifest_sha256"])
     if selection["active"] is None:
         raise ReleaseError("no_release")
-    policy = read_protected_json(state_directory / "release-policy.json")
-    _keys(policy, {"version", "revision", "minimum_reader"})
-    if type(policy["version"]) is not int or policy["version"] != 1:
-        raise ReleaseError()
-    _number(policy["revision"])
-    floor = _number(policy["minimum_reader"])
-    if floor < 14:
-        raise ReleaseError("invalid_reader_floor")
     return selection, policy
 
 

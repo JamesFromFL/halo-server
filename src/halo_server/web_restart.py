@@ -155,7 +155,7 @@ class ManagedDaemonRestart:
             config_directory or os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
         )
         self.store = _store(paths.state_directory)
-        self.selection = SelectionStore(self.prefix)
+        self.selection = SelectionStore(self.prefix, paths.state_directory)
         self.lock = asyncio.Lock()
         self.tasks = {}
         self.expired = SeenIds()

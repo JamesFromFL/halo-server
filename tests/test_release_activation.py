@@ -27,6 +27,7 @@ from halo_server.tui.client import AdminClientError
 
 A = ReleaseReference("a" * 64, "1" * 64)
 B = ReleaseReference("b" * 64, "2" * 64)
+C = ReleaseReference("c" * 64, "3" * 64)
 
 
 class Service:
@@ -66,7 +67,7 @@ def setup(tmp_path, *, service=None, readers=None):
 
     def verify(root, digest, floor):
         assert root.parent == prefix / "releases"
-        reference = A if root.name == A.release_id else B
+        reference = next(r for r in (A, B, C) if root.name == r.release_id)
         assert digest == reference.manifest_sha256
         reader = readers[root.name]
         if reader < floor:
@@ -145,16 +146,17 @@ async def test_local_failure_rolls_back_only_code_compatible_with_current_floor(
         readers={A.release_id: 14, B.release_id: READER_VERSION + 1},
     )
     first = await newer.activate(A, expected_revision=0)
-    result = await newer.activate(B, expected_revision=first.selection.revision)
-    assert result.status == "stopped" and result.code == "rollback_incompatible"
-    assert (
-        newer.policy.load().minimum_reader == READER_VERSION + 1
-        and newer.selection.load().active == B
-    )
-    assert service.events[-1] == "stop"
+    events = service.events.copy()
     with pytest.raises(ActivationError) as error:
-        await newer.activate(A, expected_revision=result.selection.revision)
+        await newer.activate(B, expected_revision=first.selection.revision)
     assert error.value.code == "operator_reader_too_old"
+    assert newer.selection.load() == first.selection and newer.policy.load() == first.policy
+    assert service.events == events
+    # An already-advanced canonical floor still blocks this operator.
+    newer.policy.advance(READER_VERSION + 1)
+    with pytest.raises(ActivationError) as error:
+        await newer.activate(A, expected_revision=first.selection.revision)
+    assert error.value.code == "operator_reader_too_old" and service.events == events
 
 
 def test_policy_floor_is_monotonic_and_missing_enrolled_policy_fails_closed(tmp_path):
@@ -396,15 +398,19 @@ def test_mutable_state_reader_matches_launcher_and_runtime():
     ids=["keypad", "event", "audio", "reclamation"],
 )
 async def test_reader_upgrade_accepts_legacy_floor_and_blocks_old_code(tmp_path, old, new):
-    activation, service = setup(tmp_path, readers={A.release_id: old, B.release_id: new})
+    activation, service = setup(
+        tmp_path, readers={A.release_id: old, B.release_id: new, C.release_id: new}
+    )
     first = await activation.activate(A, expected_revision=0)
     assert first.policy.minimum_reader == old
-    newer = await activation.activate(B, expected_revision=first.selection.revision)
+    newer = await activation.activate(B, expected_revision=first.selection.revision, recovery=C)
     assert newer.policy.minimum_reader == new
-    assert newer.selection.previous == A
+    assert newer.selection.previous == C
     events = list(service.events)
     with pytest.raises(ActivationError) as error:
-        await activation.rollback(expected_revision=newer.selection.revision)
+        await activation.activate(A, expected_revision=newer.selection.revision)
     assert error.value.code == "reader_too_old"
     assert service.events == events
     assert activation.selection.load() == newer.selection
+    rolled_back = await activation.rollback(expected_revision=newer.selection.revision)
+    assert rolled_back.selection.active == C and rolled_back.policy == newer.policy

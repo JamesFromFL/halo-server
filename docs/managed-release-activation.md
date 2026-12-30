@@ -34,19 +34,16 @@ kill it or change selection or the reader floor. Releases predating the shared
 lifetime guard cannot prove orphan-child retirement with that guard. Fully exit
 such manual installations and their children before the first managed install.
 
-The policy is durable before the active selector can point at new code. A
-second policy read under the exclusive gate catches changes from another
+A second policy read under the exclusive gate catches changes from another
 prefix. Selection writes use atomic replace, file fsync, directory fsync and
-revision CAS. An uncertain write reports uncertainty; it never claims the old
-selector survived. A canceled caller waits for the owned operation to settle.
+revision checks. An uncertain write reports uncertainty. A canceled caller
+waits for the owned operation to settle.
 
 After the gate is released, daemon health checks require the exact selected release
 identity and local mode/resource/adapter readiness. Ring login, cloud reachability,
 camera availability, recording warm demand and Home hub connectivity are not
 upgrade health checks. A local failure may restore previous code only after it
-is verified against the latest reader floor. A newer incompatible state reader
-leaves the service stopped instead of launching old code. Mutable files are
-never rolled back.
+is verified against the latest reader floor. Mutable files are never rolled back.
 
 After safe retirement, a companion startup or readiness failure is reported
 separately as `web_warning`. Check the certificate for `certificate_expired`
@@ -54,6 +51,43 @@ or `certificate_unavailable`, and the saved LAN address for `address_unavailable
 For `web_start_failed` or `web_health_failed`, check the web unit and its logs.
 These warnings preserve a healthy daemon on activation and on rollback.
 The pre-switch checks still require safe managed units and a drained console.
+
+### Upgrading the state reader
+
+Startup can change durable state before the health check finishes. A pairing
+revocation written during startup must survive a failed upgrade. For an existing
+installation moving to a higher reader version, stage a separately qualified
+recovery release with the **same reader version as the candidate**. Use an
+operator that supports that version. An older operator reports
+`operator_reader_too_old`. A missing recovery build blocks the switch with
+`recovery_required` before stopping either unit.
+
+Supply both IDs and verified manifest digests to preflight and activation.
+Check for `ready` and the expected `reader_recovery` before proceeding.
+
+```sh
+.venv/bin/python -I -B tools/install_release.py --prefix /absolute/prefix \
+  --state-directory /absolute/state preflight \
+  --release-id "$NEW_ID" --manifest-sha256 "$NEW_DIGEST" \
+  --recovery-release-id "$RECOVERY_ID" --recovery-manifest-sha256 "$RECOVERY_DIGEST"
+.venv/bin/python -I -B tools/install_release.py --prefix /absolute/prefix \
+  --state-directory /absolute/state activate --expected-revision "$REVISION" \
+  --release-id "$NEW_ID" --manifest-sha256 "$NEW_DIGEST" \
+  --recovery-release-id "$RECOVERY_ID" --recovery-manifest-sha256 "$RECOVERY_DIGEST"
+```
+
+The temporary version 2 selector pins the original, candidate and recovery
+releases. Before the reader floor advances, a reboot uses the original release.
+After the floor advances, the candidate can start while the operator holds the
+trial lock. An interrupted trial then boots the recovery release. Successful
+confirmation writes a normal selector with the candidate active and recovery
+previous. A failed start selects recovery. Read the resulting revision before
+any retry because this transition can advance the selector twice.
+Use the current standalone operator to resume an interrupted transition.
+The original release's operator may be unable to read the temporary selector.
+
+For a first install or an upgrade at the current reader version, omit the two
+recovery arguments. An ordinary failed upgrade can return to the previous code.
 
 ### Recovering an interrupted activation
 
@@ -180,5 +214,8 @@ Synthetic/disposable-prefix tests do not qualify a real reboot or Apple/Ring
 interoperability; those remain separate acceptance checks.
 
 Managed TUI and client processes also retain the canonical lifetime lock. Close
-them before activation, rollback or removal. A remaining owner produces a busy
-refusal; retry after it exits. Do not bypass or remove the lock to force an upgrade.
+them before activation, rollback or removal. The operator checks for visible
+extra owners before stopping services. If a client arrives during the stop,
+the exclusive lock still blocks the switch and the operator attempts to restore
+the selected services. Retry a busy operation after the client exits.
+Do not bypass or remove the lock to force an upgrade.

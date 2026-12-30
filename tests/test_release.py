@@ -240,7 +240,8 @@ def test_preflight_is_read_only_and_reports_missing_or_outdated_recovery(tmp_pat
     assert _preflight(prefix, state, capsys)["previous"]["code"] == "reader_too_old"
     candidate = make_release(prefix, reader=19)
     before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    report = _preflight(prefix, state, capsys, candidate, ready=True)
+    report = _preflight(prefix, state, capsys, candidate)
+    assert report["reader_recovery_required"] and report["reader_recovery"] is None
     assert report["recovery"] == ["candidate"]
     assert report["active_can_read_after_candidate"] is False
     assert report["shared_host_files"] == [os.path.realpath(sys.executable)]

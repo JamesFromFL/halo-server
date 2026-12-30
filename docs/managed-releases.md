@@ -88,8 +88,10 @@ Under the exclusive gate this operator verifies the exact known former launcher,
 then atomically exchanges its complete verifier directory using Linux
 `renameat2`. It preserves the entry scripts. It refuses unknown launcher bytes.
 
-For subsequent upgrades, use the installed operator and **current** selection
-revision.
+For subsequent upgrades at the same reader version, use the installed operator
+and **current** selection revision. If `reader_recovery_required` is true, follow
+the [reader upgrade procedure](managed-release-activation.md#upgrading-the-state-reader)
+with an operator that supports the new reader and a separate recovery release.
 
 ```sh
 '/absolute/halo prefix/bin/halo-release' \

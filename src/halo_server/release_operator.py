@@ -53,6 +53,11 @@ def parser():
     )
     preflight.add_argument("--release-id", help="Optional staged recovery release to check")
     preflight.add_argument("--manifest-sha256", help="Required with --release-id")
+    for command in (activate, preflight):
+        command.add_argument(
+            "--recovery-release-id", help="Distinct staged recovery for a reader upgrade"
+        )
+        command.add_argument("--recovery-manifest-sha256", help="Verified recovery manifest digest")
     rollback = commands.add_parser(
         "rollback",
         help="Activate compatible previous code or resume an interrupted rollback",
@@ -137,6 +142,14 @@ def _drop_operator_guard(paths):
     os.environ.pop(GUARD_STATE_ENV, None)
 
 
+def _recovery(arguments):
+    identity = getattr(arguments, "recovery_release_id", None)
+    digest = getattr(arguments, "recovery_manifest_sha256", None)
+    if identity is None and digest is None:
+        return None
+    return ReleaseReference(identity, digest)
+
+
 async def _run(arguments, paths, *, factory=ReleaseActivator, service=None):
     if service is None:
         from halo_server.release_services import ManagedServicesController
@@ -158,9 +171,11 @@ async def _run(arguments, paths, *, factory=ReleaseActivator, service=None):
         initial_mode=getattr(arguments, "initial_mode", None),
     )
     if arguments.command == "activate":
+        recovery = _recovery(arguments)
         result = await operation.activate(
             ReleaseReference(arguments.release_id, arguments.manifest_sha256),
             expected_revision=arguments.expected_revision,
+            **({"recovery": recovery} if recovery is not None else {}),
         )
         return result.as_dict()
     if arguments.command == "rollback":
@@ -184,6 +199,7 @@ def _preflight(arguments, paths):
     from halo_server.release_activation import READER_VERSION
 
     candidate = None
+    rescue = _recovery(arguments)
     if arguments.release_id is not None or arguments.manifest_sha256 is not None:
         candidate = ReleaseReference(arguments.release_id, arguments.manifest_sha256).as_dict()
     prefix = arguments.prefix
@@ -196,6 +212,7 @@ def _preflight(arguments, paths):
             "active": selection["active"],
             "previous": selection["previous"],
             "candidate": candidate,
+            "reader_recovery": rescue.as_dict() if rescue else None,
         }
         results = {}
         hosts = {}
@@ -235,6 +252,19 @@ def _preflight(arguments, paths):
     ]
     active_ok = "active" in hosts
     ready = active_ok and bool(recovery) and (candidate is None or "candidate" in hosts)
+    raising = "candidate" in hosts and results["candidate"]["reader_version"] > floor
+    if raising:
+        reader = results["candidate"]["reader_version"]
+        ready = (
+            ready
+            and reader <= READER_VERSION
+            and "reader_recovery" in hosts
+            and rescue.release_id
+            not in {selection["active"]["release_id"], candidate["release_id"]}
+            and results["reader_recovery"]["reader_version"] == reader
+        )
+    elif rescue is not None:
+        ready = False
     shared = set()
     for role in recovery:
         shared.update(hosts.get("active", set()) & hosts[role])
@@ -245,6 +275,7 @@ def _preflight(arguments, paths):
         "current_host": host_qualification(),
         "shared_host_files": sorted(shared),
         "recovery": recovery,
+        "reader_recovery_required": raising,
         "active_can_read_after_candidate": (
             results["active"]["reader_version"] >= results["candidate"]["reader_version"]
             if active_ok and "candidate" in hosts

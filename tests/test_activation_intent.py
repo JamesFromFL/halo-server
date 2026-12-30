@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 
 import pytest
+from test_release_activation import C
 from test_web_lifecycle import A, B, FakeUnits, release
 
 from halo_server.configuration import ConfigurationStore, ServerConfiguration, ServerMode
@@ -39,10 +40,10 @@ def units(tmp_path):
 
 def operator(units, *, web=True, reader=14):
     def verify(root, digest, floor):
-        reference = A if root.name == A.release_id else B
+        reference = next(r for r in (A, B, C) if root.name == r.release_id)
         assert digest == reference.manifest_sha256
         artifact = release(reference, web=web or reference == A)
-        if reference == B:
+        if reference in (B, C):
             artifact.reader_version = reader
         if artifact.reader_version < floor:
             raise ActivationError(code="reader_too_old")
@@ -327,22 +328,32 @@ async def test_post_stop_errors_restore_the_verified_selector_and_preserve_error
 
 
 @pytest.mark.asyncio
-async def test_new_floor_forbids_old_service_recovery_and_later_compatible_retry_works(units):
+async def test_failed_reader_handoff_restores_original_before_compatible_retry(units):
     op = operator(units, reader=READER_VERSION)
 
     def failed(*args, **kwargs):
-        raise ActivationError("injected")
+        raise ActivationError("injected selector failure", code="fixture")
 
-    op.selection.activate = failed
+    op.selection.save = failed
     with pytest.raises(ActivationError) as raised:
-        await op.activate(B, expected_revision=1)
-    assert raised.value.code == "rollback_incompatible"
-    assert op.policy.load().minimum_reader == READER_VERSION
+        await op.activate(B, expected_revision=1, recovery=C)
+    assert raised.value.code == "fixture"
+    assert op.policy.load().minimum_reader == 14
     assert op.selection.load().active == A
-    assert op.service.intent.load().phase == "selecting"
-    assert all(action != "start" for _, action in units.calls)
+    assert op.service.intent.load().phase == "idle"
+    assert mask(units) == ((True, True), (True, True))
     retry = operator(units, reader=READER_VERSION)
-    assert (await retry.activate(B, expected_revision=1)).status == "active"
+    start = retry.service.start
+
+    async def launch(reference):
+        units.reference = retry.selection.load().active
+        assert reference == units.reference
+        await start(reference)
+
+    retry.service.start = launch
+    result = await retry.activate(B, expected_revision=1, recovery=C)
+    assert result.status == "active" and result.selection.previous == C
+    assert retry.policy.load().minimum_reader == READER_VERSION
     assert mask(units) == ((True, True), (True, True))
     assert retry.service.intent.load().phase == "idle"
 

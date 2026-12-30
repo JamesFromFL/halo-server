@@ -170,12 +170,49 @@ def _enrollment(value):
     return _Enrollment(**value)
 
 
+@dataclass(frozen=True, kw_only=True)
+class _ReaderTrial(ReleaseSelection):
+    """A temporary selector. The old reader is usable only below target_reader."""
+
+    legacy: ReleaseReference
+    target_reader: int
+
+    def as_dict(self):
+        return super().as_dict() | {
+            "version": 2,
+            "legacy": self.legacy.as_dict(),
+            "target_reader": self.target_reader,
+        }
+
+
+def _stored_selection(value):
+    if not isinstance(value, dict) or value.get("version") != 2:
+        return decode_selection(value)
+    if (
+        type(value["version"]) is not int
+        or set(value) != {"version", "revision", "active", "previous", "legacy", "target_reader"}
+        or not _integer(value["target_reader"], MINIMUM_READER)
+    ):
+        raise ActivationError("Invalid reader transition")
+    refs = [_reference(value[role]) for role in ("active", "previous", "legacy")]
+    if len({ref.release_id for ref in refs}) != 3:
+        raise ActivationError("Reader transition requires distinct releases")
+    return _ReaderTrial(
+        revision=value["revision"],
+        active=refs[0],
+        previous=refs[1],
+        legacy=refs[2],
+        target_reader=value["target_reader"],
+    )
+
+
 class SelectionStore(PrivateJsonStore):
-    def __init__(self, prefix):
+    def __init__(self, prefix, state_directory=None):
+        self.state_directory = state_directory
         super().__init__(
             Path(prefix) / "selection.json",
             snapshot_type=ReleaseSelection,
-            decode=decode_selection,
+            decode=_stored_selection,
             default=ReleaseSelection,
             max_bytes=4096,
             label="Managed release selection",
@@ -184,17 +221,45 @@ class SelectionStore(PrivateJsonStore):
             conflict_type=ActivationConflict,
         )
 
+    def _resolve(self, current):
+        if not isinstance(current, _ReaderTrial):
+            return current
+        from halo_server.release import ReleaseError, resolve_reader_trial
+
+        if self.state_directory is None:
+            raise ActivationError("Reader transition requires the canonical state directory")
+        floor = PolicyStore(self.state_directory).load().minimum_reader
+        try:
+            return decode_selection(
+                resolve_reader_trial(
+                    self.path.parent, current.as_dict(), floor, Path(self.state_directory)
+                )
+            )
+        except (ReleaseError, OSError) as exc:
+            raise ActivationError("Cannot resolve reader transition") from exc
+
+    def load(self):
+        return self._resolve(super().load())
+
+    def rollback_origin(self, selected):
+        # An interrupted automatic rollback pinned the pair while the trial
+        # lock still existed. Validate against that exact on-disk pair.
+        raw = super().load()
+        if isinstance(raw, _ReaderTrial) and selected.previous == raw.active:
+            return ReleaseSelection(revision=raw.revision, active=raw.active, previous=raw.previous)
+        return selected
+
     def activate(self, reference, *, expected_revision):
         if not isinstance(reference, ReleaseReference):
             raise ActivationError("Release reference is invalid")
-        return self.update(
-            lambda current: (
-                current
-                if current.active == reference
-                else replace(current, active=reference, previous=current.active)
-            ),
-            expected_revision=expected_revision,
-        )
+
+        def choose(raw):
+            current = self._resolve(raw)
+            if current.active == reference:
+                return current
+            return replace(current, active=reference, previous=current.active)
+
+        return self.update(choose, expected_revision=expected_revision)
 
     def remove(self, *, expected_revision):
         self._expected(expected_revision)
@@ -268,6 +333,12 @@ class PolicyStore(PrivateJsonStore):
             self.enrollment.update(lambda row: replace(row, initialized=True))
             return saved
 
+    def confirm(self):
+        """A possibly committed replacement must be durable before admitting writers."""
+        with self._transaction() as directory:
+            self._read_locked(directory)
+            os.fsync(directory)
+
 
 class ServiceController(Protocol):
     async def stop(self): ...
@@ -281,7 +352,7 @@ class InstallLock:
     """One operator per prefix; distinct from the global lifetime reader gate."""
 
     def __init__(self, prefix, *, name="install.lock"):
-        if name not in {"install.lock", "release-install.lock"}:
+        if name not in {"install.lock", "release-install.lock", "reader-trial.lock"}:
             raise ActivationError("Installer lock name is invalid")
         self.directory = self.descriptor = -1
         try:
@@ -357,7 +428,7 @@ class ReleaseActivator:
         self.state_directory = Path(state_directory)
         if not self.prefix.is_absolute() or not self.state_directory.is_absolute():
             raise ActivationError("Managed release paths must be absolute")
-        self.selection = SelectionStore(self.prefix)
+        self.selection = SelectionStore(self.prefix, self.state_directory)
         self.policy = PolicyStore(self.state_directory)
         self.service = service
         self.verify = verify or self._verify
@@ -428,17 +499,19 @@ class ReleaseActivator:
             # Never use the snapshot to grant access to the selector.
             return
 
-    async def activate(self, reference, *, expected_revision):
-        return await self._owned(reference, expected_revision)
+    async def activate(self, reference, *, expected_revision, recovery=None):
+        return await self._owned(reference, expected_revision, recovery=recovery)
 
     async def rollback(self, *, expected_revision, resume=False):
         return await self._owned(None, expected_revision, rollback=True, resume=resume)
 
-    async def _owned(self, reference, revision, *, rollback=False, resume=False):
+    async def _owned(self, reference, revision, *, rollback=False, resume=False, recovery=None):
         if self._task is not None and not self._task.done():
             raise ActivationError("Another release operation is running", code="busy")
         self._task = asyncio.create_task(
-            self._activate(reference, revision, rollback=rollback, resume=resume),
+            self._activate(
+                reference, revision, rollback=rollback, resume=resume, recovery=recovery
+            ),
             name="managed-release-activation",
         )
         try:
@@ -452,6 +525,8 @@ class ReleaseActivator:
         """Restore only the selector and reader floor actually present after failure."""
         try:
             try:
+                if getattr(failure, "possibly_saved", False):
+                    await owned_thread(self.policy.confirm)
                 selected = await owned_thread(self.selection.load)
                 policy = await owned_thread(self.policy.load)
                 current = selected.active
@@ -490,9 +565,26 @@ class ReleaseActivator:
                 possibly_saved=getattr(failure, "possibly_saved", False),
             ) from error
 
-    async def _activate(self, reference, revision, *, rollback, resume):
+    async def _verify_recovery(self, reference, recovery, current, reader):
+        if not isinstance(recovery, ReleaseReference) or recovery.release_id in {
+            reference.release_id,
+            current.release_id,
+        }:
+            raise ActivationError(
+                "A distinct recovery release is required", code="recovery_required"
+            )
+        verified = await owned_thread(
+            self.verify,
+            self.prefix / "releases" / recovery.release_id,
+            recovery.manifest_sha256,
+            reader,
+        )
+        if verified.reader_version != reader:
+            raise ActivationError("Recovery reader must match the target", code="recovery_required")
+
+    async def _activate(self, reference, revision, *, rollback, resume, recovery):
         global_lock = InstallLock(self.state_directory, name="release-install.lock")
-        lock = gate = None
+        lock = gate = trial = None
         try:
             lock = InstallLock(self.prefix)
             selected = await owned_thread(self.selection.load)
@@ -504,7 +596,8 @@ class ReleaseActivator:
                 # becomes the wrong target once the original selector write lands.
                 resolve = getattr(self.service, "resolve_rollback", None)
                 if resolve is not None:
-                    rollback_from = await resolve(selected, resume=resume)
+                    origin = await owned_thread(self.selection.rollback_origin, selected)
+                    rollback_from = await resolve(origin, resume=resume)
                 elif resume:
                     raise ActivationError(code="no_rollback_pending")
                 reference = (rollback_from or selected).previous
@@ -525,10 +618,19 @@ class ReleaseActivator:
                 policy.minimum_reader,
             )
             reader = verified.reader_version
+            if _integer(reader) and reader > READER_VERSION:
+                raise ActivationError(
+                    "Use an operator supporting the new reader", code="operator_reader_too_old"
+                )
             if not _integer(reader, policy.minimum_reader):
                 raise ActivationError(
                     "Selected code cannot read current mutable state", code="reader_too_old"
                 )
+            raising = selected.active is not None and reader > policy.minimum_reader
+            if raising:
+                await self._verify_recovery(reference, recovery, selected.active, reader)
+            elif recovery is not None:
+                raise ActivationError("No reader transition requested", code="bad_parameters")
             from halo_server.release_modes import ManagedModeStore
 
             mode_store = ManagedModeStore(self.state_directory / "configuration.json")
@@ -566,10 +668,30 @@ class ReleaseActivator:
                 before_select = getattr(self.service, "before_select", None)
                 if before_select is not None:
                     await before_select(verified)
-                policy = await owned_thread(self.policy.advance, reader)
-                selected = await owned_thread(
-                    self.selection.activate, reference, expected_revision=revision
-                )
+                if raising:
+                    # Startup (including admin RPCs) can write state before health.
+                    # Pin all three immutable identities before the floor changes.
+                    await self._verify_recovery(reference, recovery, selected.active, reader)
+                    pending = await owned_thread(
+                        self.selection.save,
+                        _ReaderTrial(
+                            revision=revision,
+                            active=reference,
+                            previous=recovery,
+                            legacy=selected.active,
+                            target_reader=reader,
+                        ),
+                    )
+                    policy = await owned_thread(self.policy.advance, reader)
+                    trial = InstallLock(self.prefix, name="reader-trial.lock")
+                    selected = ReleaseSelection(
+                        revision=pending.revision, active=reference, previous=recovery
+                    )
+                else:
+                    policy = await owned_thread(self.policy.advance, reader)
+                    selected = await owned_thread(
+                        self.selection.activate, reference, expected_revision=revision
+                    )
             except Exception as error:
                 if selected.active and getattr(self.service, "stop_attempted", True):
                     recovery_gate, gate = gate, None
@@ -579,39 +701,79 @@ class ReleaseActivator:
                 raise
             gate.close()
             gate = None
+            confirmed = False
+            failure_code = "local_health_failed"
             try:
                 await self.service.start(reference)
-                if not await self.service.healthy(reference):
+                completion_error = None
+                try:
+                    healthy = await self.service.healthy(reference)
+                except ActivationError as error:
+                    if error.code != "intent_completion_failed":
+                        raise
+                    # All health checks passed. Preserve that choice even if
+                    # clearing the service journal failed.
+                    completion_error = error
+                    healthy = True
+                if not healthy:
                     raise ActivationError(
                         "Managed release failed local health checks", code="local_health_failed"
                     )
-            except Exception as error:
-                if getattr(error, "code", None) == "intent_completion_failed":
+                if trial is not None:
+                    failure_code = "selector_commit_failed"
+                    try:
+                        selected = await owned_thread(self.selection.save, selected)
+                    except ActivationError as error:
+                        if error.possibly_saved:
+                            actual = await owned_thread(self.selection.load)
+                            confirmed = (
+                                actual.revision == selected.revision + 1
+                                and actual.active == reference
+                            )
+                        raise
+                confirmed = True
+                if completion_error is not None:
+                    raise completion_error
+            except Exception:
+                if confirmed:
                     raise
-                await self.service.stop()
-                gate = self.guard()
-                policy = await owned_thread(self.policy.load)
-                previous = selected.previous
-                if previous is None:
-                    return ActivationResult("stopped", selected, policy, "local_health_failed")
                 try:
-                    old = await owned_thread(
-                        self.verify,
-                        self.prefix / "releases" / previous.release_id,
-                        previous.manifest_sha256,
-                        policy.minimum_reader,
+                    await self.service.stop()
+                    gate = self.guard()
+                    policy = await owned_thread(self.policy.load)
+                    previous = selected.previous
+                    if previous is None:
+                        return ActivationResult("stopped", selected, policy, "local_health_failed")
+                    try:
+                        old = await owned_thread(
+                            self.verify,
+                            self.prefix / "releases" / previous.release_id,
+                            previous.manifest_sha256,
+                            policy.minimum_reader,
+                        )
+                        if old.reader_version < policy.minimum_reader:
+                            raise ActivationError(code="reader_too_old")
+                    except Exception:
+                        return ActivationResult(
+                            "stopped", selected, policy, "rollback_incompatible"
+                        )
+                    if configure is not None:
+                        await configure(old, rollback_from=selected)
+                    if before_select is not None:
+                        await before_select(old)
+                    selected = await owned_thread(
+                        self.selection.activate, previous, expected_revision=selected.revision
                     )
-                    if old.reader_version < policy.minimum_reader:
-                        raise ActivationError(code="reader_too_old")
-                except Exception:
-                    return ActivationResult("stopped", selected, policy, "rollback_incompatible")
-                if configure is not None:
-                    await configure(old, rollback_from=selected)
-                if before_select is not None:
-                    await before_select(old)
-                selected = await owned_thread(
-                    self.selection.activate, previous, expected_revision=selected.revision
-                )
+                except Exception as error:
+                    # If retirement or the rollback write fails, boot the
+                    # durable selection with the candidate trial disarmed.
+                    if trial is not None:
+                        trial.close()
+                        trial = None
+                    if getattr(self.service, "stop_attempted", True):
+                        recovery_gate, gate = gate, None
+                        await self._restore_selected(recovery_gate, error)
+                    raise
                 gate.close()
                 gate = None
                 try:
@@ -628,7 +790,7 @@ class ReleaseActivator:
                     "rolled_back",
                     selected,
                     policy,
-                    "local_health_failed",
+                    failure_code,
                     web_warning=getattr(self.service, "web_warning", None),
                 )
             warning = getattr(self.service, "web_warning", None)
@@ -638,6 +800,8 @@ class ReleaseActivator:
                 )
             return ActivationResult("active", selected, policy, web_warning=warning)
         finally:
+            if trial is not None:
+                trial.close()
             if gate is not None:
                 gate.close()
             if lock is not None:

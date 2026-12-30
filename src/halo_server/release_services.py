@@ -90,19 +90,23 @@ def validate_unit_file(config_directory, prefix, state_directory, unit):
         os.close(directory)
 
 
-async def inspect_unit(unit, prefix, paths, config_directory, *, command=unit_command):
+async def inspect_unit(
+    unit, prefix, paths, config_directory, *, command=unit_command, recovering=False
+):
     if unit not in {UNIT_NAME, WEB_UNIT_NAME}:
         raise ActivationError("Unknown managed user unit", code="bad_parameters")
-    raw = await command(unit, "show", "--property=" + ",".join(UNIT_PROPERTIES))
+    properties = (*UNIT_PROPERTIES, "SubState") if recovering else UNIT_PROPERTIES
+    raw = await command(unit, "show", "--property=" + ",".join(properties))
     try:
         if not isinstance(raw, bytes) or len(raw) > 4096:
             raise ValueError
         rows = {}
         for line in raw.decode("utf-8").splitlines():
             name, value = line.split("=", 1)
-            if name in rows or name not in UNIT_PROPERTIES:
+            if name in rows or name not in properties:
                 raise ValueError
             rows[name] = value
+        substate = rows.pop("SubState", None)
         if set(rows) != set(UNIT_PROPERTIES):
             raise ValueError
         if rows["LoadState"] == "not-found":
@@ -118,7 +122,16 @@ async def inspect_unit(unit, prefix, paths, config_directory, *, command=unit_co
             or rows["UnitFileState"] not in {"enabled", "disabled"}
         ):
             raise ActivationError("Managed unit is customized or unavailable", code="unit_conflict")
-        if rows["ActiveState"] not in {"active", "inactive", "failed"}:
+        # Restart=on-failure can leave a crashed unit waiting for RestartSec.
+        # Only pending maintenance may cancel this timer. Keep ordinary start
+        # transitions, unknown substates and live processes out of recovery.
+        retrying = (
+            recovering
+            and rows["ActiveState"] == "activating"
+            and substate == "auto-restart"
+            and rows["MainPID"] == "0"
+        )
+        if not retrying and rows["ActiveState"] not in {"active", "inactive", "failed"}:
             raise ActivationError("Managed unit is changing state", code="busy")
         invocation = rows["InvocationID"]
         if invocation and re.fullmatch(r"[a-f0-9]{32}", invocation) is None:
@@ -137,7 +150,7 @@ async def inspect_unit(unit, prefix, paths, config_directory, *, command=unit_co
         rows["UnitFileState"] == "enabled",
         invocation,
         pid,
-        failed=rows["ActiveState"] == "failed",
+        failed=retrying or rows["ActiveState"] == "failed",
     )
 
 
@@ -336,12 +349,24 @@ class ManagedServicesController:
         self.original = self.desired = None
         self.target_web = False
         self.stop_attempted = False
+        self._failed_at_stop = set()
         self.web_warning: str | None = None
 
-    async def _inspect(self, unit):
+    async def _inspect(self, unit, *, recovering=False):
         return await inspect_unit(
-            unit, self.prefix, self.paths, self.config_directory, command=self.command
+            unit,
+            self.prefix,
+            self.paths,
+            self.config_directory,
+            command=self.command,
+            recovering=recovering,
         )
+
+    async def _units_before_stop(self, pending):
+        return {
+            unit: await self._inspect(unit, recovering=pending.phase != "idle")
+            for unit in (UNIT_NAME, WEB_UNIT_NAME)
+        }
 
     async def _load_intent(self):
         saved = await owned_thread(self.intent.load)
@@ -429,8 +454,8 @@ class ManagedServicesController:
         """Snapshot both units before an activation or uninstall can stop either."""
         if self.original is not None:
             return
-        original = {unit: await self._inspect(unit) for unit in (UNIT_NAME, WEB_UNIT_NAME)}
         pending = await self._load_intent()
+        original = await self._units_before_stop(pending)
         desired = dict(original)
         saved = await owned_thread(self.startup.load)
         if saved.suppressed:
@@ -498,7 +523,8 @@ class ManagedServicesController:
     async def stop(self):
         self.stop_attempted = False
         await self.capture_intent()
-        current = {unit: await self._inspect(unit) for unit in (UNIT_NAME, WEB_UNIT_NAME)}
+        current = await self._units_before_stop(await self._load_intent())
+        self._failed_at_stop = {unit for unit, state in current.items() if state.failed}
         clients = {UNIT_NAME: self.client, WEB_UNIT_NAME: self.web_client}
         owners = {}
         try:
@@ -564,7 +590,7 @@ class ManagedServicesController:
             await self.command(unit, "enable" if target.enabled else "disable")
         if target.active:
             original = self.original[unit]
-            if original.exists and not original.active:
+            if unit in self._failed_at_stop or original.exists and not original.active:
                 # A crash loop may have exhausted systemd's start limit. Even a
                 # previously failed unit can look inactive on a repair retry.
                 await self.command(unit, "reset-failed")
