@@ -1570,8 +1570,11 @@ async def test_hung_camera_control_times_out_without_blocking_snapshot(
             started.set()
             try:
                 await asyncio.Future()
-            finally:
+            except asyncio.CancelledError:
+                # SDK cleanup can finish on a later turn of the Ring loop.
+                await asyncio.sleep(0)
                 cancelled.set()
+                raise
 
     class LoopClient(FakeAccessoryClient):
         def __init__(self, device, loop):
@@ -1598,8 +1601,8 @@ async def test_hung_camera_control_times_out_without_blocking_snapshot(
         await control
 
     assert raised.value.code == "control_timeout"
-    assert cancelled.is_set()
     assert service._session_change_lock.locked() is False
+    await asyncio.wait_for(cancelled.wait(), timeout=1)
 
 
 @pytest.mark.asyncio
