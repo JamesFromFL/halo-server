@@ -174,6 +174,25 @@ def parse_opus(payload: bytes) -> OpusPacket:
     )
 
 
+def continuous_live_audio(expected: int | None, timestamp: int) -> bool:
+    """Forward gaps under one second on Opus's 2.5 ms grid stay in the same converter."""
+    return expected is None or (
+        0 <= timestamp - expected < 48000 and (timestamp - expected) % 120 == 0
+    )
+
+
+def live_loss_packet(following: OpusPacket, missing: int) -> bytes:
+    """Ask libopus for exactly the absent samples without repeating speech."""
+    if not 0 < missing <= MAX_OPUS_SAMPLES or missing % 120:
+        raise OpusError("Invalid loss concealment duration")
+    if missing % following.frame_samples:
+        # Variable framing can require a different duration than the next
+        # packet. The smallest Opus frame spans 120 ticks at 48 kHz.
+        return bytes((0x83, missing // 120))
+    count = missing // following.frame_samples
+    return bytes((following.toc,)) if count == 1 else bytes((following.toc | 3, count))
+
+
 def recording_loss_packet(previous: OpusPacket, missing: int, since_loss: int | None):
     """One isolated missing packet, at most 20 ms per second of 48 kHz source time."""
     if (

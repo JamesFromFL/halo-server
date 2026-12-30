@@ -86,6 +86,7 @@ async def supervise_receiver(
         for callback_name in (
             "on_encoded_video",
             "on_encoded_audio",
+            "on_recording_audio",
             "on_encoded_incompatible",
             "on_source_open",
             "on_source_clock",

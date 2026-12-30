@@ -1429,6 +1429,7 @@ class RingStreamReceiver:
         *,
         on_encoded_video: Callable[[bytes, int], None] | None = None,
         on_encoded_audio: Callable[[bytes, int], None] | None = None,
+        on_recording_audio=None,
         on_source_clock: Callable[[SourceClockObservation], None] | None = None,
         on_keyframe_requester: Callable | None = None,
         on_encoded_ingress: Callable | None = None,
@@ -1450,6 +1451,7 @@ class RingStreamReceiver:
         self._on_audio = on_audio
         self._on_encoded_video = on_encoded_video
         self._on_encoded_audio = on_encoded_audio
+        self._on_recording_audio = on_recording_audio
         self._on_source_clock = on_source_clock
         self._on_keyframe_requester = on_keyframe_requester
         self._on_encoded_ingress = on_encoded_ingress
@@ -1737,7 +1739,9 @@ class RingStreamReceiver:
                 if self._complete_audio and self._on_encoded_audio is not None:
                     from halo_server.media.opus_release import install_complete_opus_buffer
 
-                    opus_release = install_complete_opus_buffer(audio_transceiver.receiver)
+                    opus_release = install_complete_opus_buffer(
+                        audio_transceiver.receiver, recording=self._on_recording_audio
+                    )
                 if self._on_decoded_audio is not None:
                     from halo_server.media.decoded_audio import DecodedAudioLane
 

@@ -128,6 +128,7 @@ class CameraMediaSession:
         self._leases = lease_coordinator or MediaLeaseCoordinator(clock=clock)
         self._buffer = buffer or EncodedMediaBuffer(clock=clock)
         self._original_audio_buffer = OriginalOpusBuffer(clock=clock)
+        self._recording_audio_buffer = None
         self._recording_video_buffer = RecordingSourceBuffer(clock=clock)
         self._source_clocks = {}
         self._video_configuration_epoch = 0
@@ -446,6 +447,14 @@ class CameraMediaSession:
         return self._original_audio_buffer
 
     @property
+    def recording_audio_buffer(self):
+        with self._lock:
+            if self._recording_audio_buffer is None:
+                self._recording_audio_buffer = OriginalOpusBuffer(clock=self._clock)
+                self._recording_audio_buffer.clear(capture_epoch=self._buffer.capture_epoch)
+            return self._recording_audio_buffer
+
+    @property
     def recording_video_buffer(self):
         return self._recording_video_buffer
 
@@ -477,6 +486,8 @@ class CameraMediaSession:
         self._retire_audio_locked()
         self._buffer.clear()
         self._original_audio_buffer.clear(capture_epoch=self._buffer.capture_epoch)
+        if self._recording_audio_buffer is not None:
+            self._recording_audio_buffer.clear(capture_epoch=self._buffer.capture_epoch)
         self._recording_video_buffer.clear(capture_epoch=self._buffer.capture_epoch)
         self._source_clocks.clear()
         self._video_configuration_epoch = 0
@@ -522,6 +533,30 @@ class CameraMediaSession:
             return self._source_audio_admission is None or self._source_audio_admission() is True
         except Exception:
             return False
+
+    def _recording_audio(self, generation, token=None, frame=None):
+        """Identify a recording cursor or deliver a reordered frame to that lease only."""
+        buffer = self._recording_audio_buffer
+        if buffer is None:
+            return None
+        with self._lock:
+            if not self._accepts_media_locked(generation) or not self._source_audio_current():
+                return None
+            epoch = self._buffer.capture_epoch
+            if buffer.capture_epoch != epoch:
+                buffer.clear(capture_epoch=epoch)
+            for lease in self._leases.snapshot().leases:
+                if (
+                    lease.purpose is LeasePurpose.HOMEKIT_RECORDING
+                    and lease.expires_at > self._clock()
+                ):
+                    current = (lease.id, epoch)
+                    if token == current and frame is not None:
+                        buffer.append_audio(
+                            frame.data, frame.timestamp, received_at=frame.received_at
+                        )
+                    return current
+            return None
 
     def _encoded_audio(self, generation, payload, timestamp, **frame_metadata):
         entered = self._ingress_entry(generation, "audio", timestamp)
@@ -983,6 +1018,7 @@ class CameraMediaSession:
                 payload,
                 timestamp,
             ),
+            "on_recording_audio": lambda *args: self._recording_audio(action.generation, *args),
             "on_encoded_audio": lambda payload, timestamp, **metadata: self._encoded_audio(
                 action.generation, payload, timestamp, **metadata
             ),

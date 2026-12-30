@@ -344,7 +344,9 @@ class ServiceHomeKitBackend:
                 if recording
                 else session.buffer
             ),
-            original_audio_buffer=getattr(session, "original_audio_buffer", None),
+            original_audio_buffer=getattr(
+                session, "recording_audio_buffer" if recording else "original_audio_buffer", None
+            ),
             source_clock_callback=getattr(session, "source_clock_snapshot", None),
             diagnostic_trace=None if recording else getattr(session, "diagnostic_trace", None),
             keyframe_callback=(lambda epoch: request_keyframe(lease_id, epoch, admission=guard))

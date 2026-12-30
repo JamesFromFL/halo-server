@@ -12,12 +12,16 @@ from halo_server.media.opus_release import install_complete_opus_buffer
 from halo_server.media.ring_media import install_encoded_frame_adapter
 
 
-def receiver(now, *, enabled=True):
+def receiver(now, *, enabled=True, recording=None):
     audio = RTCRtpReceiver("audio", NS(state="new"))
     audio._RTCRtpReceiver__codecs[111] = RTCRtpCodecParameters(
         mimeType="audio/opus", clockRate=48000, channels=1, payloadType=111
     )
-    release = install_complete_opus_buffer(audio, clock=lambda: now[0]) if enabled else None
+    release = (
+        install_complete_opus_buffer(audio, clock=lambda: now[0], recording=recording)
+        if enabled
+        else None
+    )
     frames = []
     install_encoded_frame_adapter(
         audio,
@@ -79,7 +83,7 @@ async def test_reorder_missing_duplicate_and_original_receipt_are_not_invented()
     for index in range(5):
         now[0] += 0.06
         await feed(audio, now, index)
-    for index in (6, 7, 8):
+    for index in (6, 7):
         now[0] += 0.06
         await feed(audio, now, index)
     assert [r[1] for r in frames] == [i * 2880 for i in range(5)]
@@ -88,6 +92,7 @@ async def test_reorder_missing_duplicate_and_original_receipt_are_not_invented()
     await feed(audio, now, 6)  # queued duplicate does not replace the first receipt
     now[0] += 0.02
     await feed(audio, now, 5)
+    await feed(audio, now, 8)
     assert [r[1] for r in frames] == [i * 2880 for i in range(9)]
     assert frames[6][3]["received_at"] == receipt6 < frames[5][3]["received_at"]
     before = len(frames)

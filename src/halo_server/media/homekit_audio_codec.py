@@ -15,9 +15,12 @@ from halo_server.media.opus import (
     AUDIO_WORKER_REQUEST,
     MAX_AUDIO_PAYLOAD,
     MAX_OPUS_PACKET,
+    MAX_OPUS_SAMPLES,
     AudioConfiguration,
     AudioOutput,
     OpusError,
+    continuous_live_audio,
+    live_loss_packet,
     parse_opus,
     repacketize,
 )
@@ -304,7 +307,7 @@ class AudioAdapter(_GainControl):
             self._copied_until = None
         return AudioOutput(data, pts + self._worker_offset, duration, "adapt")
 
-    async def _adapt(self, inputs):
+    async def _adapt(self, inputs, *, max_outputs=16):
         if self._closed:
             raise AudioTransformError("Audio output is retired")
         if self._worker is None:
@@ -316,7 +319,7 @@ class AudioAdapter(_GainControl):
             # The parent's response reservation covers the entire adapter call,
             # including several pending repacketizer inputs. Reject excess count
             # before parsing another native response into retained packet bytes.
-            remaining = 16 - len(result)
+            remaining = max_outputs - len(result)
             if not remaining:
                 raise AudioTransformError("Audio conversion capacity exceeded")
             for pts, duration, data in await worker.feed(payload, timestamp, max_outputs=remaining):
@@ -337,12 +340,22 @@ class AudioAdapter(_GainControl):
         if self._closed or self._operation.locked():
             raise AudioTransformError("Audio output is closed or busy")
         async with self._operation:
-            if self._epoch != capture_epoch or (
-                self._expected is not None and timestamp != self._expected
-            ):
+            if self._epoch != capture_epoch or not continuous_live_audio(self._expected, timestamp):
                 await self._reset(capture_epoch)
-            self._expected = timestamp + parsed.duration_samples
             selected = self.configuration
+            prefix = ()
+            if self._expected is not None and self._expected < timestamp:
+                # A single Opus packet can conceal up to 120 ms. For longer
+                # gaps leave the rest as whole silent packet intervals on
+                # the RTP clock, rather than queueing stale audio to catch up.
+                missing = timestamp - self._expected
+                unit = selected.packet_time * 48
+                skip = max(0, (missing - MAX_OPUS_SAMPLES + unit - 1) // unit) * unit
+                loss = live_loss_packet(parsed, missing - skip)
+                inputs, self._pending = self._pending + [(loss, self._expected)], []
+                prefix = await self._adapt(inputs)
+                self._worker_offset += skip
+            self._expected = timestamp + parsed.duration_samples
             convertible = (
                 selected.gain != 100
                 or parsed.channels != 1
@@ -357,7 +370,7 @@ class AudioAdapter(_GainControl):
             if self.mode == "adapt" or convertible:
                 inputs = self._pending + [(payload, timestamp)]
                 self._pending = []
-                result = await self._adapt(inputs)
+                result = prefix + await self._adapt(inputs, max_outputs=16 - len(prefix))
             elif (
                 not self._pending
                 and parsed.duration_samples == selected.packet_time * 48

@@ -839,7 +839,7 @@ class AudioTrack:
         return True
 
     async def _audio_batch(self, batch):
-        from halo_server.media.opus import parse_opus
+        from halo_server.media.opus import continuous_live_audio, parse_opus
 
         ledger = self._source_ledger(batch.packets)
         try:
@@ -952,7 +952,7 @@ class AudioTrack:
                         ledger.record(input_index, "source_prefix_discarded")
                         continue
                     self._restarting_after_expiry = False
-                if self._input_end is not None and packet.rtp_timestamp != self._input_end:
+                if not continuous_live_audio(self._input_end, packet.rtp_timestamp):
                     self._input_spans.clear()
                 self._input_end = packet.rtp_timestamp + parse_opus(packet.payload).duration_samples
                 if len(self._input_spans) >= MAX_INPUT_SPANS:
