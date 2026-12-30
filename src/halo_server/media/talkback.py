@@ -13,6 +13,7 @@ from halo_server.media.manager import settle_owned
 
 READY_SECONDS = 3.0
 IDLE_SECONDS = 1.0
+MAX_FAILED_STARTS = 3
 MAX_LIFETIME = 300.0
 MAX_QUEUE_PACKETS = 64
 MAX_QUEUE_SECONDS = 1.0
@@ -20,6 +21,10 @@ MAX_PACKET_AGE = 0.25
 JITTER_SECONDS = 0.04
 MAX_REORDER = 64
 RESYNC_PACKETS = 3
+
+
+class _SpeechExpired(Exception):
+    """The view's absolute talkback limit elapsed while waiting for I/O."""
 
 
 @dataclass(frozen=True)
@@ -172,12 +177,18 @@ class Talkback:
                 return
         self._queue.put_nowait((self._burst, packet))
 
+    def _check_lifetime(self):
+        if self._began is not None and self._clock() - self._began >= MAX_LIFETIME:
+            raise _SpeechExpired
+
     def _current(self, epoch):
         if self._retired or epoch != self._epoch():
             raise HomeKitOperationError("authority_changed")
         self._check("talkback")
+        self._check_lifetime()
 
-    async def _open(self, epoch):
+    async def _open(self, epoch) -> bool:
+        self._current(epoch)
         self.state = "starting"
         self._speaker = await self.controller.open_speaker(
             self.boot, self.scope, session_id=str(uuid4())
@@ -188,10 +199,16 @@ class Talkback:
         # authenticated Opus decode; retain real speech until readiness arrives.
         await self._speaker.write(bytes(1920))
         self._current(epoch)
-        if not await self._speaker.wait_ready(READY_SECONDS):
-            raise HomeKitOperationError("speaker_not_ready")
+        try:
+            ready = await self._speaker.wait_ready(READY_SECONDS)
+        except TimeoutError:
+            ready = False
         self._current(epoch)
+        if not ready:
+            return False
         self.state = "active"
+        self.failure = None
+        return True
 
     async def _release_speaker(self):
         if self._opening is not None:
@@ -225,22 +242,22 @@ class Talkback:
 
         jitter = SpeechJitter()
         burst = None
+        failed_burst = None
+        failed_starts = 0
         ready_at = 0.0
         last_played = 0.0
         ready_floor = 0.0
         renewed = self._clock()
         try:
             while not self._retired:
-                now = self._clock()
-                if self._began is not None and now - self._began >= MAX_LIFETIME:
-                    self.state = "exhausted"
-                    return
                 try:
                     incoming, packet = await asyncio.wait_for(self._queue.get(), 0.02)
                 except TimeoutError:
                     packet = None
+                self._check_lifetime()
                 if (
                     packet is not None
+                    and incoming != failed_burst
                     and packet.received_at >= ready_floor
                     and self._clock() - packet.received_at <= MAX_QUEUE_SECONDS
                 ):
@@ -285,7 +302,18 @@ class Talkback:
                             self._began = now
                         self._opening = asyncio.create_task(self._open(ordered.epoch))
                         self._opening.add_done_callback(_observed)
-                        await asyncio.shield(self._opening)
+                        if not await asyncio.shield(self._opening):
+                            failed_starts += 1
+                            if failed_starts >= MAX_FAILED_STARTS:
+                                raise HomeKitOperationError("speaker_not_ready")
+                            # Retire this speaker and all its speech. Only a new
+                            # burst after a full idle interval may start another.
+                            self.state = "failed"
+                            self.failure = "speaker_not_ready"
+                            failed_burst = burst
+                            jitter = SpeechJitter()
+                            await self._release_speaker()
+                            break
                         self._current(ordered.epoch)
                         renewed = ready_at = self._clock()
                         if renewed - ordered.received_at > MAX_QUEUE_SECONDS:
@@ -328,12 +356,14 @@ class Talkback:
                     # Preserve the sequence fence until a real arrival gap
                     # or epoch change. Rejected traffic cannot reopen it.
                     self.state = "idle"
+        except _SpeechExpired:
+            self.state = "exhausted"
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self.failure = exc.code if isinstance(exc, HomeKitOperationError) else "talkback_failed"
             self.state = "failed"
-            # Failed readiness/decode is not retried while the peer keeps sending.
+            # Authority, decode and ownership failures remain terminal.
             self._retired = True
         finally:
             await self._release_speaker()
