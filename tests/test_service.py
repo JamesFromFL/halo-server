@@ -919,6 +919,76 @@ async def test_inventory_refresh_updates_gateway_and_retires_stale_media_session
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failures,disabled", [(1, False), (2, False), (3, False), (1, True), (100, False)]
+)
+async def test_camera_inventory_retries_inside_privacy_window(
+    tmp_path, monkeypatch, failures, disabled
+):
+    sessions = FakeSessions()
+    device = FakeAccessoryDevice()
+    client = sessions.active_client = sessions.client = FakeAccessoryClient(device)
+    service = _service(tmp_path, sessions)
+    service._media_client = client
+    media = FakeMediaSession(client, device)
+    media.state = MediaSessionState.READY
+    media.leases.add("viewer")
+    media.owns_source = lambda *_: True
+    service._media_sessions["42"] = media
+    start = client._camera_privacy_receipt.received_at
+    clock = [start]
+    service._camera_privacy._clock = lambda: clock[0]
+    reads, waits = [], []
+
+    def refresh():
+        reads.append(clock[0] - start)
+        clock[0] += 0.5
+        if len(reads) <= failures:
+            raise TimeoutError
+        device._attrs["settings"]["live_view_disabled"] = disabled
+        client._camera_privacy_receipt = ring_privacy_receipt(client.all_devices, clock[0])
+        return client.all_devices
+
+    client.refresh_devices = refresh
+    real_wait = asyncio.wait_for
+    marker = object()
+    monkeypatch.setattr(service._stop_requested, "wait", lambda: marker)
+    monkeypatch.setattr("halo_server.service.random.uniform", lambda low, high: high)
+
+    async def advance(wait, timeout):
+        if wait is not marker:
+            return await real_wait(wait, timeout)
+        waits.append(timeout)
+        if len(reads) > failures or len(reads) >= 7:
+            return
+        if failures == 100 and clock[0] < start + 120.01 <= clock[0] + timeout:
+            assert not media.stop_reasons
+            clock[0] = start + 120.01
+        else:
+            clock[0] += timeout
+        service._fence_camera_privacy_changes(service._camera_privacy.expire())
+        await asyncio.gather(*service._media_tasks)
+        if clock[0] == start + 120.01:
+            assert media.stop_reasons == ["camera_privacy_changed"]
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", advance)
+    await service._refresh_inventory_loop()
+    await asyncio.gather(*service._media_tasks)
+    assert waits[0] == 60
+    if failures == 100:
+        assert media.stop_reasons == ["camera_privacy_changed"]
+        assert not service._camera_privacy.allowed("42", "live")
+    else:
+        assert len(reads) == failures + 1
+        assert waits[-1] == 60
+        assert reads[-1] == (65.5, 76, 96.5)[failures - 1]
+        assert media.stop_reasons == (["camera_privacy_changed"] if disabled else [])
+    for observed, limit in zip(waits[1:], [5, 10, 20][:failures], strict=False):
+        assert limit * 0.9 <= observed <= limit
+
+
+@pytest.mark.asyncio
 async def test_stale_inventory_refresh_cannot_republish_previous_account(tmp_path):
     refresh_started = threading.Event()
     allow_refresh = threading.Event()

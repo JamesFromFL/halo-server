@@ -101,6 +101,7 @@ GATEWAY_CALL_TIMEOUT = 10.0
 RESTORE_RETRY_INITIAL_SECONDS = 5.0
 RESTORE_RETRY_MAX_SECONDS = 300.0
 INVENTORY_REFRESH_INTERVAL_SECONDS = 60.0
+INVENTORY_RETRY_DELAYS = (5, 10, 20)
 SIREN_ON_DURATION_SECONDS = 30
 RING_CONTROL_TIMEOUT_SECONDS = CAMERA_CONTROL_TIMEOUT_SECONDS - 1.0
 CONTROL_CONFIRMATION_TIMEOUT_SECONDS = 3.0
@@ -1764,17 +1765,27 @@ class HaloService:
             self._schedule_media_expiry()
 
     async def _refresh_inventory_loop(self) -> None:
+        failures = 0
         while not self._stop_requested.is_set():
+            delay = INVENTORY_REFRESH_INTERVAL_SECONDS
+            if 0 < failures <= len(INVENTORY_RETRY_DELAYS):
+                limit = INVENTORY_RETRY_DELAYS[failures - 1]
+                delay = min(delay, random.uniform(0.9 * limit, limit))
             try:
                 await asyncio.wait_for(
                     self._stop_requested.wait(),
-                    timeout=INVENTORY_REFRESH_INTERVAL_SECONDS,
+                    timeout=delay,
                 )
                 return
             except TimeoutError:
                 pass
             await self._device_monitor.reconcile()
-            await self._refresh_active_inventory()
+            # Only a real inventory receipt can renew camera permissions.
+            # After the short retry sequence, fall back to normal polling.
+            if await self._refresh_active_inventory():
+                failures = min(failures + 1, len(INVENTORY_RETRY_DELAYS) + 1)
+            else:
+                failures = 0
 
     async def _retire_rejected_session(self, client) -> None:
         try:
@@ -1782,13 +1793,14 @@ class HaloService:
         except Exception:
             _log.exception("Rejected Ring session cleanup failed")
 
-    async def _refresh_active_inventory(self) -> None:
+    async def _refresh_active_inventory(self) -> bool:
+        """Return whether the same session needs a retry after a failed read."""
         if self._stop_requested.is_set():
-            return
+            return False
         client = self._sessions.active_client
         if client is not None and self._sign_in_needed():
             await self._retire_rejected_session(client)
-            return
+            return False
         refresh = getattr(client, "refresh_devices", None)
         if (
             client is None
@@ -1796,7 +1808,7 @@ class HaloService:
             or self._media_client is not client
             or not callable(refresh)
         ):
-            return
+            return False
         epoch = self._media_epoch
         try:
             devices = await owned_thread(refresh)
@@ -1808,7 +1820,8 @@ class HaloService:
                     await self._retire_rejected_session(client)
                 else:
                     _log.exception("Ring camera inventory refresh failed")
-            return
+                    return self._media_client is client and epoch == self._media_epoch
+            return False
 
         receipt = getattr(client, "_last_device_update_receipt", None)
         if (
@@ -1830,7 +1843,7 @@ class HaloService:
                 or self._sessions.active_client is not client
                 or self._media_client is not client
             ):
-                return
+                return False
             camera_ids = [device["id"] for device in summarize_cameras(devices)]
             self._remember_camera_privacy(client)
             try:
@@ -1853,6 +1866,7 @@ class HaloService:
                     )
                     _log.exception("Ring camera inventory integration failed")
                     self._request_account_repair()
+        return False
 
     async def _reconcile_refreshed_media(self, camera_ids: list[str]) -> None:
         available = set(camera_ids)
