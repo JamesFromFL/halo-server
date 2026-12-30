@@ -43,7 +43,8 @@ from halo_server.media.video_repair import RepairQueue, RepairRate
 PREPARE_SECONDS = 15.0
 SOURCE_SECONDS = 25.0
 RECEIVER_SECONDS = 60.0
-CLEANUP_SECONDS = 5.0
+CLEANUP_SECONDS = 7.0  # Outside the controller's six-second retirement.
+REOPEN_SECONDS = 2.25
 SEND_SECONDS = 0.25
 MAX_SESSIONS = 8
 MAX_CAMERA_SESSIONS = 2
@@ -754,6 +755,20 @@ class HomeKitLiveManager:
         _uuid(session_id)
         if audio is not None and not isinstance(audio, AudioEndpointRequest):
             raise HomeKitOperationError("invalid_request")
+        # A HAP END releases its slot immediately. Do not overlap Ring owners
+        # or keep the source warm. Join only already retiring sessions from
+        # this camera, then check grants, tombstones and capacity afresh.
+        closing = [
+            item.cleanup
+            for item in self._sessions.values()
+            if item.retired
+            and item.cleanup is not None
+            and not item.cleanup.done()
+            and (item.scope.profile_id, item.scope.camera_id) == (scope.profile_id, scope.camera_id)
+        ]
+        if closing:
+            await asyncio.wait(closing, timeout=REOPEN_SECONDS)
+            self._authorized(boot, scope)
         self._prune_stopped()
         if (boot, session_id) in self._stopped:
             raise HomeKitOperationError("session_conflict")
@@ -2017,6 +2032,7 @@ class HomeKitLiveManager:
         self._trace_terminal(session, stage, code, error)
         session.retired = True
         self._close_socket(session)
+        self._start_cleanup(session)
         task = asyncio.create_task(self._ended(session, code), name="homekit-video-ended")
         self._ending.add(task)
         task.add_done_callback(self._ending.discard)
@@ -2087,7 +2103,7 @@ class HomeKitLiveManager:
                 ):
                     self._end(session, "prepare_expired")
 
-    async def stop(self, boot, scope, session_id):
+    async def stop(self, boot, scope, session_id, *, wait=True):
         _uuid(boot)
         _uuid(session_id)
         session = self._lookup(boot, scope, session_id) if session_id in self._sessions else None
@@ -2099,7 +2115,7 @@ class HomeKitLiveManager:
         if session is None:
             return
         self._trace_terminal(session, "stop", "stop_request")
-        await self._settle_retirement(session)
+        await self._settle_retirement(session, wait=wait)
 
     def _prune_stopped(self):
         for key, expires in tuple(self._stopped.items()):
@@ -2114,11 +2130,13 @@ class HomeKitLiveManager:
             session.cleanup.add_done_callback(_observed)
         return session.cleanup
 
-    async def _settle_retirement(self, session):
+    async def _settle_retirement(self, session, *, wait=True):
         self._trace_terminal(session, "lifecycle", "retirement")
         session.retired = True
         self._close_socket(session)
         cleanup = self._start_cleanup(session)
+        if not wait:
+            return
         waiter = asyncio.create_task(
             self._wait_cleanup(session, cleanup), name="homekit-video-cleanup-wait"
         )

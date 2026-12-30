@@ -171,6 +171,22 @@ test("prepared timeout maps the original HAP ID back to forceStop and releases o
   await delegate.value.close(); peer.session.close();
 });
 
+test("an admitted START keeps its acquisition deadline after the unused prepare timer expires", async context => {
+  context.mock.timers.enable({apis: ["setTimeout"]});
+  const peer = new Peer(); await peer.ready(); const delegate = peer.delegate();
+  await prepare(delegate.value, prepareRequest("delayed"));
+  peer.hold = "video_start";
+  const started = handle(delegate.value, startRequest("delayed", 4321)).then(() => true, () => false);
+  await tick();
+  context.mock.timers.tick(19_000); await tick();
+  const earlyStops = peer.sent.filter(message => message.kind === "video_stop").length;
+  peer.hold = null; await peer.answer(peer.held.shift()!);
+  const success = await started;
+  await delegate.value.close(); peer.session.close();
+  assert.equal(earlyStops, 0);
+  assert.equal(success, true);
+});
+
 test("STOP while prepare waits compensates a late accepted resource without returning an endpoint", async () => {
   const peer = new Peer(); await peer.ready(); peer.hold = "video_prepare"; const delegate = peer.delegate();
   const pending = prepare(delegate.value), rejected = assert.rejects(pending, /camera-stream-unavailable/); await tick();
@@ -322,17 +338,60 @@ test("selected video SSRC is an independent uint32 and malformed values retire b
   }
 });
 
-test("failed terminal cleanup escalates the channel and cannot admit another native session", async () => {
+test("a rejected video stop keeps its slot until retry without taking down other views", async () => {
   const peer = new Peer(); await peer.ready(); const delegate = peer.delegate();
-  await prepare(delegate.value); peer.rejectStop = true;
+  await prepare(delegate.value);
+  await prepare(delegate.value, prepareRequest("second"));
+  peer.rejectStop = true;
   const request = startRequest("HAP synthetic ID", 4321);
   request.video.packetizationMode = 1 as VideoCodecPacketizationMode;
   await assert.rejects(handle(delegate.value, request), /camera-stream-unavailable/);
-  assert.deepEqual(delegate.failures, ["failed"]);
-  assert.deepEqual(peer.failures, ["video-stop-rejected"]);
+  assert.deepEqual(delegate.failures, []);
+  assert.deepEqual(peer.failures, []);
   await assert.rejects(prepare(delegate.value, prepareRequest("retry")), /camera-stream-unavailable/);
-  assert.equal(peer.sent.filter(message => message.kind === "video_prepare").length, 1);
+  assert.equal(peer.sent.filter(message => message.kind === "video_prepare").length, 2);
+  await handle(delegate.value, startRequest("second", 4321));
+  peer.rejectStop = false;
+  const until = performance.now() + 2000;
+  while (delegate.value.count === 2 && performance.now() < until)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(delegate.value.count, 1);
+  const stops = peer.sent.filter(message => message.kind === "video_stop");
+  assert.equal(stops.length, 2);
+  assert.equal(stops[0]!.payload.session_id, stops[1]!.payload.session_id);
+  await prepare(delegate.value, prepareRequest("retry"));
   await delegate.value.close(); peer.session.close();
+});
+
+test("a replacement HAP prepare can wait for END when both slots are charged", async () => {
+  const peer = new Peer(); await peer.ready(); const delegate = peer.delegate();
+  await prepare(delegate.value, prepareRequest("first"));
+  await prepare(delegate.value, prepareRequest("second"));
+  peer.hold = "video_stop";
+  const closing = handle(delegate.value, {sessionID: "first", type: StreamRequestTypes.STOP});
+  const next = prepare(delegate.value, prepareRequest("third")).catch(() => null);
+  await tick();
+  assert.equal(delegate.value.count, 2);
+  assert.equal(peer.sent.filter(message => message.kind === "video_prepare").length, 2);
+  peer.hold = null; await peer.answer(peer.held.shift()!); await closing;
+  assert.ok(await next);
+  assert.equal(delegate.value.count, 2);
+  await delegate.value.close(); peer.session.close();
+});
+
+test("a second END cancels a queued replacement without late media admission", async () => {
+  const peer = new Peer(); await peer.ready(); const delegate = peer.delegate();
+  await prepare(delegate.value, prepareRequest("first"));
+  await prepare(delegate.value, prepareRequest("second"));
+  peer.hold = "video_stop";
+  const closing = handle(delegate.value, {sessionID: "first", type: StreamRequestTypes.STOP});
+  const next = prepare(delegate.value, prepareRequest("third")).catch(() => null);
+  await handle(delegate.value, {sessionID: "third", type: StreamRequestTypes.STOP});
+  peer.hold = null; await peer.answer(peer.held.shift()!); await closing;
+  const response = await next;
+  await delegate.value.close(); peer.session.close();
+  assert.equal(response, null);
+  assert.equal(peer.sent.filter(message => message.kind === "video_prepare").length, 2);
 });
 
 test("selected audio SSRC is independent and malformed values retire its exact native reservation", async () => {

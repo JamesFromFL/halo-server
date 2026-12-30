@@ -48,7 +48,8 @@ class VideoOwner:
     async def reconfigure(self, *args):
         self.calls.append(("reconfigure", *args))
 
-    async def stop(self, *args):
+    async def stop(self, *args, wait):
+        assert not wait
         self.calls.append(("stop", *args))
 
 

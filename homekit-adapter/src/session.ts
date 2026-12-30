@@ -59,7 +59,7 @@ interface Pending {
 interface CameraEntry { camera: NativeCamera; synchronized: boolean; policy: CameraPolicy | null }
 interface Resource { scope: MediaScope; expires: number }
 interface VideoResource { scope: MediaScope; retired: boolean; endpoint: VideoEndpoint | null;
-  ended: () => void; stopping: Promise<void> | null }
+  ended: () => void; stopping: Promise<void> | null; retries: number }
 interface SnapshotJob {
   scope: MediaScope; transferId: string | null; cancelled: boolean;
   width: number; height: number; reason: SnapshotReason; dispatched: boolean; deadline: number;
@@ -747,7 +747,7 @@ export class AdapterSession {
     const scope = {...this.entry(cameraId, identity, "streaming").camera.scope};
     if (this.videos.has(sessionId) || this.videos.size + this.live.size >= MAX_LIVE_SESSIONS ||
         [...this.videos.values()].filter(video => video.scope.camera_id === cameraId).length >= 2) throw new ProtocolError("video-capacity");
-    const resource: VideoResource = {scope, retired: false, endpoint: null, ended, stopping: null};
+    const resource: VideoResource = {scope, retired: false, endpoint: null, ended, stopping: null, retries: 0};
     this.videos.set(sessionId, resource);
     try {
       const reply = await this.request("video_prepare", {scope, session_id: sessionId, ...options});
@@ -790,8 +790,23 @@ export class AdapterSession {
     resource.retired = true;
     resource.stopping = this.request("video_stop", {scope: resource.scope, session_id: sessionId}).then(reply => {
       if (reply.payload.status !== "accepted" || reply.payload.code !== "ok") throw new ProtocolError("video-stop-rejected");
-      if (this.videos.get(sessionId) === resource) this.videos.delete(sessionId);
-    }).catch(error => { throw this.fail(error instanceof ProtocolError ? error : new ProtocolError("video-cleanup-failed")); });
+      if (this.videos.get(sessionId) === resource) {
+        this.videos.delete(sessionId);
+        if (resource.retries) resource.ended();
+      }
+    }).catch(error => {
+      if (error instanceof ProtocolError && error.code === "video-stop-rejected") {
+        // A correlated operation error does not invalidate other streams.
+        // Keep this slot charged and retry only its idempotent STOP.
+        resource.stopping = null;
+        const delay = Math.min(5000, 250 * 2 ** Math.min(resource.retries++, 5));
+        setTimeout(() => {
+          if (this.videos.get(sessionId) === resource) void this.stopVideo(sessionId).catch(() => {});
+        }, delay).unref();
+        throw error;
+      }
+      throw this.fail(error instanceof ProtocolError ? error : new ProtocolError("video-cleanup-failed"));
+    });
     return resource.stopping;
   }
   private retireVideo(id: string, video: VideoResource): void {

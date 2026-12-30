@@ -37,7 +37,8 @@ SNAPSHOT_SECONDS = 8.0
 # The service gives Ring seven seconds including any light readback.
 # Leave one second for admission and a correlated, potentially uncertain result.
 CONTROL_SECONDS = 8.0
-CLEANUP_SECONDS = 5.0
+# Allow the receiver's five-second stop barrier to resolve first.
+CLEANUP_SECONDS = 6.0
 MAX_READ_SECONDS = 1.0
 LIVE_VIDEO_MAX_AGE = 0.5
 MAX_HANDLE_WORK = 2

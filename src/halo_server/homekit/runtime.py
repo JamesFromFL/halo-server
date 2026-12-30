@@ -114,6 +114,11 @@ MAX_REQUEST_HISTORY = 256
 MAX_RECENT_REQUESTS = 256
 HEARTBEAT_SECONDS = 5.0
 REQUEST_SECONDS = 5.0
+# Live acquisition is bounded at 20 s. Leave room for cancellation to
+# fence and join a seven-second cleanup, then reply before Node's 30 s.
+VIDEO_OPERATION_SECONDS = 21.0
+VIDEO_REQUEST_SECONDS = 29.0
+_VIDEO_REQUESTS = {"video_prepare", "video_start", "video_reconfigure", "video_stop"}
 # The accepted reply can still be waiting on the writer. Cover the adapter's
 # full 30-second request deadline and one state read, with a bounded history.
 STOP_CONFIRMATION_SECONDS = 30.0 + REQUEST_SECONDS
@@ -827,7 +832,10 @@ class HomeKitRuntime:
             "recording_open": RECORDING_OPEN_SECONDS,
             "recording_next": RECORDING_PULL_SECONDS,
             "recording_stop": RECORDING_STOP_SECONDS,
-        }.get(message["kind"], REQUEST_SECONDS)
+        }.get(
+            message["kind"],
+            VIDEO_REQUEST_SECONDS if message["kind"] in _VIDEO_REQUESTS else REQUEST_SECONDS,
+        )
         async with asyncio.timeout(deadline):
             if self._stopping.is_set() and not _retirement(message):
                 raise HomeKitProtocolError("HomeKit adapter is stopping")
@@ -856,6 +864,29 @@ class HomeKitRuntime:
                         "status": "unknown",
                         "code": "timeout",
                     }
+            elif message["kind"] in _VIDEO_REQUESTS:
+                try:
+                    async with asyncio.timeout(VIDEO_OPERATION_SECONDS):
+                        result = await self._on_request(message)
+                except HomeKitProtocolError:
+                    raise
+                except Exception as exc:
+                    # Scope operation failures to this view. Invalid replies,
+                    # correlation failures and broken IPC remain fatal.
+                    LOGGER.warning(
+                        "HomeKit video operation rejected kind=%s error_class=%s",
+                        message["kind"],
+                        _error_class(exc),
+                    )
+                    data = message["payload"]
+                    result = {
+                        "scope": data["scope"],
+                        "session_id": data["session_id"],
+                        "status": "rejected",
+                        "code": "timeout" if isinstance(exc, TimeoutError) else "source-failed",
+                    }
+                    if message["kind"] == "video_prepare":
+                        result["endpoint"] = None
             else:
                 result = await self._on_request(message)
             if not isinstance(result, dict):

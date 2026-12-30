@@ -1107,7 +1107,9 @@ class HomeKitBroker:
                 else:
                     await self.live_manager.reconfigure(boot, scope, session_id, config)
             else:
-                await self.live_manager.stop(boot, scope, session_id)
+                # Reply once media has been fenced. The live manager retains
+                # the exact cleanup task and owns all retries until it retires.
+                await self.live_manager.stop(boot, scope, session_id, wait=False)
         except HomeKitOperationError as exc:
             return result | {"status": "rejected", "code": _code(exc)}
         except H264Error:

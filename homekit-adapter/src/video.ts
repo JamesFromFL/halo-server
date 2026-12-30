@@ -12,11 +12,12 @@ import { ProtocolError } from "./protocol.js";
 import type { CameraDelegate, VideoDelegate } from "./session.js";
 
 export const PREPARED_VIDEO_TIMEOUT_MS = 10_000;
+const REOPEN_WAIT_MS = 2250;
 interface OwnedVideo {
   timing: Negotiation;
   hapId: string; wireId: string; retired: boolean; phase: "preparing" | "prepared" | "starting" | "active" | "reconfiguring";
   transport: VideoDelegate | null; config: VideoConfiguration | null; timer: NodeJS.Timeout | null; closing: Promise<void> | null;
-  callbacks: Set<() => void>;
+  callbacks: Set<() => void>; endedByHap?: boolean;
 }
 export interface VideoCameraOptions {
   active: () => boolean;
@@ -86,6 +87,7 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
   readonly negotiations = new NegotiationObserver();
   private readonly sessions = new Map<string, OwnedVideo>();
   private closed = false;
+  private waitingForEnd: OwnedVideo | null = null;
   private snapshotPolicyChange: Promise<void> | null = null;
   private readonly snapshots = new Set<{abort: AbortController; allowed: () => boolean; finish: (error?: Error | HAPStatus, bytes?: Buffer) => void}>();
   constructor(private readonly native: CameraDelegate, private readonly options: VideoCameraOptions) { }
@@ -187,7 +189,7 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
   private async prepare(request: PrepareStreamRequest, owned: (session: OwnedVideo) => void): Promise<PrepareStreamResponse> {
     const sourceAddress = mediaSourceAddress(request.sourceAddress, request.addressVersion);
     if (!this.available() || typeof request.sessionID !== "string" || !request.sessionID || request.sessionID.length > 128 ||
-        this.sessions.has(request.sessionID) || this.sessions.size >= 2 ||
+        this.sessions.has(request.sessionID) || this.waitingForEnd?.hapId === request.sessionID ||
         !["ipv4", "ipv6"].includes(request.addressVersion) || !literalUnicastAddress(sourceAddress, request.addressVersion) ||
         !literalUnicastAddress(request.targetAddress, request.addressVersion) ||
         request.video.srtpCryptoSuite !== SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80 ||
@@ -196,8 +198,25 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
         !Number.isSafeInteger(request.video.port) || request.video.port < 1 || request.video.port > 65535) throw new ProtocolError("invalid-video-prepare");
     const session: OwnedVideo = {timing: new Negotiation(), hapId: request.sessionID, wireId: randomUUID(), retired: false,
       phase: "preparing", transport: null, config: null, timer: null, closing: null, callbacks: new Set()};
-    this.sessions.set(session.hapId, session);
     owned(session);
+    if (this.sessions.size >= 2) {
+      // HAP frees its slot synchronously at END. Keep the old owner charged
+      // and one replacement cancellable until its stop receipt arrives.
+      const ending = [...this.sessions.values()].find(item => item.endedByHap && item.closing);
+      if (this.waitingForEnd || !ending?.closing) throw new ProtocolError("invalid-video-prepare");
+      this.waitingForEnd = session;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([ending.closing, new Promise<void>(resolve => {
+          timer = setTimeout(resolve, REOPEN_WAIT_MS);
+        })]);
+      } finally {
+        clearTimeout(timer);
+        if (this.waitingForEnd === session) this.waitingForEnd = null;
+      }
+      if (session.retired || !this.available() || this.sessions.size >= 2) throw new ProtocolError("video-retired");
+    }
+    this.sessions.set(session.hapId, session);
     const audio = this.options.audio?.();
     const withAudio = audio?.microphone === true || audio?.speaker === true;
     if (withAudio && (!request.audio || request.audio.srtpCryptoSuite !== SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80 ||
@@ -210,7 +229,10 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
       target_port: request.video.port, key: request.video.srtp_key.toString("base64"), salt: request.video.srtp_salt.toString("base64"),
       audio: withAudio ? {target_port: request.audio.port, key: request.audio.srtp_key.toString("base64"), salt: request.audio.srtp_salt.toString("base64")} : null};
     session.timer = setTimeout(() => {
-      void this.stop(session).then(() => this.options.forceStop(session.hapId)).catch(() => this.options.failure());
+      void this.stop(session).then(() => this.options.forceStop(session.hapId)).catch(error => {
+        if (error instanceof ProtocolError && error.code === "video-stop-rejected") this.options.forceStop(session.hapId);
+        else this.options.failure();
+      });
     }, PREPARED_VIDEO_TIMEOUT_MS);
     try {
       await this.synchronizePolicy(); this.current(session);
@@ -247,7 +269,11 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
   }
   private async handle(request: StreamingRequest): Promise<void> {
     const session = this.sessions.get(request.sessionID);
-    if (request.type === StreamRequestTypes.STOP) { if (session) await this.stop(session); return; }
+    if (request.type === StreamRequestTypes.STOP) {
+      if (this.waitingForEnd?.hapId === request.sessionID) this.cancelWaiting();
+      if (session) { session.endedByHap = true; await this.stop(session); }
+      return;
+    }
     if (!session) throw new ProtocolError("video-not-prepared");
     try {
       this.current(session);
@@ -262,8 +288,10 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
         if (transport.endpoint.audio !== null && !uint32(request.audio.ssrc)) throw new ProtocolError("audio-start-conflict");
         const audio = transport.endpoint.audio === null ? null : this.audioConfiguration(request.audio);
         session.phase = "starting";
-        await transport.start(config, audio, session.timing); this.current(session); session.phase = "active"; session.config = config;
+        // The prepared timer applies only while waiting for START. Native
+        // acquisition has its own deadline inside the bounded request.
         if (session.timer) clearTimeout(session.timer); session.timer = null;
+        await transport.start(config, audio, session.timing); this.current(session); session.phase = "active"; session.config = config;
       } else if (request.type === StreamRequestTypes.RECONFIGURE) {
         if (session.phase !== "active" || !session.config) throw new ProtocolError("video-reconfigure-conflict");
         const config = this.reconfiguration(request.video, session.config); session.phase = "reconfiguring";
@@ -280,6 +308,13 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
   private cancelCallbacks(session: OwnedVideo): void {
     for (const cancel of [...session.callbacks]) cancel();
   }
+  private cancelWaiting(): void {
+    const waiting = this.waitingForEnd;
+    if (!waiting) return;
+    this.waitingForEnd = null;
+    waiting.retired = true;
+    this.cancelCallbacks(waiting);
+  }
   private stop(session: OwnedVideo, cancelPending = true): Promise<void> {
     // Public HAP END resets its slot before invoking STOP. Settle this owner's
     // callbacks synchronously so their late native replies cannot reset a new
@@ -290,7 +325,11 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
     if (session.timer) clearTimeout(session.timer); session.timer = null;
     session.closing = this.native.stopVideo(session.wireId).then(() => {
       if (this.sessions.get(session.hapId) === session) this.sessions.delete(session.hapId);
-    }).catch(error => { this.options.failure(); throw error; });
+    }).catch(error => {
+      if (error instanceof ProtocolError && error.code === "video-stop-rejected") session.closing = null;
+      else this.options.failure();
+      throw error;
+    });
     return session.closing;
   }
   private ended(session: OwnedVideo): void {
@@ -303,6 +342,7 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
   }
   /** Synchronous local retirement precedes persistence, cleanup, and policy awaits. */
   fence(): Promise<void> {
+    this.cancelWaiting();
     for (const job of [...this.snapshots]) {job.abort.abort(); job.finish(HAPStatus.SERVICE_COMMUNICATION_FAILURE);}
     const retiring = [...this.sessions.values()];
     for (const session of retiring) { session.retired = true; this.options.forceStop(session.hapId); }
