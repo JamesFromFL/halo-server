@@ -74,7 +74,7 @@ def test_paired_sr_preserves_known_av_offset_despite_equal_receipts_and_arrival_
 
 
 @pytest.mark.parametrize("initial", [(), (sr("video"),)])
-def test_late_source_sr_never_promotes_an_established_receipt_mapping(initial):
+def test_late_source_sr_promotes_without_rewriting_an_established_receipt_mapping(initial):
     clock = Clock()
     timeline = clock.timeline()
     observe(timeline, "video", clocks=initial)
@@ -88,8 +88,10 @@ def test_late_source_sr_never_promotes_an_established_receipt_mapping(initial):
         clocks=(sr("video", 90000, 1, 101), sr("audio", 48000, 1.3, 101)),
     )
     assert presentation(timeline, "video", 90000) == 101
-    assert timeline.snapshot()["mode"] == "receiver_estimated"
-    assert timeline.snapshot()["tracks"]["audio"]["counters"]["late_ignored"] == 1
+    assert timeline.snapshot()["mode"] == "source_sender_report"
+    assert timeline.snapshot()["tracks"]["audio"]["counters"]["late_ignored"] == 0
+    assert presentation(timeline, "video", 360000) == pytest.approx(103.7)
+    assert presentation(timeline, "video", 90000) == 101
 
 
 def test_video_only_uses_one_sr_and_huge_incoherent_track_pair_uses_honest_estimate():

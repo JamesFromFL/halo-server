@@ -598,7 +598,8 @@ class HomeKitLiveManager:
                 getattr(session.adapter, "mode", None), {"waiting", "copy", "adapt"}
             ),
             "timing_mode": _trace_label(
-                session.timing_mode, {"receiver_estimated", "source_sender_report"}
+                getattr(session.timeline, "mode", session.timing_mode),
+                {"pending", "receiver_estimated", "source_sender_report"},
             ),
             "timeline": session.timeline.snapshot() if session.timeline is not None else None,
             "terminal": copy.deepcopy(session.terminal),

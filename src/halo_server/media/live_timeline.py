@@ -75,6 +75,11 @@ class _Track:
     first_receipt: int | None = None
     frozen: _Clock | None = None
     latest: _Clock | None = None
+    observed: _Clock | None = None
+    projected_until: int = 0
+    correction_start: int = 0
+    correction_target: int = 0
+    correction: int = 0
     time_origin: int | None = None
     last_sent_time: int | None = None
     sent_epoch: int | None = None
@@ -89,8 +94,8 @@ class _Track:
 class LiveTimeline:
     """One asyncio-owner clock, with fixed-size metadata for at most two tracks.
 
-    Input observation precedes conversion. Mode freezes on the first mapping,
-    not on construction or the first observation, and never promotes mid-epoch.
+    Input observation precedes conversion. Playback can start on receipts.
+    A late sender-report pair corrects video gradually against the audio clock.
     Receipts passed here remain untouched; this owner does not grant freshness.
     """
 
@@ -130,6 +135,7 @@ class LiveTimeline:
         self._mode = "pending"
         self._reference = None
         self._epoch_changes = 0
+        self._epoch_shift = 0
 
     @property
     def mode(self):
@@ -155,17 +161,45 @@ class LiveTimeline:
         if self._epoch is not None and capture_epoch < self._epoch:
             raise TimelineError("stale_epoch")
         if capture_epoch != self._epoch:
+            # A quick source reset can arrive behind a forward video slew.
+            # Carry only its unelapsed part onto both new axes. Never repair
+            # a regression larger than the correction we made ourselves.
+            video = self._tracks["video"]
+            if video.last_sent_time is not None:
+                ahead = video.last_sent_time - received
+                available = self._epoch_shift + max(0, video.correction)
+                self._epoch_shift = (
+                    ahead + 1_000_000 if 0 <= ahead <= available and available else 0
+                )
             self._epoch_changes = min(_LIMIT, self._epoch_changes + (self._epoch is not None))
             self._epoch, self._mode, self._reference = capture_epoch, "pending", None
             for track in self._tracks.values():
                 track.first_pts = track.first_receipt = None
-                track.frozen = track.latest = None
+                track.frozen = track.latest = track.observed = None
+                track.projected_until = track.correction_start = 0
+                track.correction = track.correction_target = 0
                 track.rejected_clock = False
         track = self._tracks[kind]
         if track.first_pts is None:
             track.first_pts, track.first_receipt = source_pts, received
-        for observation in source_clocks:
-            self._observe_clock(observation, now)
+        # Late promotion requires both valid clocks in the current snapshot.
+        # A previously published source can have been explicitly withdrawn.
+        valid = {self._observe_clock(observation, now) for observation in source_clocks}
+        if self._mode == "receiver_estimated" and valid == {"video", "audio"}:
+            self._anchor(now)
+
+    @staticmethod
+    def _coherent(track, old, candidate):
+        media_delta = _rescale(candidate.pts - old.pts, _NS, track.source_rate)
+        clock_delta = _rescale(candidate.ntp - old.ntp, _NS, _NTP)
+        residual = abs(media_delta - clock_delta)
+        track.residual_max = min(_LIMIT, max(track.residual_max, residual))
+        # A sender reporting the last complete 60 ms Opus packet can differ
+        # by almost one packet. Keep the tighter guard for other cadences.
+        tolerance = 50_000_000 + clock_delta // 500
+        if track.source_rate == 48000 and media_delta % 60_000_000 == 0:
+            tolerance = max(tolerance, 60_000_000)
+        return residual <= min(250_000_000, tolerance)
 
     def _observe_clock(self, observation, now):
         kind = getattr(observation, "kind", None)
@@ -201,9 +235,12 @@ class LiveTimeline:
             track.rejected_clock = True
             return
         candidate = _Clock(pts, ntp, received, source)
-        old = track.latest
-        if candidate == old:
-            return  # Repeated snapshots are not new SR observations.
+        old, previous = track.latest, track.observed
+        if candidate == previous:
+            # Both tracks poll the same snapshot for each input packet. A
+            # rejected SR must not be counted again or corroborate itself.
+            return kind if candidate == old and not track.rejected_clock else None
+        track.observed = candidate
         if old is not None:
             if source != old.source:
                 track.count("identity_changed")
@@ -216,72 +253,103 @@ class LiveTimeline:
                 track.count("reordered")
                 track.rejected_clock = True
                 return
-            media_delta = _rescale(pts - old.pts, _NS, track.source_rate)
-            clock_delta = _rescale(ntp - old.ntp, _NS, _NTP)
-            residual = abs(media_delta - clock_delta)
-            track.residual_max = min(_LIMIT, max(track.residual_max, residual))
-            # A guard, not a drift-correction or clock-quality guarantee.
-            if residual > min(250_000_000, 50_000_000 + clock_delta // 500):
+            # A bad first audio clock would reject every later report.
+            # Require two distinct, advancing observations on that same
+            # source before replacing an uncommitted estimate.
+            if not self._coherent(track, old, candidate) and not (
+                kind == "audio"
+                and track.frozen is None
+                and previous is not None
+                and previous.source == source
+                and old.pts < previous.pts < pts
+                and old.ntp < previous.ntp < ntp
+                and old.received < previous.received < received
+                and now - previous.received <= _SR_AGE_NS
+                and self._coherent(track, previous, candidate)
+            ):
                 track.count("incoherent")
                 track.rejected_clock = True
                 return
-            if track.frozen is not None:
-                frozen = track.frozen
-                elapsed = _rescale(ntp - frozen.ntp, _NS, _NTP)
-                total_residual = abs(_rescale(pts - frozen.pts, _NS, track.source_rate) - elapsed)
-                track.residual_max = min(_LIMIT, max(track.residual_max, total_residual))
-                if total_residual > min(250_000_000, 50_000_000 + elapsed // 500):
-                    track.count("incoherent")
-                    track.rejected_clock = True
-                    return
+            if track.frozen is not None and not self._coherent(track, track.frozen, candidate):
+                track.count("incoherent")
+                track.rejected_clock = True
+                return
         track.latest = candidate
         track.rejected_clock = False
         track.count("accepted")
-        if self._mode != "pending":
+        if self._mode == "source_sender_report":
             track.count("late_ignored")
+        return kind
 
-    def _freeze(self):
-        if self._mode != "pending":
-            return
+    def _anchor(self, now):
         candidates = [track.latest for track in self._tracks.values()]
-        now = _ns(self._clock())
-        ready = all(
-            item is not None and 0 <= now - item.received <= _SR_AGE_NS for item in candidates
-        ) and all(track.first_pts is not None for track in self._tracks.values())
-        if ready:
-            first = min(candidates, key=lambda item: item.received)
-            ready = all(
-                abs(_rescale(item.ntp - first.ntp, _NS, _NTP) - (item.received - first.received))
-                <= _PAIR_ERROR_NS
-                for item in candidates
-            )
-            for track in self._tracks.values():
-                ready &= abs(track.first_pts - track.latest.pts) <= track.source_rate * 60
-                initial = (
-                    first.received
-                    + _rescale(track.latest.ntp - first.ntp, _NS, _NTP)
-                    + _rescale(track.first_pts - track.latest.pts, _NS, track.source_rate)
-                )
-                ready &= abs(initial - track.first_receipt) <= _INITIAL_ERROR_NS
-        if ready:
-            self._mode, self._reference = "source_sender_report", first
-            for track in self._tracks.values():
-                track.frozen = track.latest
+        if any(
+            track.first_pts is None
+            or track.rejected_clock
+            or track.latest is None
+            or not 0 <= now - track.latest.received <= _SR_AGE_NS
+            for track in self._tracks.values()
+        ):
+            return
+        first = min(candidates, key=lambda item: item.received)
+        offsets = {}
+        for kind, track in self._tracks.items():
+            anchor = track.latest
+            relative = _rescale(anchor.ntp - first.ntp, _NS, _NTP)
+            if abs(relative - (anchor.received - first.received)) > _PAIR_ERROR_NS:
+                return
+            distance = _rescale(track.first_pts - anchor.pts, _NS, track.source_rate)
+            if abs(distance) > 60 * _NS + (now - track.first_receipt):
+                return
+            offsets[kind] = first.received + relative + distance - track.first_receipt
+            if abs(offsets[kind]) > _INITIAL_ERROR_NS:
+                return
+        if self._mode == "pending":
+            self._reference = first
         else:
-            self._mode = "receiver_estimated"
+            # Keep the established audio sample clock and RTCP axes exact.
+            # Only relative phase matters. Start beyond all projected video
+            # timestamps, including an access unit whose send is in flight.
+            video = self._tracks["video"]
+            delta = offsets["video"] - offsets["audio"]
+            if abs(delta) > _PAIR_ERROR_NS:
+                return
+            video.correction_target = delta
+            video.correction_start = max(
+                video.first_receipt, video.projected_until, *(item.received for item in candidates)
+            )
+        self._mode = "source_sender_report"
+        for track in self._tracks.values():
+            track.frozen = track.latest
 
     def _presentation_ns(self, track, pts):
         if not _integer(pts) or track.first_pts is None:
             raise TimelineError("unobserved_track")
-        self._freeze()
-        if self._mode == "source_sender_report":
+        if self._mode == "pending":
+            self._anchor(_ns(self._clock()))
+            if self._mode == "pending":
+                self._mode = "receiver_estimated"
+        if self._reference is not None:
             anchor, reference = track.frozen, self._reference
             return (
                 reference.received
+                + self._epoch_shift
                 + _rescale(anchor.ntp - reference.ntp, _NS, _NTP)
                 + _rescale(pts - anchor.pts, _NS, track.source_rate)
             )
-        return track.first_receipt + _rescale(pts - track.first_pts, _NS, track.source_rate)
+        estimated = track.first_receipt + _rescale(pts - track.first_pts, _NS, track.source_rate)
+        track.projected_until = max(track.projected_until, estimated)
+        if not track.correction_target:
+            return estimated + self._epoch_shift
+        # Slew over at least three seconds with at most a 20% change of
+        # video pace. The ramp is a function of source time, so repeated
+        # queries, historical packets and all fragments of an AU agree.
+        duration = max(3 * _NS, abs(track.correction_target) * 5)
+        elapsed = min(duration, max(0, estimated - track.correction_start))
+        correction = _rescale(track.correction_target, elapsed, duration)
+        if estimated == track.projected_until:
+            track.correction = correction
+        return estimated + correction + self._epoch_shift
 
     def presentation(self, kind, *, capture_epoch, source_pts):
         return self._presentation_ns(self._track(kind, capture_epoch), source_pts) / _NS
@@ -339,6 +407,8 @@ class LiveTimeline:
                 "confidence": confidence,
                 "sr_age_ms": None if age is None else min(3_600_000, age // 1_000_000),
                 "sr_residual_us_max": track.residual_max // 1000,
+                "correction_us": _rescale(track.correction, 1, 1000),
+                "target_correction_us": _rescale(track.correction_target, 1, 1000),
                 "counters": dict(track.counters),
             }
         return {
