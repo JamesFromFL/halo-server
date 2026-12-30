@@ -509,7 +509,7 @@ def test_logout_supersedes_login_in_progress(tmp_path):
     assert store.load().ring_token is None
 
 
-def test_restore_clears_only_definitively_rejected_credentials(tmp_path):
+def test_restore_preserves_credentials_on_ambiguous_sdk_authentication_error(tmp_path):
     store = CredentialStore(tmp_path / "credentials.json")
     store.save_session({"refresh_token": "old"}, "person@example.com")
     rejected = _ManagedClient(
@@ -521,7 +521,8 @@ def test_restore_clears_only_definitively_rejected_credentials(tmp_path):
     assert manager.restore() is None
 
     assert rejected.stopped is True
-    assert store.load().ring_token is None
+    assert store.load().ring_token == {"refresh_token": "old"}
+    assert not manager.sign_in_needed
 
 
 def test_restore_preserves_credentials_on_ring_session_406(tmp_path):

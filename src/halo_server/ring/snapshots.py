@@ -22,8 +22,10 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import aiohttp
+from ring_doorbell.const import OAuth
 from ring_doorbell.exceptions import RingError
 
+from halo_server.ring.auth_refresh import check_refresh_response
 from halo_server.ring.power import MAINS_ONLY_KINDS
 
 MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
@@ -346,10 +348,16 @@ class SnapshotHttpSession:
             raise SnapshotError("Snapshot authority was retired", reason="authority_retired")
         image = limit == MAX_SNAPSHOT_BYTES
         stage = "image" if image else "timestamps" if limit is not None else "token"
+        grant = kwargs.get("data")
+        refresh = (
+            method.upper() == "POST"
+            and str(url) == OAuth.ENDPOINT
+            and isinstance(grant, dict)
+            and grant.get("grant_type") == "refresh_token"
+        )
         if limit is None:
-            if budget is None:
+            if budget is None and not refresh:
                 return await self._session.request(method, url, **kwargs)
-            from ring_doorbell.const import OAuth
 
             if method.upper() != "POST" or str(url) != OAuth.ENDPOINT:
                 raise SnapshotError(
@@ -381,7 +389,14 @@ class SnapshotHttpSession:
         if budget is not None:
             status = getattr(response, "status", None)
             budget.http_status = status if type(status) is int and 100 <= status <= 599 else None
-        return _SnapshotResponse(response, limit, budget, image)
+        bounded = _SnapshotResponse(response, limit, budget, image)
+        if refresh:
+            try:
+                await check_refresh_response(bounded)
+            except BaseException:
+                response.close()
+                raise
+        return bounded
 
     @property
     def closed(self) -> bool:

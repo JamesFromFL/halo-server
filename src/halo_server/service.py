@@ -7,6 +7,7 @@ import concurrent.futures
 import contextlib
 import logging
 import math
+import random
 import threading
 import time
 import uuid
@@ -392,8 +393,11 @@ class HaloService:
         client = self._sessions.active_client
         return id(client) if client is not None else None
 
+    def _sign_in_needed(self) -> bool:
+        return getattr(self._sessions, "sign_in_needed", False) is True
+
     def _account_authority_current(self) -> bool:
-        if self._stop_requested.is_set():
+        if self._stop_requested.is_set() or self._sign_in_needed():
             return False
         return self._media_client is self._sessions.active_client and (
             not hasattr(self._sessions, "active_scope")
@@ -667,6 +671,9 @@ class HaloService:
                 if client is not None:
                     return await self._reconcile_account_integrations(client)
 
+                if self._sign_in_needed():
+                    self._last_account_error = "Ring sign-in needed"
+                    return False
                 retry = await owned_thread(self._sessions.has_stored_credentials)
                 self._last_account_error = (
                     "Ring session restore is temporarily unavailable; retrying" if retry else None
@@ -732,7 +739,9 @@ class HaloService:
         try:
             while not self._stop_requested.is_set():
                 try:
-                    await asyncio.wait_for(self._stop_requested.wait(), timeout=delay)
+                    await asyncio.wait_for(
+                        self._stop_requested.wait(), timeout=random.uniform(delay * 0.8, delay)
+                    )
                     return
                 except TimeoutError:
                     pass
@@ -1164,7 +1173,9 @@ class HaloService:
                     and self._account_integrations_ready
                     and authority_current
                 ),
-                "last_error": self._last_account_error,
+                "last_error": (
+                    "Ring sign-in needed" if self._sign_in_needed() else self._last_account_error
+                ),
             },
             "events": {
                 "connection": self._event_state
@@ -1369,8 +1380,14 @@ class HaloService:
         ):
             raise AdminProtocolError("account_changed", "The observed Ring account changed")
 
-    async def _logout(self, *, expected_epoch: str | None = None) -> dict[str, Any]:
+    async def _logout(
+        self, *, expected_epoch: str | None = None, rejected_client=None
+    ) -> dict[str, Any]:
         async with self._session_change_lock:
+            if rejected_client is not None and (
+                self._sessions.active_client is not rejected_client or not self._sign_in_needed()
+            ):
+                return self.status()
             self._check_owner_epoch(expected_epoch)
             self._invalidate_media_access()
             self._accept_events = False
@@ -1407,7 +1424,12 @@ class HaloService:
             self._account_integrations_ready = False
             logout_error: CredentialStoreError | None = None
             try:
-                await owned_thread(self._sessions.logout)
+                if rejected_client is not None:
+                    # Retire media, devices and listeners without erasing the
+                    # saved profile, unlike an owner-requested sign-out.
+                    await owned_thread(self._sessions.shutdown)
+                else:
+                    await owned_thread(self._sessions.logout)
             except CredentialStoreError as exc:
                 logout_error = exc
             self._event_state = EventConnectionState.OFFLINE
@@ -1754,10 +1776,19 @@ class HaloService:
             await self._device_monitor.reconcile()
             await self._refresh_active_inventory()
 
+    async def _retire_rejected_session(self, client) -> None:
+        try:
+            await self._logout(rejected_client=client)
+        except Exception:
+            _log.exception("Rejected Ring session cleanup failed")
+
     async def _refresh_active_inventory(self) -> None:
         if self._stop_requested.is_set():
             return
         client = self._sessions.active_client
+        if client is not None and self._sign_in_needed():
+            await self._retire_rejected_session(client)
+            return
         refresh = getattr(client, "refresh_devices", None)
         if (
             client is None
@@ -1773,7 +1804,10 @@ class HaloService:
             raise
         except Exception:
             if self._sessions.active_client is client:
-                _log.exception("Ring camera inventory refresh failed")
+                if self._sign_in_needed():
+                    await self._retire_rejected_session(client)
+                else:
+                    _log.exception("Ring camera inventory refresh failed")
             return
 
         receipt = getattr(client, "_last_device_update_receipt", None)

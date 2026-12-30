@@ -13,6 +13,7 @@ from typing import Any
 from halo_server.account_scope import AccountScope, new_profile_id
 from halo_server.camera_lighting import camera_lighting_receipt
 from halo_server.camera_privacy import ring_privacy_receipt
+from halo_server.ring.auth_refresh import RingSignInRequired
 from halo_server.ring.credentials import CredentialStore, CredentialStoreError
 from halo_server.ring.inventory import indexed_device, update_inventory
 from halo_server.ring.lighting import LightingReservation
@@ -74,7 +75,12 @@ class RingClient:
 
     @property
     def is_authenticated(self) -> bool:
-        return self._authenticated and self._ring is not None
+        return self._authenticated and self._ring is not None and not self.sign_in_needed
+
+    @property
+    def sign_in_needed(self) -> bool:
+        auth = getattr(self._ring, "auth", None)
+        return getattr(auth, "_halo_sign_in_needed", False) is True
 
     @property
     def all_devices(self) -> list:
@@ -481,6 +487,7 @@ class RingSessionManager:
         self._lock = threading.RLock()
         self._generation = 0
         self._client: RingClient | None = None
+        self._sign_in_needed = False
         self._account_email: str | None = None
         self._active_scope: AccountScope | None = None
         self._pending_clients: dict[int, RingClient] = {}
@@ -511,6 +518,11 @@ class RingSessionManager:
     def is_current(self, client: RingClient, scope: AccountScope) -> bool:
         with self._lock:
             return self._client is client and self._active_scope == scope
+
+    @property
+    def sign_in_needed(self) -> bool:
+        with self._lock:
+            return self._sign_in_needed or getattr(self._client, "sign_in_needed", False) is True
 
     def has_stored_credentials(self) -> bool:
         """Return whether a cached Ring session is available for restoration."""
@@ -560,7 +572,10 @@ class RingSessionManager:
         return candidate
 
     def restore(self, *, admission: Callable[[], bool] | None = None) -> RingClient | None:
-        generation = self._begin_operation(admission)
+        with self._lock:
+            if self.sign_in_needed:
+                return None
+            generation = self._begin_operation(admission)
         stored = self._credentials.load()
         with self._lock:
             if generation != self._generation:
@@ -583,9 +598,13 @@ class RingSessionManager:
             raise
         except Exception as exc:
             _stop_quietly(candidate)
-            if _should_clear_cached_token(exc):
-                _log.info("Stored Ring session was rejected; cached credentials were cleared")
-                self._clear_rejected_if_current(generation)
+            if isinstance(exc, RingSignInRequired):
+                # Profile and token share one credential revision. Only an
+                # explicit logout may erase the owner's profile and pairings.
+                with self._lock:
+                    if generation == self._generation and self._client is None:
+                        self._sign_in_needed = True
+                _log.info("Stored Ring session was rejected; sign-in needed")
             else:
                 _log.warning(
                     "Stored Ring session restore failed with %s; cached credentials preserved",
@@ -611,6 +630,7 @@ class RingSessionManager:
             self._active_scope = None
             try:
                 self._credentials.clear()
+                self._sign_in_needed = False
             except BaseException as exc:
                 clear_error = exc
         _stop_quietly(client)
@@ -621,6 +641,7 @@ class RingSessionManager:
 
     def shutdown(self) -> None:
         with self._lock:
+            self._sign_in_needed = self.sign_in_needed
             self._generation += 1
             pending = self._take_pending_locked()
             client = self._client
@@ -687,18 +708,10 @@ class RingSessionManager:
             candidate.activate_token_persistence(persist)
             previous = self._client
             self._client = candidate
+            self._sign_in_needed = False
             self._account_email = email or None
             self._active_scope = scope
             return previous
-
-    def _clear_rejected_if_current(self, generation: int) -> None:
-        with self._lock:
-            active = self._client
-            if generation != self._generation or (active is not None and active.is_authenticated):
-                return
-            self._credentials.clear()
-            self._account_email = None
-            self._active_scope = None
 
 
 def _stop_quietly(client: RingClient | None) -> None:
@@ -738,9 +751,3 @@ def is_ring_session_rejected(exc: Exception) -> bool:
         and "/clients_api/session" in message
         and "Not Acceptable" in message
     )
-
-
-def _should_clear_cached_token(exc: Exception) -> bool:
-    from ring_doorbell import AuthenticationError
-
-    return isinstance(exc, AuthenticationError)
