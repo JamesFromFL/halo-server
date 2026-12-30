@@ -8,6 +8,8 @@ This public snapshot replaces the original camera and network identifiers
 with synthetic fixtures. The sign-in worker refuses to contact Ring and the
 physical launcher refuses to run with this identity. Hardware procedures below
 describe the private lab build. Use only the offline checks in this snapshot.
+Event tests supply a simulated push receiver. This snapshot contains no
+Firebase API key and requires no Google project configuration for tests.
 
 ## Reproduce the offline checks
 

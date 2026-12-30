@@ -93,7 +93,7 @@ test('overlapping credential updates persist in arrival order and shutdown drain
   assert.equal(f.account.status().state,'closed');assert.equal(f.counts.tickets,0);
 });
 
-function sdkFixture() {
+function sdkFixture(withReceiver=true) {
   const onRefreshTokenUpdated=new Subject<{newRefreshToken:string}>(),onSession=new Subject();
   const requests:Array<{url:string;method?:string;json?:object}>=[];const credentials:unknown[]=[];const events:unknown[]=[];const secrets:string[]=[];const diagnostics:string[]=[];
   const listeners=new Map<string,(value:any)=>void>();let destroyed=0,apiCreated=0,camerasCreated=0,pushReceiversCreated=0,inventoryReads=0;
@@ -105,7 +105,10 @@ function sdkFixture() {
   requests.push(input);return input.url===appApi('clap/ticket/request/signalsocket')?{ticket:'PRIVATE-TICKET'}:{};}};
   const push={whenReady:Promise.resolve(),fcmToken:'PRIVATE-FCM',onNotification(fn:(v:any)=>void){listeners.set('message',fn);return()=>listeners.delete('message');},
     onCredentialsChanged(fn:(v:any)=>void){listeners.set('credentials',fn);return()=>listeners.delete('credentials');},on(name:string,fn:(v:any)=>void){listeners.set(name,fn);return()=>listeners.delete(name);},async connect(){},destroy(){destroyed++;}};
-  const bindings={createApi(){apiCreated++;return{restClient:rest,onRefreshTokenUpdated,disconnect(){}};},createPush(){pushReceiversCreated++;return push;},
+  const bindings={createApi(){apiCreated++;return{restClient:rest,onRefreshTokenUpdated,disconnect(){}};},createPush:withReceiver ? (config:object)=>{
+    assert.deepEqual(Object.keys(config).sort(),['credentials','debug']);
+    pushReceiversCreated++;return push;
+  } : undefined,
     createCamera(data:CameraData,isDoorbot:boolean,scoped:any){camerasCreated++;return new RingCamera(data,isDoorbot,scoped,true);}} as unknown as SdkAccountBindings;
   let failures=0;
   const callbacks:AccountCallbacks={notification:e=>events.push(e),failure(){failures++;},diagnostic:c=>diagnostics.push(c),async refreshToken(t){secrets.push(t);},async pushCredentials(c){credentials.push(c);}};
@@ -114,6 +117,17 @@ function sdkFixture() {
     setInventory(value:ReturnType<typeof inventory>){currentInventory=value;},
     get counts(){return{destroyed,apiCreated,camerasCreated,pushReceiversCreated,inventoryReads,failures};}};
 }
+test('missing push binding prevents event subscriptions while offline inventory remains usable',async()=>{
+  const f=sdkFixture(false);
+  try {
+    const raw=await f.transport.fetchRingDevices(new AbortController().signal);
+    assert.throws(()=>f.transport.selectCamera(raw.allCameras[1] as CameraData,true,true),/account-push-binding-required/);
+    assert.equal(f.transport.selectCamera(raw.allCameras[1] as CameraData,true,false),undefined);
+    assert.equal(f.counts.camerasCreated,0);
+    assert.equal(f.counts.pushReceiversCreated,0);
+    assert.deepEqual(f.requests,[]);
+  } finally {await f.transport.close();}
+});
 test('actual SDK camera constructor integration subscribes only selected ID and push registration uses public API',async()=>{
   const f=sdkFixture();const raw=await f.transport.fetchRingDevices(new AbortController().signal);assert.equal(f.counts.camerasCreated,0);
   f.transport.selectCamera(raw.allCameras[1] as CameraData,true,true);await f.transport.startEvents(new AbortController().signal);

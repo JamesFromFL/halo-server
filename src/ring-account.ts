@@ -10,7 +10,7 @@ import {appApi, clientApi} from 'ring-client-api/rest-client';
 import type {RingRestClient} from 'ring-client-api/rest-client';
 import {useLogger} from 'ring-client-api/util';
 import {EMPTY} from 'rxjs';
-import {PushReceiver} from '@eneris/push-receiver';
+import type {PushReceiver} from '@eneris/push-receiver';
 import type {Credentials} from '@eneris/push-receiver/dist/types.js';
 import {SafetyError, systemClock} from './safety.ts';
 import type {Clock} from './safety.ts';
@@ -296,7 +296,8 @@ export interface SdkAccountRuntime {
 }
 export interface SdkAccountBindings {
   createApi?(options: RingApiOptions & {refreshToken: string}): Pick<RingApi, 'restClient'|'onRefreshTokenUpdated'|'disconnect'>;
-  createPush(options: ConstructorParameters<typeof PushReceiver>[0]): Pick<PushReceiver,
+  // The host owns receiver configuration. Offline tests supply a local double.
+  createPush(options: Pick<ConstructorParameters<typeof PushReceiver>[0], 'credentials'|'debug'>): Pick<PushReceiver,
     'whenReady'|'onNotification'|'onCredentialsChanged'|'on'|'connect'|'destroy'|'fcmToken'>;
   createCamera?(data: CameraData, isDoorbot: boolean, rest: RingRestClient): RingCamera;
 }
@@ -313,15 +314,15 @@ export function createRingSdkAccountTransport(options: SdkAccountTransportOption
   options.runtime.assertAuthorized();
   // Public SDK logging hook. This factory belongs in its own supervised account host.
   useLogger({logInfo(){},logError(){}});
-  const bindings=options.bindings??{createPush:(config:ConstructorParameters<typeof PushReceiver>[0])=>new PushReceiver(config)};
-  const createApi=bindings.createApi??((config:RingApiOptions&{refreshToken:string})=>new RingApi(config));
+  const bindings=options.bindings;
+  const createApi=bindings?.createApi??((config:RingApiOptions&{refreshToken:string})=>new RingApi(config));
   const api=createApi({refreshToken:options.refreshToken,systemId:options.systemId,controlCenterDisplayName:'Halo single-camera qualification',debug:false} as RingApiOptions&{refreshToken:string});
   const rest=api.restClient;let closed=false,push:ReturnType<SdkAccountBindings['createPush']>|undefined,camera:RingCamera|undefined;
   const disposers:Array<()=>void>=[];const operations=new Set<Promise<unknown>>();const abort=new AbortController();
   let selectedId:number|undefined;
   const track=<T>(p:Promise<T>)=>{operations.add(p);void p.finally(()=>operations.delete(p)).catch(()=>{});return p;};
   const guard=()=>{if(closed)throw new SafetyError('account-transport-closed');options.runtime.assertAuthorized();};
-  const http=bindings.createApi ? undefined : singleAttemptSdk();
+  const http=bindings?.createApi ? undefined : singleAttemptSdk();
   // Reuse the SDK's cached auth, hardware identity and token rotation. One
   // application session for this account run, no session per privacy read.
   let session: Promise<void>|undefined, rotation: Promise<void>|undefined;
@@ -364,7 +365,9 @@ export function createRingSdkAccountTransport(options: SdkAccountTransportOption
   return {
     fetchRingDevices:signal=>track(inventory(signal)),
     selectCamera(data,isDoorbot,monitorEvents){
-      guard();if(camera||selectedId!==undefined)throw new SafetyError('only-one-camera');selectedId=data.id;
+      guard();if(camera||selectedId!==undefined)throw new SafetyError('only-one-camera');
+      if(monitorEvents&&!bindings?.createPush)throw new SafetyError('account-push-binding-required');
+      selectedId=data.id;
       if(!monitorEvents)return;
       // The constructor subscribes to selected-camera ding+motion only. No full account graph or 65s active-ding timer is created.
       const scopedRest={onSession:EMPTY,request:(input:{url:string;method?:string})=>{
@@ -372,14 +375,14 @@ export function createRingSdkAccountTransport(options: SdkAccountTransportOption
         if(input.method!=='POST'||!allowed.includes(input.url))return Promise.reject(new SafetyError('camera-rest-scope-denied'));
         const task=request(input.url,'POST');subscriptions.push(task);return task;
       }} as unknown as RingRestClient;
-      camera=bindings.createCamera?bindings.createCamera(data,isDoorbot,scopedRest):new RingCamera(data,isDoorbot,scopedRest,true);return camera;
+      camera=bindings?.createCamera?bindings.createCamera(data,isDoorbot,scopedRest):new RingCamera(data,isDoorbot,scopedRest,true);return camera;
     },
     async startEvents(signal){
-      guard();if(!camera)throw new SafetyError('account-events-not-authorized');
+      guard();if(!camera||!bindings?.createPush)throw new SafetyError('account-events-not-authorized');
       options.callbacks.diagnostic?.('account-event-subscriptions-started');
       await Promise.all(subscriptions);guard();if(signal.aborted)throw new SafetyError('account-transport-closed');
       options.callbacks.diagnostic?.('account-push-connection-started');
-      push=bindings.createPush({firebase:{apiKey:'AIzaSyCv-hdFBmmdBBJadNy-TFwB-xN_H5m3Bk8',projectId:'ring-17770',messagingSenderId:'876313859327',appId:'1:876313859327:android:e10ec6ddb3c81f39'},credentials:options.pushCredentials,debug:false});
+      push=bindings.createPush({credentials:options.pushCredentials,debug:false});
       const receiver=push;
       const connect=receiver.connect.bind(receiver);
       let connectionAttempted=false;
