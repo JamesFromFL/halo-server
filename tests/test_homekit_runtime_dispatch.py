@@ -169,7 +169,6 @@ async def test_owned_negative_error_reply_is_delivered_without_granting_authorit
 async def test_late_known_reply_cannot_resurrect_request_or_change_reply_contract(
     tmp_path, monkeypatch, malformed
 ):
-    monkeypatch.setattr("halo_server.homekit.runtime.REQUEST_SECONDS", 0.05)
     kind = "shutdown_ack" if malformed else "pong"
     entry = _child(
         tmp_path,
@@ -182,6 +181,9 @@ async def test_late_known_reply_cannot_resurrect_request_or_change_reply_contrac
     )
     try:
         await runtime.start()
+        # The short deadline tests a delayed pong. Give the real Node child
+        # the normal hello deadline before timing either ping.
+        monkeypatch.setattr("halo_server.homekit.runtime.REQUEST_SECONDS", 0.05)
         with pytest.raises(TimeoutError):
             await runtime.request("ping", {}, expected="pong")
         assert not runtime._pending
