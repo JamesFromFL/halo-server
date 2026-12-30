@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import logging
 import math
+import re
+import threading
 from dataclasses import asdict, dataclass
 from typing import Any
+
+from ring_doorbell.doorbot import RingDoorBell
 
 from halo_server.media.ring_speaker import supports_ring_camera_intercom
 
@@ -16,14 +20,19 @@ MAX_DEVICE_KIND_UNITS = 128
 MAX_DEVICE_MODEL_UNITS = 128
 SDK_MODEL_FALLBACKS = {
     "stickup_cam_mini_v3": "Unknown Stickup Cam",
+    "cocoa_camera_v3": "Outdoor Cam Pro",
 }
 # The observed mini_v3 is Halo's 2K Indoor Cam Plus media override; Ring's
 # public product contract includes a siren, but its internal-kind map is private.
 INFERRED_KIND_CAPABILITY_FALLBACKS = {
     "stickup_cam_mini_v3": frozenset({"siren"}),
+    # ring-doorbell 0.11.2 OUTDOOR_CAM_PRO_KINDS. The 0.9.14 SDK lacks this entry.
+    "cocoa_camera_v3": frozenset({"siren", "video", "motion_detection"}),
 }
 
 _log = logging.getLogger(__name__)
+_unknown_models: dict[tuple[bool, str], str] = {}
+_model_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -48,6 +57,30 @@ class DeviceSummary:
         return asdict(self)
 
 
+def inventory_model(device) -> str:
+    """Resolve a staged SDK wrapper once, before its inventory is published."""
+    kind = _safe_attr(device, "kind")
+    if not isinstance(kind, str):
+        return ""
+    if kind in SDK_MODEL_FALLBACKS:
+        return SDK_MODEL_FALLBACKS[kind]
+    stickup = device.family == "stickup_cams"
+    # The pinned SDK logs the raw kind itself on an unknown Stick Up Cam.
+    # Never pass arbitrary text through to that diagnostic.
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", kind):
+        return "Unknown Stickup Cam" if stickup else "Unknown Doorbell"
+    key = stickup, kind
+    with _model_lock:
+        if key in _unknown_models:
+            return _unknown_models[key]
+        model = _text_attr(device, "model", maximum_units=MAX_DEVICE_MODEL_UNITS)
+        if model in {"Unknown Stickup Cam", "Unknown Doorbell"}:
+            _unknown_models[key] = model
+            if not stickup:
+                _log.warning("Unknown Ring doorbell kind: %s", kind)
+        return model
+
+
 def summarize_device(device: Any) -> DeviceSummary | None:
     """Serialize a Ring camera without exposing arbitrary SDK attributes."""
     family = _text_attr(device, "family")
@@ -59,7 +92,16 @@ def summarize_device(device: Any) -> DeviceSummary | None:
     kind = _text_attr(device, "kind", maximum_units=MAX_DEVICE_KIND_UNITS)
     model = SDK_MODEL_FALLBACKS.get(kind)
     if model is None:
-        model = _text_attr(device, "model", maximum_units=MAX_DEVICE_MODEL_UNITS)
+        publication = _safe_attr(_safe_attr(device, "_ring"), "_devices")
+        models = _safe_attr(publication, "_halo_models")
+        if isinstance(models, dict):
+            model = models.get((family, device_id, kind))
+    if model is None:
+        model = (
+            inventory_model(device)
+            if isinstance(device, RingDoorBell)
+            else _text_attr(device, "model", maximum_units=MAX_DEVICE_MODEL_UNITS)
+        )
     has_light = has_ring_camera_capability(device, "light")
     has_siren = has_ring_camera_capability(device, "siren")
     status = _safe_attr(device, "connection_status")

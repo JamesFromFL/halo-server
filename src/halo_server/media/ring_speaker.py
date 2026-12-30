@@ -11,7 +11,7 @@ from halo_server.ring import webrtc
 from halo_server.sdk_contracts import RING_VERSION
 
 RING_DOORBELL_SPEAKER_VERSIONS = frozenset({RING_VERSION})
-VALIDATED_INTERCOM_VIDEO_KINDS = frozenset({"stickup_cam_mini_v3"})
+VALIDATED_INTERCOM_VIDEO_KINDS = frozenset({"stickup_cam_mini_v3", "cocoa_camera_v3"})
 DEFAULT_SPEAKER_TIMEOUT = 5.0
 _SESSION_POLL_SECONDS = 0.01
 _SPEAKER_STATE_ATTRIBUTE = "_halo_camera_speaker_activated"

@@ -231,7 +231,7 @@ def test_observed_mini_v3_is_an_explicit_halo_override_not_a_pinned_sdk_kind():
 
     assert kind not in PINNED_STICKUP_KINDS
     assert camera.has_capability("video") is False
-    assert {kind} == VALIDATED_INTERCOM_VIDEO_KINDS
+    assert {kind, "cocoa_camera_v3"} == VALIDATED_INTERCOM_VIDEO_KINDS
     assert supports_ring_camera_snapshot(camera) is True
     assert supports_ring_camera_intercom(camera) is True
     assert summary is not None

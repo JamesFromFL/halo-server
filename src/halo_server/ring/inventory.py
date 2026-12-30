@@ -103,6 +103,8 @@ async def update_inventory(ring, *, check_current, clock) -> float:
     from ring_doorbell.const import DEVICES_ENDPOINT
     from ring_doorbell.ring import Ring
 
+    from halo_server.ring.devices import inventory_model
+
     if not isinstance(ring, Ring):
         # Test/custom clients implementing the public update interface.
         await ring.async_update_data()
@@ -121,6 +123,13 @@ async def update_inventory(ring, *, check_current, clock) -> float:
     check_current()
     staged.devices_data = _index_device_inventory(response.json(), ring.devices_data)
     refreshed = staged.devices()
+    # Surviving wrappers retain their identity. Cache only the model on this
+    # publication, before replacing wrappers or rebinding their SDK owner.
+    refreshed._halo_models = {
+        (device.family, str(device.id), device.kind): inventory_model(device)
+        for device in refreshed.all_devices
+        if device.family in _CAMERA_FAMILIES
+    }
     previous = ring.devices()
     old_rows = ring.devices_data
     for family in refreshed:
