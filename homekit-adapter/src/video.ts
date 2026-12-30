@@ -135,7 +135,12 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
         !Buffer.isBuffer(bytes) || bytes.length < 4 || bytes.length > 8 * 1024 * 1024 ||
         bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) throw new ProtocolError("snapshot-unavailable");
       job.finish(undefined, bytes);
-    })().catch(error => {this.report("snapshot", error); job.finish(HAPStatus.SERVICE_COMMUNICATION_FAILURE);});
+    })().catch(error => {
+      this.report("snapshot", error);
+      // Match CameraController's response when snapshots are disabled in Home.
+      job.finish(error instanceof ProtocolError && error.code === "snapshot-policy-denied"
+        ? HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE : HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    });
   }
   private report(stage: string, error: unknown): void {
     const code = error instanceof ProtocolError && diagnosticCodes.has(error.code) ? error.code : "operation-failed";

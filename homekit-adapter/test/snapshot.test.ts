@@ -5,7 +5,7 @@ import {Characteristic, HAPStatus, ResourceRequestReason, Service} from '@homebr
 import {CameraAccessory} from '../src/camera.js';
 import {HapVideoDelegate} from '../src/video.js';
 import {AdapterSession, type CameraDelegate, type NativeCamera, type SnapshotReason} from '../src/session.js';
-import {validateDirection, type CameraPolicy, type Envelope, type JsonObject, type Kind} from '../src/protocol.js';
+import {ProtocolError, validateDirection, type CameraPolicy, type Envelope, type JsonObject, type Kind} from '../src/protocol.js';
 const image=Buffer.from([0xff,0xd8,0x01,0xff,0xd9]);
 const tick=():Promise<void>=>new Promise(resolve=>setImmediate(resolve));
 function fixture() {
@@ -32,6 +32,25 @@ for (const [reason,expected] of [[ResourceRequestReason.PERIODIC,'periodic'],[Re
     await f.delegate.close();
   });
 }
+
+test('public controller distinguishes privacy denials from a broken snapshot source and recovers', async () => {
+  const f = fixture();
+  const camera = new CameraAccessory({camera_id:'front', accessory_id:'00000000-0000-0000-0000-000000000002',
+    username:'02:11:22:33:44:55', doorbell:false, audio:null}, f.info, {native:f.native});
+  const request = () => camera.controller.handleSnapshotRequest(240, 320, undefined, ResourceRequestReason.PERIODIC);
+  try {
+    f.handler(async () => { throw new ProtocolError('snapshot-policy-denied'); });
+    await assert.rejects(request(), value => value === HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE);
+    f.handler(async () => { throw new ProtocolError('snapshot-unavailable'); });
+    await assert.rejects(request(), value => value === HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    f.handler(async () => image);
+    assert.deepEqual(await request(), image);
+    assert.equal(f.calls.length, 3);
+  } finally {
+    camera.retire();
+    await camera.closeStreams();
+  }
+});
 
 test('real public CameraController invokes bounded JPEG delegate without publication',async()=>{
   const f=fixture();const camera=new CameraAccessory({camera_id:'front',accessory_id:'00000000-0000-0000-0000-000000000002',username:'02:11:22:33:44:55',doorbell:false,audio:null},f.info,{native:f.native});
