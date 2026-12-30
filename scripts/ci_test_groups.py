@@ -21,6 +21,10 @@ def group_for_file(filename: str) -> str:
     letter = match[1]
     if path.parts[:2] == ("tests", "hub") or letter <= "g":
         return GROUPS[0]
+    # The end-to-end recording cases take about 75 seconds. Run them with
+    # the smaller media group to keep both under the five-minute deadline.
+    if filename == "tests/test_homekit_recording_s12_composed.py":
+        return GROUPS[2]
     if letter == "h":
         return GROUPS[1]
     if letter <= "q":

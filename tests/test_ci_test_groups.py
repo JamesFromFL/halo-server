@@ -57,6 +57,17 @@ def test_valid_partition_is_disjoint_exhaustive_and_includes_hub():
     assert manifest["groups"]["group-1"]["files"][0] == "tests/hub/test_hub.py"
 
 
+def test_recording_integration_cases_run_once_in_the_media_group():
+    recording = "tests/test_homekit_recording_s12_composed.py"
+    cases = [(f"{recording}::test_{index}", recording) for index in range(2)]
+    manifest = module.partition(ITEMS + cases)
+    groups = manifest["groups"]
+    assert groups["group-2"]["files"] == ["tests/test_homekit.py"]
+    assert groups["group-3"]["files"].count(recording) == 1
+    assert groups["group-3"]["nodeids"][-2:] == [node for node, _ in cases]
+    assert manifest["case_count"] == len(ITEMS) + len(cases)
+
+
 @pytest.mark.parametrize(
     "path",
     [
