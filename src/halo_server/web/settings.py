@@ -19,13 +19,23 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from halo_server.paths import open_private_directory
+from halo_server.paths import PathSecurityError, open_private_directory
 from halo_server.private_json import PrivateJsonError, PrivateJsonStore
 from halo_server.web.defaults import DEFAULT_WEB_PORT
+
+RENEW_CERTIFICATE = "halo-server web configure --renew-certificate"
+EXPIRY_WARNING = timedelta(days=30)
 
 
 class WebSettingsError(PrivateJsonError):
     pass
+
+
+class WebCertificateExpired(WebSettingsError):
+    def __init__(self):
+        super().__init__(
+            f"Web certificate expired. To create a new local certificate, run {RENEW_CERTIFICATE}"
+        )
 
 
 class WebSettingsConflict(WebSettingsError):
@@ -120,7 +130,7 @@ def web_directory(paths):
     return Path(paths.state_directory) / "web"
 
 
-def _read_file(directory, name):
+def _read_file(directory, name, *, leaf_only=False):
     descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     try:
         info = os.fstat(descriptor)
@@ -132,6 +142,18 @@ def _read_file(directory, name):
             or info.st_size > 65536
         ):
             raise WebSettingsError("Private web certificate file is unsafe")
+        if leaf_only:
+            # Doctor needs only the public leaf. Do not read ahead into the key.
+            with os.fdopen(descriptor, "rb", buffering=0, closefd=False) as stream:
+                leaf = bytearray()
+                while len(leaf) < info.st_size:
+                    line = stream.readline(info.st_size - len(leaf))
+                    if not line or b"PRIVATE KEY" in line:
+                        break
+                    leaf.extend(line)
+                    if line.strip() == b"-----END CERTIFICATE-----":
+                        return bytes(leaf)
+            raise WebSettingsError("Web certificate is invalid")
         data = os.read(descriptor, 65537)
         if len(data) != info.st_size:
             raise WebSettingsError("Private web certificate file changed")
@@ -162,6 +184,41 @@ def _write_file(directory, name, body):
             os.unlink(temporary, dir_fd=directory)
 
 
+def certificate_status(expires_at):
+    """Recompute age from the applied certificate even after months of uptime."""
+    remaining = datetime.fromtimestamp(expires_at, UTC) - datetime.now(UTC)
+    if remaining > EXPIRY_WARNING:
+        return {"status": "pass", "code": "valid"}
+    expired = remaining <= timedelta(0)
+    return {
+        "status": "fail" if expired else "warn",
+        "code": "expired" if expired else "expiring",
+        "renewal_command": RENEW_CERTIFICATE,
+    }
+
+
+def certificate_check(paths):
+    """Read the saved public certificate without creating web state or a lock."""
+    try:
+        directory = open_private_directory(web_directory(paths))
+    except PathSecurityError as error:
+        if isinstance(error.__cause__, FileNotFoundError):
+            return None
+        return {"status": "fail", "code": "unavailable"}
+    try:
+        # Settings are atomically replaced and certificate files are immutable.
+        settings = SettingsStore(paths)._read_locked(directory)
+        if not settings.enabled:
+            return None
+        leaf = _read_file(directory, settings.certificate_file, leaf_only=True)
+        cert = x509.load_pem_x509_certificate(leaf)
+        return certificate_status(cert.not_valid_after_utc.timestamp())
+    except (OSError, WebSettingsError, TypeError, ValueError):
+        return {"status": "fail", "code": "unavailable"}
+    finally:
+        os.close(directory)
+
+
 def _certificate(paths, settings):
     directory = open_private_directory(web_directory(paths))
     try:
@@ -186,11 +243,13 @@ def _validate_certificate(bundle, hostname):
             matching = ipaddress.ip_address(hostname) in names.get_values_for_type(x509.IPAddress)
         except ValueError:
             matching = hostname in names.get_values_for_type(x509.DNSName)
-        if (
-            not matching
-            or not cert.not_valid_before_utc <= datetime.now(UTC) < cert.not_valid_after_utc
-        ):
-            raise WebSettingsError("Web certificate does not cover the hostname or has expired")
+        now = datetime.now(UTC)
+        if now >= cert.not_valid_after_utc:
+            raise WebCertificateExpired()
+        if not matching:
+            raise WebSettingsError("Web certificate does not cover the hostname")
+        if now < cert.not_valid_before_utc:
+            raise WebSettingsError("Web certificate is not yet valid")
         return cert
     except (ValueError, TypeError, x509.ExtensionNotFound) as error:
         raise WebSettingsError("Web certificate is invalid") from error
@@ -247,21 +306,32 @@ def _stage_certificate(paths, bundle, hostname):
 def configure(
     paths,
     *,
-    host="127.0.0.1",
-    port=DEFAULT_WEB_PORT,
+    host=None,
+    port=None,
     canonical_host=None,
     allow_lan=False,
     renew_certificate=False,
 ):
     store = SettingsStore(paths)
     current = store.load()
-    proposed = replace(
-        current,
-        host=host,
-        port=port,
-        canonical_host=canonical_hostname(canonical_host or host),
-        lan_enabled=allow_lan,
-    )
+    if (
+        renew_certificate
+        and host is None
+        and port is None
+        and canonical_host is None
+        and not allow_lan
+    ):
+        # The recovery command only rotates the certificate on the selected binding.
+        proposed = current
+    else:
+        host = "127.0.0.1" if host is None else host
+        proposed = replace(
+            current,
+            host=host,
+            port=DEFAULT_WEB_PORT if port is None else port,
+            canonical_host=canonical_hostname(canonical_host or host),
+            lan_enabled=allow_lan,
+        )
     if renew_certificate or current.certificate_file is None:
         name = _stage_certificate(
             paths, _new_certificate(proposed.canonical_host), proposed.canonical_host
@@ -292,6 +362,7 @@ def access_info(paths, settings=None):
                 cert.public_bytes(serialization.Encoding.DER)
             ).hexdigest(),
             certificate_expires_at=cert.not_valid_after_utc.timestamp(),
+            certificate=certificate_status(cert.not_valid_after_utc.timestamp()),
         )
     return result
 

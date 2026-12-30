@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_hash": "d01d9fd7c4ab9015bcd3e96b01c9f340f0b86e1514a1bdecc2fc4cfa362f1bed",
+  "source_hash": "4e27fc2951d3f70c84a29dcc85ab7d43ba71062d3e233c33b5965ffe8e435bdf",
   "source_files": [
     {
       "path": ".prettierignore",
@@ -84,7 +84,7 @@
     },
     {
       "path": "scripts/pages-smoke.mjs",
-      "sha256": "7fbfd9bc66bc6d3ef9ac4e962896cd3ad7a3a4c3b0efd78d1f8b9afe553c67ee"
+      "sha256": "24be67ea0988050f0a0849b66cc1e446bca27e087e7c82137e40d42db1723166"
     },
     {
       "path": "scripts/pairing-smoke.mjs",
@@ -104,7 +104,7 @@
     },
     {
       "path": "src/App.svelte",
-      "sha256": "658155777617a2c39beff5b99f51c8a339be0a74d69211916f750aa93ed72b1b"
+      "sha256": "49cff6987865b311969d3156657d3a05480da42d48319024df177f2d2af78338"
     },
     {
       "path": "src/Root.svelte",
@@ -232,7 +232,7 @@
     },
     {
       "path": "src/lib/types.ts",
-      "sha256": "ae867c701c2dcfcdfb506dc3670e93c0ec5d07ed02a22cc9481fbda829497d29"
+      "sha256": "2b3e853f65498807106cf25817a9af1a979309ba08cf4b14e4dc3fa61b6e4f3a"
     },
     {
       "path": "src/main.ts",
@@ -248,7 +248,7 @@
     },
     {
       "path": "src/pages/Diagnostics.svelte",
-      "sha256": "6e262296c0aff4c1acd6f2373a69abdf0f1e83c7ed43052b7033736f25aae7ac"
+      "sha256": "9f52342f5c4c9d3ffcddb1c065b554e15898843ab89999d39995d8a84e7e4fd4"
     },
     {
       "path": "src/pages/Integrations.svelte",
@@ -341,8 +341,8 @@
       "sha256": "27b3a540203dab45ee90ade440f4840b513dd2055969a84a9ebccb561fd14799"
     },
     {
-      "path": "assets/index-CZ_pye0R.js",
-      "sha256": "67cefd432a8f0a079386b5e7381f6056344bc467aae4c9b5da6810b14f9c4337"
+      "path": "assets/index-CAxXYhxn.js",
+      "sha256": "da46dd91e96427ece16a4df3a301a8598cb5ab00a167f9a5754cfb37c19ffe48"
     },
     {
       "path": "assets/index-CokvtHF3.css",
@@ -354,7 +354,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "76871fa4aea4e96e8d161b18e435a09a35d3bc93d0097ba33abaefdfe482aa99"
+      "sha256": "4cb020ccc90cdc81ee0ba9ded0e5a46fdfee55823f550e042e465b6f211b053b"
     }
   ]
 }

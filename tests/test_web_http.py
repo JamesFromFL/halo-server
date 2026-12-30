@@ -553,3 +553,44 @@ async def test_continuation_uses_authenticated_read_lane(console):
     response = await console.call("GET", "/state/activity/" + "a" * 64 + "/12")
     assert response.status == 200
     assert (await response.json())["result"]["rows"] == [{"sequence": 1}]
+
+
+@pytest.mark.asyncio
+async def test_running_console_tracks_certificate_expiry_and_pending_renewal(console, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from halo_server.web import settings
+
+    class Clock(datetime):
+        current = datetime.fromtimestamp(
+            console.web.applied_access["certificate_expires_at"], tz=UTC
+        ) - timedelta(days=31)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr(settings, "datetime", Clock)
+    await console.enroll()
+    for days, code in [(0, "valid"), (2, "expiring"), (30, "expiring"), (32, "expired")]:
+        Clock.current = datetime.fromtimestamp(
+            console.web.applied_access["certificate_expires_at"], tz=UTC
+        ) - timedelta(days=31 - days)
+        for route in ("/state", "/doctor"):
+            response = await console.call("GET", route)
+            assert response.status == 200
+            status = (await response.json())["result"]["web"]["certificate"]
+            assert status["code"] == code
+        response = await console.call("GET", "/access")
+        if code == "expired":
+            assert response.status == 503
+            assert "halo-server web configure --renew-certificate" in await response.text()
+        else:
+            result = (await response.json())["result"]
+            assert result["certificate"]["code"] == code
+            assert not result["restart_required"]
+    settings.configure(console.paths, port=console.server.port, renew_certificate=True)
+    result = (await (await console.call("GET", "/access")).json())["result"]
+    assert result["restart_required"]
+    assert result["saved"]["certificate"]["code"] == "valid"
+    assert result["certificate"]["code"] == "expired"

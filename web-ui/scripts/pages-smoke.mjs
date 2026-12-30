@@ -26,6 +26,7 @@ let replay = false;
 let replaySummary = null;
 const subscribers = new Set();
 let available = false;
+let certificate = { status: 'warn', code: 'expiring' };
 let account = 1;
 let holdSelection = false,
   releaseSelection;
@@ -88,7 +89,7 @@ function snapshot() {
   return {
     schema: 1,
     cursor: 'web-fixture:' + ++stateSequence,
-    web: { observation_age_seconds: 0, boot_id: 'web-fixture', observed_at: now },
+    web: { observation_age_seconds: 0, boot_id: 'web-fixture', observed_at: now, certificate },
     daemon: { available, stale: !available, observed_at: available ? now : null, error: null },
     state: !available
       ? null
@@ -372,6 +373,16 @@ try {
   await page
     .getByText('Other device inventory is unavailable while Halo reconnects.', { exact: true })
     .waitFor();
+  await page.getByText('The active web certificate expires within 30 days.').waitFor();
+  await navigate('/overview', 'Your Halo Server');
+  await until(() => subscribers.size > 0);
+  certificate = { status: 'fail', code: 'expired' };
+  publish();
+  await page.getByText('The active web certificate has expired.').waitFor();
+  certificate = { status: 'pass', code: 'valid' };
+  publish();
+  await page.getByText('The active web certificate').waitFor({ state: 'hidden' });
+  checks.push('Certificate alerts update even when the daemon is offline');
   await navigate('/devices/camera-one', 'Device information is unavailable');
   assert.equal(
     await page.getByRole('heading', { name: 'Device is no longer available', exact: true }).count(),

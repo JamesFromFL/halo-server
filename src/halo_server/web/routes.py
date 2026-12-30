@@ -20,7 +20,7 @@ from halo_server.web.defaults import OWNER_USERNAME
 from halo_server.web.errors import WebError, boolean, fields, integer, text
 from halo_server.web.operations import Operations, RpcPool, operation_id
 from halo_server.web.ring_login import RingLogin
-from halo_server.web.settings import access_info
+from halo_server.web.settings import WebCertificateExpired, access_info, certificate_status
 from halo_server.web.state import StateHub
 
 PREFIX = "/api/web/v1"
@@ -127,11 +127,16 @@ class WebConsole:
         return max(self.active_mutations, owned)
 
     def web_status(self):
-        return {
+        status = {
             "draining": self.draining,
             "pending_operations": self.pending_operations,
             "read_available": self.started,
         } | self.operations.availability()
+        if self.applied_access and self.applied_access.get("certificate_expires_at") is not None:
+            status["certificate"] = certificate_status(
+                self.applied_access["certificate_expires_at"]
+            )
+        return status
 
     async def start(self):
         if self.started:
@@ -257,10 +262,16 @@ class WebConsole:
         return response
 
     async def access(self, request):
-        saved = await asyncio.to_thread(access_info, self.paths)
-        return success(
-            self.applied_access | {"saved": saved, "restart_required": saved != self.applied_access}
-        )
+        try:
+            saved = await asyncio.to_thread(access_info, self.paths)
+        except WebCertificateExpired as error:
+            raise WebError("certificate_expired", str(error), status=503) from error
+        applied = dict(self.applied_access)
+        if applied["certificate_expires_at"] is not None:
+            applied["certificate"] = certificate_status(applied["certificate_expires_at"])
+        # An aging warning alone does not mean a new binding was saved.
+        changed = any(applied.get(k) != saved.get(k) for k in applied if k != "certificate")
+        return success(applied | {"saved": saved, "restart_required": changed})
 
     async def owner_page(self, request):
         info = request.match_info

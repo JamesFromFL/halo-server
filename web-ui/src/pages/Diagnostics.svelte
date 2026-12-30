@@ -154,13 +154,17 @@
       /></Row
     >
     {#each findings as item}
-      <Row title={pretty(item.name)} subtitle={pretty(item.code)}
-        ><Status
-          value={item.status === 'pass' ? true : item.status === 'fail' ? false : null}
-          yes="Pass"
-          no="Needs attention"
-        /></Row
-      >
+      <Row title={pretty(item.name)} subtitle={pretty(item.code)}>
+        {#if item.status === 'warn'}
+          <span class="status warning">Warning</span>
+        {:else}
+          <Status
+            value={item.status === 'pass' ? true : item.status === 'fail' ? false : null}
+            yes="Pass"
+            no="Needs attention"
+          />
+        {/if}
+      </Row>
     {/each}
     <details class="form-section">
       <summary>Technical details</summary>

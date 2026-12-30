@@ -118,6 +118,22 @@ overrides belong immediately after `web`, before the subcommand. The web setting
 password verifier, and TLS key live in a separate private `web` directory under
 Halo's state directory.
 
+### Renew a web certificate
+
+The generated certificate lasts 365 days. Starting 30 days before it expires,
+the console, `halo-server web access` and `halo-server doctor` warn the owner.
+The console checks the certificate it is serving. The local commands check the
+saved certificate, which can differ while a web restart is pending.
+
+To replace a generated certificate, run `halo-server web configure --renew-certificate`
+locally. Using this flag alone keeps the saved address, port, hostname and LAN
+choice. If you use a custom state directory, include `--state-directory PATH`
+after `web`. For an imported certificate, renew with its issuer and import the
+replacement instead. Apply the change by restarting only the web companion.
+Verify the new fingerprint through the trusted terminal before accepting it
+in a browser. Halo never renews the certificate automatically. After expiry
+the companion requires a valid certificate to start.
+
 ## Managed installations and recovery
 
 The managed companion unit is `halo-server-web.service`. It is independent of

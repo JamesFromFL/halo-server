@@ -294,6 +294,7 @@ export interface StateEnvelope {
     boot_id: string;
     observed_at: number;
     observation_age_seconds?: number | null;
+    certificate?: { status: 'pass' | 'warn' | 'fail'; code: 'valid' | 'expiring' | 'expired' };
     draining?: boolean;
     pending_operations?: number;
     read_available?: boolean;

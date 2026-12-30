@@ -126,6 +126,8 @@ async def local_doctor(
     if type(probe) is not bool:
         raise ValueError("probe must be boolean")
     paths = paths or ServerPaths.from_environment()
+    from halo_server.web.settings import certificate_check
+
     checks = []
     versions = {"python": ".".join(map(str, sys.version_info[:3]))}
 
@@ -174,6 +176,9 @@ async def local_doctor(
                     check(storage_check, "fail", "storage-recovery-required")
             os.close(descriptor)
             check(name, "pass", "private")
+    certificate = await asyncio.to_thread(certificate_check, paths)
+    if certificate is not None:
+        checks.append({"name": "web-certificate", **certificate})
     if resources is None:
         try:
             from halo_server.homekit.bridge import development_resources

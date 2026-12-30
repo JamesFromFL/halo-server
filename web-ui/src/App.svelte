@@ -227,6 +227,7 @@
         snapshot.web.write_blocked_reason = value.web.write_blocked_reason;
       }
       if (value.web.draining) snapshot.web.draining = true;
+      snapshot.web.certificate = value.web.certificate;
       if (value.web.siren_stop_available === false) snapshot.web.siren_stop_available = false;
       receivedAt = now;
     } else {
@@ -569,6 +570,17 @@
             ? 'The operation journal is full.'
             : 'Halo cannot save operation receipts.'}
           {snapshot.web.siren_stop_available ? 'Siren Stop remains available.' : ''}
+        </div>
+      {/if}
+      {#if snapshot?.web.certificate?.code === 'expiring' || snapshot?.web.certificate?.code === 'expired'}
+        <div class="banner" role="status">
+          <strong>
+            {snapshot.web.certificate.code === 'expired'
+              ? 'The active web certificate has expired.'
+              : 'The active web certificate expires within 30 days.'}
+          </strong>
+          Check Settings for a pending restart. Run <code>halo-server web access</code> on the server
+          for renewal instructions.
         </div>
       {/if}
       {#if !fresh}<div class="banner" role="status">

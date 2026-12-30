@@ -78,18 +78,17 @@ def build_parser() -> argparse.ArgumentParser:
     web_commands = web.add_subparsers(dest="web_command")
     web_commands.add_parser("serve", help="Run the independent HTTPS companion")
     web_configure = web_commands.add_parser("configure", help="Prepare local HTTPS access")
-    web_configure.add_argument("--host", default="127.0.0.1")
+    web_configure.add_argument("--host", help="HTTPS bind address (default: 127.0.0.1)")
     web_configure.add_argument(
         "--port",
         type=_tcp_port,
-        default=DEFAULT_WEB_PORT,
         help=f"HTTPS port (default: {DEFAULT_WEB_PORT})",
     )
     web_configure.add_argument("--canonical-host")
     web_configure.add_argument(
         "--renew-certificate",
         action="store_true",
-        help="Explicitly replace the local certificate and fingerprint",
+        help="Replace the certificate and fingerprint. Used alone, keep the current binding.",
     )
     web_configure.add_argument(
         "--allow-lan", action="store_true", help="Explicitly allow local-network access"
@@ -277,10 +276,14 @@ def _run_web_command(paths: ServerPaths, args: argparse.Namespace) -> int:
         lease = acquire_source_guard(paths.state_directory)
         validate_runtime_state(paths.state_directory)
         if command == "configure":
+            host, port = args.host, args.port
+            if not args.renew_certificate:
+                host = "127.0.0.1" if host is None else host
+                port = DEFAULT_WEB_PORT if port is None else port
             result = settings.configure(
                 paths,
-                host=args.host,
-                port=args.port,
+                host=host,
+                port=port,
                 canonical_host=args.canonical_host,
                 allow_lan=args.allow_lan,
                 renew_certificate=args.renew_certificate,
