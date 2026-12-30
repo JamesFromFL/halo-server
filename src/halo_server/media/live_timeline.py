@@ -161,16 +161,20 @@ class LiveTimeline:
         if self._epoch is not None and capture_epoch < self._epoch:
             raise TimelineError("stale_epoch")
         if capture_epoch != self._epoch:
-            # A quick source reset can arrive behind a forward video slew.
-            # Carry only its unelapsed part onto both new axes. Never repair
-            # a regression larger than the correction we made ourselves.
-            video = self._tracks["video"]
-            if video.last_sent_time is not None:
-                ahead = video.last_sent_time - received
-                available = self._epoch_shift + max(0, video.correction)
-                self._epoch_shift = (
-                    ahead + 1_000_000 if 0 <= ahead <= available and available else 0
-                )
+            # A forward video slew can leave both tracks shifted after a reset.
+            # On a second reset audio may have advanced beyond the last frame.
+            # Carry only a lead explained by that track's own correction.
+            shift = 0
+            for name, track in self._tracks.items():
+                if track.last_sent_time is None:
+                    continue
+                ahead = track.last_sent_time - received
+                available = self._epoch_shift + max(0, track.correction)
+                # Low-delay Opus can start 120 samples before its first input.
+                lookahead = 2_500_000 if name == "audio" else 0
+                if available and -lookahead <= ahead <= available:
+                    shift = max(shift, ahead + lookahead + 1_000_000)
+            self._epoch_shift = shift
             self._epoch_changes = min(_LIMIT, self._epoch_changes + (self._epoch is not None))
             self._epoch, self._mode, self._reference = capture_epoch, "pending", None
             for track in self._tracks.values():

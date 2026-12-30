@@ -3,6 +3,8 @@
 import pytest
 from test_live_timeline import Clock, observe, presentation, rtp, sr
 
+from halo_server.media.live_timeline import TimelineError
+
 
 def late_pair(elapsed):
     return (
@@ -211,3 +213,50 @@ def test_source_epoch_reset_during_forward_slew_cannot_regress_sent_video():
     assert presentation(timeline, "video", 0, epoch=2) == presentation(
         timeline, "audio", 0, epoch=2
     )
+
+
+@pytest.mark.parametrize("lookahead", [0, 120])
+@pytest.mark.parametrize("first", ["video", "audio"])
+def test_double_reset_preserves_audio_which_advanced_beyond_last_video(first, lookahead):
+    clock = Clock()
+    timeline = clock.timeline()
+    observe(timeline, "video")
+    observe(timeline, "audio")
+    assert presentation(timeline, "video", 0) == 100
+    # A faulty late report puts video 500 ms ahead of audio.
+    clock.now = 100.5
+    pair = (sr("video", 45000, 1, clock.now), sr("audio", 24000, 0.5, clock.now))
+    observe(timeline, "audio", 24000, clock.now, clocks=pair)
+    clock.now = 102
+    timeline.sent("video", capture_epoch=1, source_pts=180000)
+    timeline.sent("audio", capture_epoch=1, source_pts=96000)
+    assert presentation(timeline, "video", 180000) == pytest.approx(102.25)
+
+    clock.now = 102.05
+    for kind in ("video", "audio"):
+        observe(timeline, kind, 0, clock.now, epoch=2)
+        timeline.sent(kind, capture_epoch=2, source_pts=0)
+    clock.now = 102.11
+    observe(timeline, "audio", 2880, clock.now, epoch=2)
+    timeline.sent("audio", capture_epoch=2, source_pts=2880)
+    last = rtp(timeline, "audio", 2880, epoch=2)
+
+    clock.now = 102.16
+    for kind in (first, "video" if first == "audio" else "audio"):
+        observe(timeline, kind, 0, clock.now, epoch=3)
+    assert rtp(timeline, "audio", -lookahead, epoch=3) > last
+    assert presentation(timeline, "audio", 0, epoch=3) == presentation(
+        timeline, "video", 0, epoch=3
+    )
+    assert rtp(timeline, "audio", 960 - lookahead, epoch=3) == (
+        rtp(timeline, "audio", -lookahead, epoch=3) + 480
+    )
+
+
+def test_audio_regression_without_carried_clock_correction_is_still_rejected():
+    timeline = Clock().timeline()
+    observe(timeline, "audio")
+    timeline.sent("audio", capture_epoch=1, source_pts=48000)
+    observe(timeline, "audio", epoch=2)
+    with pytest.raises(TimelineError, match="output_regressed"):
+        rtp(timeline, "audio", 0, epoch=2)
