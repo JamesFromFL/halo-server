@@ -25,6 +25,7 @@ from halo_server.release_activation import (
     ReleaseReference,
     ReleaseSelection,
     decode_selection,
+    storage_full,
 )
 from halo_server.release_legacy import capture_owner, verify_stopped
 from halo_server.release_service import (
@@ -346,6 +347,7 @@ class ManagedServicesController:
         self.startup = startup_store(paths.state_directory)
         self.intent = intent_store(paths.state_directory)
         self._intent = None
+        self._intent_saved = False
         self.original = self.desired = None
         self.target_web = False
         self.stop_attempted = False
@@ -408,7 +410,20 @@ class ManagedServicesController:
             return
         try:
             self._intent = await owned_thread(self.intent.save, replace(self._intent, phase=phase))
+            self._intent_saved = True
         except ActivationError as error:
+            # The original unit masks must be durable before the first stop.
+            # Subsequent progress notes must not prevent a verified restart.
+            if self._intent_saved and storage_full(error):
+                if error.possibly_saved:
+                    saved = await owned_thread(self.intent.load)
+                    if saved == replace(
+                        self._intent, phase=phase, revision=self._intent.revision + 1
+                    ):
+                        self._intent = saved
+                        return
+                else:
+                    return
             raise ActivationError(
                 str(error), code="activation_pending", possibly_saved=error.possibly_saved
             ) from error
@@ -424,6 +439,7 @@ class ManagedServicesController:
                     possibly_saved=error.possibly_saved,
                 ) from error
         self._intent = None
+        self._intent_saved = False
         # Keep the last desired mask available for subsequent health probes.
         # A new configure() must take a fresh snapshot of both units.
         self.original = None

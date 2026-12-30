@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import fcntl
+import json
 import os
 import re
+import secrets
 import stat
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -27,6 +30,26 @@ READER_VERSION = 19
 MINIMUM_READER = 14
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 CLIENT_BUSY = "Close managed Halo clients and wait for any retiring processes, then retry."
+MIN_ACTIVATION_BYTES = 16 * 1024 * 1024
+
+
+def storage_full(error):
+    while error is not None:
+        if isinstance(error, OSError) and error.errno in {errno.ENOSPC, errno.EDQUOT}:
+            return True
+        error = error.__cause__
+    return False
+
+
+def _check_space(*directories):
+    # The release is already installed. Leave headroom for the launcher,
+    # selector, service journals and the daemon's own startup writes.
+    for directory in directories:
+        usage = os.statvfs(directory)
+        if usage.f_bavail * usage.f_frsize < MIN_ACTIVATION_BYTES or (
+            usage.f_files and usage.f_favail < 32
+        ):
+            raise ActivationError("Free space before upgrading", code="insufficient_space")
 
 
 class ActivationError(PrivateJsonError):
@@ -249,6 +272,59 @@ class SelectionStore(PrivateJsonStore):
             return ReleaseSelection(revision=raw.revision, active=raw.active, previous=raw.previous)
         return selected
 
+    def prepare_rollback(self, selected, candidate):
+        """Reserve the exact reverse swap while the old selector is still usable."""
+        expected = ReleaseSelection(
+            revision=selected.revision + 1, active=candidate, previous=selected.active
+        )
+        return self.prepare_selection(
+            expected, ReleaseSelection(active=selected.active, previous=candidate)
+        )
+
+    def prepare_selection(self, expected, target):
+        """Preallocate a single CAS result before the daemon owns the new state."""
+        target = self._validated(replace(target, revision=expected.revision + 1))
+        body = json.dumps(target.as_dict(), sort_keys=True, separators=(",", ":")).encode() + b"\n"
+        name = f".reserved-selection-{secrets.token_hex(12)}.tmp"
+        with self._transaction() as directory:
+            fd = os.open(
+                name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory
+            )
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(body)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.fsync(directory)
+            except BaseException:
+                os.unlink(name, dir_fd=directory)
+                raise
+        return name, expected, target, body
+
+    def use_reserve(self, reserve, selected):
+        """Commit a verified transition without allocating a new file."""
+        name, expected, target, body = reserve
+        with self._transaction() as directory:
+            current = self._read_locked(directory)
+            if current == target:
+                os.fsync(directory)
+                return target
+            if current != expected or selected != expected:
+                raise ActivationConflict("Reserved selection changed", code="conflict")
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                self._validate_file(stream.fileno(), self._label)
+                if stream.read(len(body) + 1) != body:
+                    raise ActivationError("Invalid reserved selector")
+            os.replace(name, self.path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            try:
+                os.fsync(directory)
+            except OSError as exc:
+                raise ActivationError(
+                    "Selection commit is unconfirmed", possibly_saved=True
+                ) from exc
+            return target
+
     def activate(self, reference, *, expected_revision):
         if not isinstance(reference, ReleaseReference):
             raise ActivationError("Release reference is invalid")
@@ -399,6 +475,7 @@ class ActivationResult:
     policy: ReleasePolicy
     code: str = "ok"
     web_warning: str | None = None
+    prune_warning: str | None = None
 
     def as_dict(self):
         return {
@@ -408,6 +485,7 @@ class ActivationResult:
             "policy": self.policy.as_dict(),
             "mutable_state_restored": False,
             **({"web_warning": self.web_warning} if self.web_warning else {}),
+            **({"prune_warning": self.prune_warning} if self.prune_warning else {}),
         }
 
 
@@ -584,7 +662,8 @@ class ReleaseActivator:
 
     async def _activate(self, reference, revision, *, rollback, resume, recovery):
         global_lock = InstallLock(self.state_directory, name="release-install.lock")
-        lock = gate = trial = None
+        lock = gate = trial = reserve = None
+        selection_error = None
         try:
             lock = InstallLock(self.prefix)
             selected = await owned_thread(self.selection.load)
@@ -635,6 +714,7 @@ class ReleaseActivator:
 
             mode_store = ManagedModeStore(self.state_directory / "configuration.json")
             await owned_thread(mode_store.preflight, self.initial_mode)
+            await owned_thread(_check_space, self.prefix, self.state_directory)
             configure = getattr(self.service, "configure", None)
             if configure is not None:
                 await configure(
@@ -682,16 +762,37 @@ class ReleaseActivator:
                             target_reader=reader,
                         ),
                     )
-                    policy = await owned_thread(self.policy.advance, reader)
-                    trial = InstallLock(self.prefix, name="reader-trial.lock")
                     selected = ReleaseSelection(
                         revision=pending.revision, active=reference, previous=recovery
                     )
-                else:
-                    policy = await owned_thread(self.policy.advance, reader)
-                    selected = await owned_thread(
-                        self.selection.activate, reference, expected_revision=revision
+                    # A failed trial already resolves to compatible recovery
+                    # when unlocked. Reserve space for *success* so a full
+                    # disk cannot leave a healthy daemon on a trial selector.
+                    reserve = await owned_thread(
+                        self.selection.prepare_selection, pending, selected
                     )
+                    policy = await owned_thread(self.policy.advance, reader)
+                    trial = InstallLock(self.prefix, name="reader-trial.lock")
+                else:
+                    if selected.active is not None and selected.active != reference:
+                        reserve = await owned_thread(
+                            self.selection.prepare_rollback, selected, reference
+                        )
+                    policy = await owned_thread(self.policy.advance, reader)
+                    try:
+                        selected = await owned_thread(
+                            self.selection.activate, reference, expected_revision=revision
+                        )
+                    except ActivationError as error:
+                        # A failed directory sync can leave the new selector
+                        # visible. Run full health and rollback for that exact
+                        # swap instead of attempting an unprotected restart.
+                        if not error.possibly_saved or reserve is None:
+                            raise
+                        current = await owned_thread(self.selection.load)
+                        if current != reserve[1]:
+                            raise
+                        selected, selection_error = current, error
             except Exception as error:
                 if selected.active and getattr(self.service, "stop_attempted", True):
                     recovery_gate, gate = gate, None
@@ -722,7 +823,14 @@ class ReleaseActivator:
                 if trial is not None:
                     failure_code = "selector_commit_failed"
                     try:
-                        selected = await owned_thread(self.selection.save, selected)
+                        try:
+                            selected = await owned_thread(self.selection.save, selected)
+                        except ActivationError as error:
+                            if not storage_full(error):
+                                raise
+                            selected = await owned_thread(
+                                self.selection.use_reserve, reserve, pending
+                            )
                     except ActivationError as error:
                         if error.possibly_saved:
                             actual = await owned_thread(self.selection.load)
@@ -732,6 +840,8 @@ class ReleaseActivator:
                             )
                         raise
                 confirmed = True
+                if selection_error is not None:
+                    raise selection_error
                 if completion_error is not None:
                     raise completion_error
             except Exception:
@@ -761,9 +871,14 @@ class ReleaseActivator:
                         await configure(old, rollback_from=selected)
                     if before_select is not None:
                         await before_select(old)
-                    selected = await owned_thread(
-                        self.selection.activate, previous, expected_revision=selected.revision
-                    )
+                    try:
+                        selected = await owned_thread(
+                            self.selection.activate, previous, expected_revision=selected.revision
+                        )
+                    except ActivationError as error:
+                        if trial is not None or reserve is None or not storage_full(error):
+                            raise
+                        selected = await owned_thread(self.selection.use_reserve, reserve, selected)
                 except Exception as error:
                     # If retirement or the rollback write fails, boot the
                     # durable selection with the candidate trial disarmed.
@@ -798,8 +913,24 @@ class ReleaseActivator:
                 return ActivationResult(
                     "selected_not_running", selected, policy, "daemon_inactive", web_warning=warning
                 )
-            return ActivationResult("active", selected, policy, web_warning=warning)
+            prune_warning = None
+            if not rollback and selected.previous is not None:
+                try:
+                    from halo_server.release_retention import prune_releases
+
+                    prune_warning = await owned_thread(
+                        prune_releases, self.prefix, self.state_directory, selected, policy
+                    )
+                except Exception:
+                    # Never stop or roll back a verified daemon for housekeeping.
+                    prune_warning = "prune_failed"
+            return ActivationResult(
+                "active", selected, policy, web_warning=warning, prune_warning=prune_warning
+            )
         finally:
+            if reserve is not None:
+                with contextlib.suppress(OSError):
+                    (self.prefix / reserve[0]).unlink()
             if trial is not None:
                 trial.close()
             if gate is not None:

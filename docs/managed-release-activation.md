@@ -52,6 +52,29 @@ For `web_start_failed` or `web_health_failed`, check the web unit and its logs.
 These warnings preserve a healthy daemon on activation and on rollback.
 The pre-switch checks still require safe managed units and a drained console.
 
+### Space and release retention
+
+Stage and verify the candidate before activation. The operator requires at least
+16 MiB of remaining space and 32 available inodes on the prefix and state
+filesystems before draining either service. This margin covers the launchers,
+journals and small startup writes. It does not cover staging the release itself.
+An `insufficient_space` refusal leaves running services alone.
+
+The initial service intent must be durable before shutdown. On an ordinary
+upgrade, the operator also prepares a reverse selector before committing the
+switch. If storage fills after the switch, a failed candidate can still return
+to verified previous code without allocating another selector. A progress note
+cannot prevent a restart once the original unit masks are durable. If the final
+journal write fails, free space and follow the interrupted activation procedure.
+
+After a healthy activation, the operator keeps the active and previous releases
+and the newest other build that verifies against the current reader floor.
+Keep archives you want to retain outside the managed releases directory.
+If there is no verified spare, cleanup is deferred. A pending transition,
+an in-use release or a cleanup error can leave additional builds on disk.
+Check `prune_warning` in the result. These warnings leave the healthy daemon
+running. Explicit rollback and unsuccessful activation do not prune releases.
+
 ### Upgrading the state reader
 
 Startup can change durable state before the health check finishes. A pairing
