@@ -96,6 +96,7 @@ TICK_INTERVAL = 0.25
 MEDIA_EXPIRY_TIMEOUT = STOP_TIMEOUT + 1.0
 SHUTDOWN_STAGE_TIMEOUT = STOP_TIMEOUT + 1.0
 SHUTDOWN_TIMEOUT = 15.0
+EVENT_SHUTDOWN_TIMEOUT = 9.0
 RECENT_EVENT_LIMIT = 100
 GATEWAY_CALL_TIMEOUT = 10.0
 RESTORE_RETRY_INITIAL_SECONDS = 5.0
@@ -530,7 +531,9 @@ class HaloService:
         def remaining(limit: float) -> float:
             return max(0.0, min(limit, deadline - loop.time()))
 
-        async def attempt(label: str, operation: Callable[[], Coroutine]) -> bool:
+        async def attempt(
+            label: str, operation: Callable[[], Coroutine], *, limit: float = SHUTDOWN_STAGE_TIMEOUT
+        ) -> bool:
             # wait_for cancels and then waits indefinitely for a reluctant
             # coroutine. Nor does cancelling a thread proxy stop its worker.
             # Keep the actual operation so a later pass joins it exactly once.
@@ -547,7 +550,7 @@ class HaloService:
                     self._shutdown_stages[label] = task
                     task.add_done_callback(self._observe_shutdown)
                 if not task.done():
-                    await asyncio.wait((task,), timeout=remaining(SHUTDOWN_STAGE_TIMEOUT))
+                    await asyncio.wait((task,), timeout=remaining(limit))
                 if not task.done():
                     failures.append(RuntimeError(f"{label} retirement is still pending"))
                     _log.error("Shutdown still waiting for %s", label)
@@ -598,11 +601,19 @@ class HaloService:
         # A restore or login may still be waiting on listener startup. Stop
         # the unpublished listener before waiting for that owner to retire.
         listener = self._listener if self._listener is not None else self._starting_listener
-        if listener is not None and await attempt(
-            "Ring event listener", lambda: owned_thread(listener.stop)
-        ):
-            self._listener = None
-            self._starting_listener = None
+        if listener is not None:
+            shutdown = getattr(listener, "shutdown", None)
+            if callable(shutdown):
+                # A slow TLS close may exceed the live replacement timeout.
+                # Leave a normal stage for the session, within the same total.
+                closed = await attempt(
+                    "Ring event listener", shutdown, limit=EVENT_SHUTDOWN_TIMEOUT
+                )
+            else:
+                closed = await attempt("Ring event listener", lambda: owned_thread(listener.stop))
+            if closed:
+                self._listener = None
+                self._starting_listener = None
         await attempt("owner operations", lambda: drain(self._owner_tasks))
         await attempt("owner administration", self._owner_admin.close)
         await attempt("initial Ring restore", lambda: cancel_background("_initial_restore_task"))

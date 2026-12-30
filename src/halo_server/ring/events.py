@@ -40,6 +40,7 @@ REGISTRATION_TIMEOUT = 30.0
 MONITOR_INTERVAL = 2.0
 STOP_TIMEOUT = 5.0
 STOP_RETRY_TIMEOUT = 30.0
+FINAL_STOP_TIMEOUT = 7.0
 START_TIMEOUT = 5.0
 
 
@@ -155,6 +156,8 @@ class EventListener:
         self._on_event = on_event
         self._on_state = on_state
         self._stop = threading.Event()
+        self._final_stop = threading.Event()
+        self._registration: tuple[asyncio.AbstractEventLoop, asyncio.Timeout] | None = None
         self._lock = threading.Lock()
         self._future: concurrent.futures.Future | None = None
         self._state = EventConnectionState.OFFLINE
@@ -187,6 +190,7 @@ class EventListener:
             if self._future is not None and not self._future.done():
                 return self._future
             self._stop.clear()
+            self._final_stop.clear()
             self._health = PushHealth()
             self._startup_ready.clear()
             self._startup_error = None
@@ -240,6 +244,25 @@ class EventListener:
                 raise TimeoutError("Ring event receiver cleanup still pending") from None
         except Exception:
             _log.debug("Ring event listener stopped with an error")
+        self._release(future)
+
+    async def shutdown(self) -> None:
+        """Join the supervisor within the daemon's final shutdown budget."""
+        self._final_stop.set()
+        self._stop.set()
+        with self._lock:
+            future = self._future
+            registration = self._registration
+        if registration is not None:
+            # Expire only the pending SDK check-in, never its supervisor's
+            # cleanup. A completed check-in may have already retired this timer.
+            loop, timer = registration
+            loop.call_soon_threadsafe(self._expire_registration, timer)
+        if future is not None:
+            await asyncio.shield(asyncio.wrap_future(future))
+        self._release(future)
+
+    def _release(self, future) -> None:
         with self._lock:
             if self._future is future:
                 self._future = None
@@ -349,8 +372,7 @@ class EventListener:
                 try:
                     self._health.registering()
                     try:
-                        async with asyncio.timeout(REGISTRATION_TIMEOUT):
-                            started = await listener.start()
+                        started = await self._register(listener)
                     except RingSignInRequired:
                         self._health.halt("account-required")
                         started = False
@@ -396,10 +418,30 @@ class EventListener:
             self._health.stopped()
             self._set_state(EventConnectionState.OFFLINE)
 
+    def _expire_registration(self, timer: asyncio.Timeout) -> None:
+        # Runs on the Ring loop alongside the registration timeout itself.
+        if self._registration and self._registration[1] is timer and not timer.expired():
+            timer.reschedule(0)
+
+    async def _register(self, listener) -> bool:
+        async with asyncio.timeout(REGISTRATION_TIMEOUT) as timer:
+            with self._lock:
+                if self._stop.is_set():
+                    return False
+                self._registration = (asyncio.get_running_loop(), timer)
+            try:
+                return await listener.start()
+            finally:
+                with self._lock:
+                    self._registration = None
+
     async def _stop_receiver(self, listener) -> None:
         """Never release ownership until the SDK confirms transport teardown."""
         delay = RECONNECT_MIN
-        timeout = STOP_TIMEOUT
+        # A daemon exit has no replacement waiting. Let a slow close finish
+        # once instead of interrupting it at the live replacement deadline.
+        # Keep time for a retry before the daemon's nine-second join limit.
+        timeout = FINAL_STOP_TIMEOUT if self._final_stop.is_set() else STOP_TIMEOUT
         while True:
             try:
                 async with asyncio.timeout(timeout):
@@ -411,9 +453,13 @@ class EventListener:
                 # the same short deadline. Retry on this receiver only.
                 timeout = STOP_RETRY_TIMEOUT
                 _log.warning("Ring event receiver cleanup incomplete; retrying")
-                # External stop may already have been requested. Sleep even
-                # then to avoid spinning while waiting for SDK cleanup.
-                await asyncio.sleep(random.uniform(0.8 * delay, delay))
+                # A stop wakes long live retries. Still bound retry frequency
+                # when cleanup fails again after stop was requested.
+                pause = random.uniform(0.8 * delay, delay)
+                if self._stop.is_set():
+                    await asyncio.sleep(min(pause, RECONNECT_MIN))
+                else:
+                    await self._sleep_until_stopped(pause)
                 delay = min(RECONNECT_MAX, 2 * delay)
 
     async def _monitor(self, listener, ring) -> bool:
