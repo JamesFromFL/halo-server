@@ -90,6 +90,11 @@ session. `create_ms` measures offer creation and `set_local_ms` includes local
 ICE gathering. Both finish before Halo sends the offer to Ring. Record the
 first video sent by Halo and the first moving frame in Home separately.
 
+For a Doorbell Pro 2, compare the negotiated live size, source dimensions
+and encoded output dimensions. Confirm a square selection preserves the top,
+bottom and both sides of the scene. Check live video separately from the
+snapshot tile and note any borders the controller adds around the player.
+
 Open and refresh Home camera tiles. A cached periodic image can legitimately be older
 than a new event image; a stale tile must not be reported as fresh capture. Check a
 notification image as well as the tile. Record missing-image errors without allowing an

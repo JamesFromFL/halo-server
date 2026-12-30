@@ -12,6 +12,17 @@ import { CameraControls } from "./controls.js";
 
 const recordingConnections = new PhysicalConnectionBudget(16);
 
+function liveResolutions(camera: NativeCamera): [number, number, number][] {
+  // Ring's Doorbell Pro 2 supplies a square live image. Offering widescreen
+  // sizes here would make the encoder add side bars to the negotiated frame.
+  // Keep the 320x240 at 15 fps fallback for Apple Watch on both lists.
+  if (camera.kind === "lpd_v4") {
+    return [[320, 320, 15], [480, 480, 30], [640, 640, 30], [720, 720, 30],
+      [960, 960, 30], [1080, 1080, 30], [320, 240, 15]];
+  }
+  return [[320, 240, 15], [640, 360, 30], [640, 480, 30], [1280, 720, 30], [1920, 1080, 30]];
+}
+
 export interface AccessoryIdentity { camera_id: string; accessory_id: string; username: string; doorbell: boolean; audio?: AccessoryAudio | null; recording?: AccessoryRecording | null }
 export interface MotionState { motion: boolean | null; synchronized: boolean; source_state: "connected" | "connecting" | "offline" }
 
@@ -79,7 +90,7 @@ export class CameraAccessory {
         supportedCryptoSuites: [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
         video: {codec: {profiles: [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
           levels: [H264Level.LEVEL3_1, H264Level.LEVEL3_2, H264Level.LEVEL4_0]},
-          resolutions: [[320, 240, 15], [640, 360, 30], [640, 480, 30], [1280, 720, 30], [1920, 1080, 30]] as [number, number, number][]},
+          resolutions: liveResolutions(camera)},
         ...(identity.audio?.microphone ? {audio: {codecs: [AudioBitrate.VARIABLE, AudioBitrate.CONSTANT].map(bitrate => ({
           type: AudioStreamingCodecType.OPUS, audioChannels: 1, bitrate,
           samplerate: [AudioStreamingSamplerate.KHZ_8, AudioStreamingSamplerate.KHZ_16, AudioStreamingSamplerate.KHZ_24],

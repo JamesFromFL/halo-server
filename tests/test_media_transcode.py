@@ -2,15 +2,29 @@
 
 import asyncio
 import signal
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import av
+import numpy as np
 import pytest
 from test_media_h264 import encode_source, source_sps
 
 from halo_server.media import transcode
 from halo_server.media.h264 import VIDEO_CATALOG, VideoConfiguration, annexb, split_annexb
 from halo_server.media.transcode import AccessUnitAdapter, VideoTransformError, VideoWorker
+from halo_server.media.transcode_worker import open_encoder
+
+
+def test_square_live_formats_respect_h264_level_limits():
+    square = {(c.width, c.fps, c.profile, c.level) for c in VIDEO_CATALOG if c.width == c.height}
+    # 960×960 fills the Level 3.1 limit of 3,600 macroblocks. 1080×1080 needs 4,624.
+    assert square == {
+        (size, 15 if size == 320 else 30, profile, level)
+        for size in (320, 480, 640, 720, 960, 1080)
+        for profile in ("baseline", "main", "high")
+        for level in ("3.1", "3.2", "4.0")
+        if size != 1080 or level != "3.1"
+    }
 
 
 @pytest.mark.asyncio
@@ -91,6 +105,31 @@ async def test_incompatible_source_is_scaled_letterboxed_profile_converted_and_r
         pixels = bytes(plane)
         assert abs(pixels[100] - 16) <= 2  # Actual black letterbox, not aspect distortion.
         assert abs(pixels[100 * plane.line_size + 100] - 80) <= 4
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_square_doorbell_preserves_all_four_edges_and_proportions():
+    # A bright border exactly one tenth of the image width on all four sides.
+    pixels = np.full((1080 * 3 // 2, 1080), 128, dtype=np.uint8)
+    pixels[:1080] = 200
+    pixels[108:972, 108:972] = 64
+    source = av.VideoFrame.from_ndarray(pixels, format="yuv420p")
+    source.pts = 0
+    encoder = open_encoder(asdict(VideoConfiguration(1080, 1080, 30, "high", "4.0", 2000)))
+    (packet,) = encoder.encode(source)
+    adapter = AccessUnitAdapter(VideoConfiguration(640, 640, 30, "main", "3.1", 500))
+    try:
+        (unit,) = await adapter.feed(bytes(packet), 0, capture_epoch=1)
+        assert unit.mode == "adapt"
+        decoder = av.CodecContext.create("h264", "r")
+        (frame,) = decoder.decode(av.Packet(unit.payload))
+        assert (frame.width, frame.height, decoder.sample_aspect_ratio) == (640, 640, 1)
+        luma = frame.to_ndarray(format="yuv420p")[:640]
+        for axis in (luma, luma.T):
+            assert (axis[:62] > 128).all() and (axis[-62:] > 128).all()
+        assert (luma[66:-66, 66:-66] < 128).all()
     finally:
         await adapter.close()
 

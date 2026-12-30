@@ -46,6 +46,21 @@ actual audio and video offer sent to a simulated Ring device. The
 [gathering tests](../tests/test_ring_ice.py) cover slow paths, cancellation,
 cleanup and compatibility with the pinned libraries.
 
+## Doorbell Pro 2 live picture
+
+The Doorbell Pro 2 (`lpd_v4`) supplies a square live image. Both HomeKit
+stream services offer 320 × 320 at 15 fps and square sizes of 480, 640,
+720, 960 and 1080 at 30 fps. They retain 320 × 240 at 15 fps for watch
+compatibility. Other camera models keep their existing live formats.
+
+Home chooses the stream size. Halo fits the complete picture into the
+requested frame and preserves the source proportions. A controller that
+requests an older landscape size will still see side borders. Snapshots
+follow the requested JPEG dimensions and recording has a separate format
+list. The [adapter tests](../homekit-adapter/test/accessories.test.ts)
+read the published stream characteristics and the
+[video tests](../tests/test_media_transcode.py) check the encoded picture.
+
 ## Current recording policy
 
 Each distinct fresh authorized trigger permits one recording attempt when

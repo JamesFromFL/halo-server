@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { Accessory, AccessoryEventTypes, Characteristic, DoorbellController, HAPStatus, Service, StreamRequestTypes } from "@homebridge/hap-nodejs";
+import {
+  Accessory, AccessoryEventTypes, Characteristic, DoorbellController, HAPStatus, Service, StreamRequestTypes,
+  decode as tlvDecode, decodeWithLists,
+} from "@homebridge/hap-nodejs";
 import { AccessoryManager, hapPublisher, type AccessoryConfigurationPage, type AccessoryPublisher } from "../src/accessories.js";
 import { CameraAccessory, unavailableStreamingDelegate, type AccessoryIdentity } from "../src/camera.js";
 import type { AccountScope, AccessoryPublicationStatus, JsonObject, MediaScope } from "../src/protocol.js";
@@ -82,6 +85,38 @@ test("public camera graphs preserve UUID and service identity across renames wit
   assert.equal(before.accessory.getService(Service.CameraRecordingManagement), undefined);
   before.retire(); after.retire();
 });
+
+const landscape = [[320, 240, 15], [640, 360, 30], [640, 480, 30], [1280, 720, 30], [1920, 1080, 30]];
+const pro2 = [
+  [320, 320, 15], [480, 480, 30], [640, 640, 30], [720, 720, 30], [960, 960, 30], [1080, 1080, 30],
+  [320, 240, 15], // Apple Watch fallback
+];
+for (const {kind, model, doorbell, expected} of [
+  {kind: "lpd_v4", model: "Doorbell Pro 2", doorbell: true, expected: pro2},
+  {kind: "lpd_v3", model: "Doorbell Pro", doorbell: true, expected: landscape},
+  {kind: "stickup_cam_mini", model: "Indoor Cam", doorbell: false, expected: landscape},
+]) {
+  test(`both HAP stream services advertise the correct live resolutions for ${model}`, context => {
+    const device = camera({kind, model, capabilities: {...camera().capabilities, doorbell,
+      evidence: doorbell ? ["halo:video", "halo:doorbell"] : ["halo:video"]}});
+    const value = new CameraAccessory({...identity, doorbell}, device);
+    context.after(() => value.retire());
+    const streams = value.accessory.services.filter(service => service.UUID === Service.CameraRTPStreamManagement.UUID);
+    assert.equal(streams.length, 2);
+    for (const stream of streams) {
+      const encoded = stream.getCharacteristic(Characteristic.SupportedVideoStreamConfiguration).value;
+      assert.ok(typeof encoded === "string");
+      const codec = tlvDecode(Buffer.from(encoded, "base64"))[1]!;
+      const attributes = decodeWithLists(codec)[3];
+      assert.ok(Array.isArray(attributes));
+      const resolutions = attributes.map(entry => {
+        const fields = tlvDecode(entry);
+        return [fields[1]!.readUInt16LE(), fields[2]!.readUInt16LE(), fields[3]!.readUInt8()];
+      });
+      assert.deepEqual(resolutions, expected);
+    }
+  });
+}
 
 test("media delegates fail clearly and STOP remains an idempotent release", () => {
   const delegate = unavailableStreamingDelegate();

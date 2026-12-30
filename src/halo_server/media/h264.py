@@ -346,6 +346,13 @@ VIDEO_CATALOG = tuple(
         (640, 480, 30),
         (1280, 720, 30),
         (1920, 1080, 30),
+        # Doorbell Pro 2 square live formats advertised by the HAP adapter.
+        (320, 320, 15),
+        (480, 480, 30),
+        (640, 640, 30),
+        (720, 720, 30),
+        (960, 960, 30),
+        (1080, 1080, 30),
     )
     for profile in ("baseline", "main", "high")
     for level in ("3.1", "3.2", "4.0")
