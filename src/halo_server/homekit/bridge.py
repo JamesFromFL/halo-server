@@ -115,6 +115,27 @@ _INTEROP_CODES = frozenset(
 
 
 @dataclass(frozen=True)
+class _Publication:
+    selected: int
+    unavailable: int | None
+    notice: dict | None = None
+    media: bool = False
+
+    @property
+    def fully_advertised(self) -> bool:
+        return (
+            self.media
+            and self.notice is not None
+            and self.unavailable is not None
+            and self.notice["configured"]
+            == self.notice["published"]
+            == self.notice["advertised"]
+            == self.selected - self.unavailable
+            > 0
+        )
+
+
+@dataclass(frozen=True)
 class AdapterResources:
     node: Path
     entry: Path
@@ -748,7 +769,10 @@ class HomeKitBridge:
                 and data["revision"] == self._registry.revision
                 and data["generation"] == self._config_generation
             ):
-                self._publication_status = (message["boot_id"], dict(data))
+                # Bind aggregate counts to the selected cameras present at receipt.
+                # A different set can have the same size and registry revision.
+                _, present = self._selected_cameras(inventory)
+                self._publication_status = (message["boot_id"], dict(data), present)
             return
         if message["kind"] == "error":
             # Existing private notices carry only an allowlisted operation/code.
@@ -1135,60 +1159,70 @@ class HomeKitBridge:
                 raise HomeKitOperationError("stale_scope", possibly_sent=changed)
             return self._recording_settings
 
+    def _selected_cameras(self, inventory) -> tuple[int, frozenset[str] | None]:
+        if inventory.profile_id is None:
+            return 0, None
+        selected = self._registry.selected(inventory.profile_id)
+        if not inventory.complete:
+            return len(selected), None
+        current = {camera.scope.camera_id for camera in inventory.cameras}
+        return len(selected), frozenset(
+            row.camera_id for row in selected if row.camera_id in current
+        )
+
+    def _publication_for(self, inventory) -> _Publication:
+        selected, present = self._selected_cameras(inventory)
+        if present is None:
+            return _Publication(selected, None)
+        unavailable = selected - len(present)
+        runtime = self._runtime
+        if self._config_signature is not None and self._publication_status is not None:
+            notice_boot, notice, observed = self._publication_status
+            expected_scope, revision, entries, media = self._config_signature
+            scope = {
+                "profile_id": inventory.profile_id,
+                "account_generation": inventory.account_generation,
+            }
+            if (
+                runtime is not None
+                and runtime.state == "ready"
+                and notice_boot == runtime.boot_id == self._broker.boot_id
+                and notice["scope"] == expected_scope == scope
+                and notice["revision"] == revision == self._registry.revision
+                and notice["generation"] == self._config_generation
+                and observed == present
+                and present.issubset(entry["camera_id"] for entry in entries)
+            ):
+                return _Publication(
+                    selected, unavailable, notice, self._publication_enabled and media
+                )
+        return _Publication(selected, unavailable)
+
     def owner_summary(self, inventory=None) -> dict:
         """Read cached authority/publication facts without media or storage probes."""
         if inventory is None:
             inventory = self._backend.inventory()
         runtime = self._runtime
         ready = runtime is not None and runtime.state == "ready"
-        publication = None
-        if self._config_signature is not None and self._publication_status is not None:
-            notice_boot, notice = self._publication_status
-            expected_scope, revision, entries, media = self._config_signature
-            scope = (
-                {
-                    "profile_id": inventory.profile_id,
-                    "account_generation": inventory.account_generation,
-                }
-                if inventory.profile_id is not None
-                else None
-            )
-            if (
-                ready
-                and notice_boot == runtime.boot_id == self._broker.boot_id
-                and notice["scope"] == expected_scope == scope
-                and notice["revision"] == revision == self._registry.revision
-                and notice["generation"] == self._config_generation
-                and self._publication_enabled
-                and media
-            ):
-                publication = notice
-        selected = len(self._registry.selected(inventory.profile_id)) if inventory.profile_id else 0
-        published = publication["published"] if publication is not None else None
+        publication = self._publication_for(inventory)
+        notice = publication.notice if publication.media else None
         return {
             "enabled": True,
             "adapter_boot_id": runtime.boot_id if runtime else None,
             "state": (
-                "published"
-                if publication is not None
-                and publication["configured"]
-                == publication["published"]
-                == publication["advertised"]
-                == selected
-                else "ready"
-                if ready
-                else self.state
+                "published" if publication.fully_advertised else "ready" if ready else self.state
             ),
             "registry_revision": self._registry.revision,
-            "selected_count": selected,
-            "published_count": published,
+            "selected_count": publication.selected,
+            "unavailable_count": publication.unavailable,
+            "published_count": notice["published"] if notice is not None else None,
             "recording_revision": self._recording_settings.revision,
         }
 
     def status(self) -> dict:
         runtime = self._runtime
         bulk = getattr(runtime, "bulk_channel", None) if runtime is not None else None
-        profile = self._backend.inventory().profile_id
+        inventory = self._backend.inventory()
         transport_ready = runtime is not None and runtime.state == "ready"
         reason = self.reason
         if not reason and not self._pairing_admin.available:
@@ -1273,41 +1307,11 @@ class HomeKitBridge:
             if recording_enabled
             else "recording_disabled"
         )
-        publication = None
-        if self._config_signature is not None and self._publication_status is not None:
-            notice_boot, notice = self._publication_status
-            expected_scope, expected_revision, expected_entries, expected_media = (
-                self._config_signature
-            )
-            inventory = self._backend.inventory()
-            current_scope = (
-                None
-                if inventory.profile_id is None
-                else {
-                    "profile_id": inventory.profile_id,
-                    "account_generation": inventory.account_generation,
-                }
-            )
-            if (
-                transport_ready
-                and notice_boot == runtime.boot_id == self._broker.boot_id
-                and notice["scope"] == expected_scope == current_scope
-                and notice["revision"] == expected_revision == self._registry.revision
-                and notice["generation"] == self._config_generation
-            ):
-                publication = notice
-        else:
-            expected_entries, expected_media = [], False
-        camera_ready = bool(
-            publication is not None
-            and self._publication_enabled
-            and expected_media
-            and expected_entries
-            and reason in (None, "audio_settings_unavailable")
-            and publication["configured"]
-            == publication["published"]
-            == publication["advertised"]
-            == len(expected_entries)
+        publication = self._publication_for(inventory)
+        notice = publication.notice
+        camera_ready = publication.fully_advertised and reason in (
+            None,
+            "audio_settings_unavailable",
         )
         return {
             "requested": True,
@@ -1325,9 +1329,9 @@ class HomeKitBridge:
             ),
             "transport_ready": transport_ready,
             "camera_ready": camera_ready,
-            "publication_configured": publication["configured"] if publication is not None else 0,
-            "publication_listening": publication["published"] if publication is not None else 0,
-            "publication_advertised": publication["advertised"] if publication is not None else 0,
+            "publication_configured": notice["configured"] if notice is not None else 0,
+            "publication_listening": notice["published"] if notice is not None else 0,
+            "publication_advertised": notice["advertised"] if notice is not None else 0,
             "real_ring_apple_qualified": False,
             "live_stream_diagnostics": safe_diagnostics(self._live),
             "live_video_ready": self._live.ready,
@@ -1357,7 +1361,8 @@ class HomeKitBridge:
             "bulk_cleanup_pending": bulk.cleanup_pending if bulk is not None else 0,
             "audio_settings_revision": self._audio_settings.revision,
             "restart_count": runtime.restart_count if runtime is not None else 0,
-            "selected_cameras": len(self._registry.selected(profile)) if profile else 0,
+            "selected_cameras": publication.selected,
+            "unavailable_selected_cameras": publication.unavailable,
             "registry_revision": self._registry.revision,
             "event_dispatch": self._events.diagnostics() if self._events is not None else {},
             "event_state": self._events.state if self._events is not None else "disabled",

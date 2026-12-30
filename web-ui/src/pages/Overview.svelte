@@ -2,7 +2,7 @@
   import Row from '../components/Row.svelte';
   import Status from '../components/Status.svelte';
   import Icon from '../components/Icon.svelte';
-  import { managementSummary, pretty, when } from '../lib/model.ts';
+  import { managementSummary, pretty, selectionSummary, when } from '../lib/model.ts';
   import { monitoringStatus } from '../lib/noncamera.ts';
   import type { StateEnvelope } from '../lib/types.ts';
   let { snapshot, fresh }: { snapshot: StateEnvelope | null; fresh: boolean } = $props();
@@ -71,7 +71,7 @@
       : 'Inventory may still be loading'}
     icon="camera"><span>{state?.pages?.cameras.total ?? state?.devices.length ?? '—'}</span></Row
   >
-  <Row title="Selected for HomeKit" subtitle="Owner selection is separate from publication"
+  <Row title="Selected for HomeKit" subtitle={selectionSummary(snapshot, fresh)}
     ><span>{state?.homekit.selected_count ?? '—'}</span></Row
   >
   <Row

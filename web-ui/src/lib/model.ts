@@ -42,6 +42,15 @@ export function isFresh(
     state.web.observation_age_seconds * 1000 + now - receivedAt < MAX_OBSERVATION_MS
   );
 }
+export function selectionSummary(snapshot: StateEnvelope | null, fresh: boolean) {
+  const state = snapshot?.state;
+  const count = state?.homekit.unavailable_count;
+  if (!fresh || !state?.ring.inventory_complete || !count)
+    return 'Owner selection is separate from publication';
+  return count === 1
+    ? '1 saved selection is missing from Ring'
+    : `${count} saved selections are missing from Ring`;
+}
 export function managementSummary(snapshot: StateEnvelope | null, fresh: boolean) {
   const state = snapshot?.state;
   const events = state?.ring.events;

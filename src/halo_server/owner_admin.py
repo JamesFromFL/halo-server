@@ -293,6 +293,7 @@ class OwnerAdministration:
         native = bridge.status() if bridge is not None else {}
         boolean_keys = (
             "transport_ready",
+            "camera_ready",
             "live_video_ready",
             "live_audio_ready",
             "snapshots_ready",
@@ -303,6 +304,7 @@ class OwnerAdministration:
         )
         count_keys = (
             "selected_cameras",
+            "unavailable_selected_cameras",
             "live_video_resources",
             "live_video_cleanup_failures",
             "snapshot_resources",

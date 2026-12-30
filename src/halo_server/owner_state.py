@@ -26,6 +26,7 @@ def _cameras(service, context, inventory, scope, epoch):
             "state": "disabled",
             "registry_revision": None,
             "selected_count": 0,
+            "unavailable_count": None,
             "published_count": None,
             "recording_revision": None,
         }
@@ -35,7 +36,7 @@ def _cameras(service, context, inventory, scope, epoch):
         if bridge is not None and inventory.profile_id is not None
         else set()
     )
-    all_published = homekit["published_count"] == len(selected) and homekit["state"] == "published"
+    all_published = homekit["state"] == "published"
     policies = bridge._broker.controller.recording_observations() if bridge and selected else {}
     devices = []
     for camera in inventory.cameras:

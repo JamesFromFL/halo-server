@@ -274,6 +274,7 @@ export interface OwnerState {
     state: string;
     registry_revision: number | null;
     selected_count: number;
+    unavailable_count?: number | null;
     published_count: number | null;
     recording_revision: number | null;
   };

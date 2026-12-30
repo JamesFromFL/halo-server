@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_hash": "4e27fc2951d3f70c84a29dcc85ab7d43ba71062d3e233c33b5965ffe8e435bdf",
+  "source_hash": "2f1948420ebc4840b30a15cabef36d4620f6dee74bf54b2df5e90b2ed6d1bd05",
   "source_files": [
     {
       "path": ".prettierignore",
@@ -208,7 +208,7 @@
     },
     {
       "path": "src/lib/model.ts",
-      "sha256": "f844d23480a47d7a41d0774d2ee64b68c9d753b06b5d226ab9ec72f232207124"
+      "sha256": "e82e9f080a465da1b172317e15d2c548b45e7d4711a5a9054137ea62a73e0729"
     },
     {
       "path": "src/lib/noncamera.ts",
@@ -232,7 +232,7 @@
     },
     {
       "path": "src/lib/types.ts",
-      "sha256": "2b3e853f65498807106cf25817a9af1a979309ba08cf4b14e4dc3fa61b6e4f3a"
+      "sha256": "463380da49ca1e95516a65d5713f3daa2585208ea23bbabcbf67a568ba055ba4"
     },
     {
       "path": "src/main.ts",
@@ -256,7 +256,7 @@
     },
     {
       "path": "src/pages/Overview.svelte",
-      "sha256": "916e2726c97608c49baa6de28581bccb46aef391ec08937b55e0f18d9b1edfe4"
+      "sha256": "f1827cf036582c10da2a65248ea377e79e43c270361a998ed7e358f0fdc17832"
     },
     {
       "path": "src/pages/Settings.svelte",
@@ -308,7 +308,7 @@
     },
     {
       "path": "tests/model.test.ts",
-      "sha256": "fd3d37366b0c4cad3845b3365ef9cd22c6d605dba13dc4348780c406e0c203f9"
+      "sha256": "61df268cdec42ab2f4d193ceb3c515a0092151423268a7da53fefb52f742ee15"
     },
     {
       "path": "tests/noncamera.test.ts",
@@ -341,12 +341,12 @@
       "sha256": "27b3a540203dab45ee90ade440f4840b513dd2055969a84a9ebccb561fd14799"
     },
     {
-      "path": "assets/index-CAxXYhxn.js",
-      "sha256": "da46dd91e96427ece16a4df3a301a8598cb5ab00a167f9a5754cfb37c19ffe48"
-    },
-    {
       "path": "assets/index-CokvtHF3.css",
       "sha256": "ae72a099b645366507d6c4b29b7963f1f3ba17de9f6f3b67c091c160b63970de"
+    },
+    {
+      "path": "assets/index-D7ihIwb5.js",
+      "sha256": "417b16ec7ca120bf22017be8fc991d29a21693f1c48145804376693c1ed9c528"
     },
     {
       "path": "halo.png",
@@ -354,7 +354,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "4cb020ccc90cdc81ee0ba9ded0e5a46fdfee55823f550e042e465b6f211b053b"
+      "sha256": "7c67bf528d4785eafaaa5d534d185ae6b6f2236cefacbed3e13aa719bb4175d7"
     }
   ]
 }

@@ -8,6 +8,7 @@ import {
   needsAttention,
   pairingIdentity,
   selectionBody,
+  selectionSummary,
   stateSequence,
   tri,
   validState,
@@ -82,6 +83,21 @@ test('authority changes on account/adapter/registry rather than observation time
     authority(state),
     authority({ ...state, state: { ...state.state!, epoch: 'new-account' } }),
   );
+});
+test('overview explains missing selections only for a current, complete inventory', () => {
+  const snapshot = structuredClone(state);
+  const fallback = 'Owner selection is separate from publication';
+  assert.equal(selectionSummary(snapshot, true), fallback);
+  snapshot.state!.homekit.unavailable_count = 1;
+  assert.equal(selectionSummary(snapshot, true), '1 saved selection is missing from Ring');
+  snapshot.state!.homekit.unavailable_count = 3;
+  assert.equal(selectionSummary(snapshot, true), '3 saved selections are missing from Ring');
+  assert.equal(selectionSummary(snapshot, false), fallback);
+  snapshot.state!.ring.inventory_complete = false;
+  assert.equal(selectionSummary(snapshot, true), fallback);
+  snapshot.state!.ring.inventory_complete = true;
+  snapshot.state!.homekit.unavailable_count = 0;
+  assert.equal(selectionSummary(snapshot, true), fallback);
 });
 test('selection sends a scoped toggle and revision, never replacement camera list', () => {
   const device = {
