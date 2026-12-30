@@ -11,6 +11,7 @@ from ring_doorbell.const import (
     PUSH_NOTIFICATION_MOTION,
 )
 
+from halo_server.ring.auth_refresh import RingSignInRequired
 from halo_server.ring.events import (
     EventConnectionState,
     EventListener,
@@ -534,6 +535,9 @@ async def test_failed_receivers_back_off_and_stay_offline_without_repair_churn(
     listener = EventListener(SimpleNamespace(ring=object()), lambda _: None)
     monkeypatch.setattr(events, "time", SimpleNamespace(monotonic=lambda: time))
     monkeypatch.setattr(events, "MONITOR_INTERVAL", 10)
+    monkeypatch.setattr(events.random, "uniform", lambda low, high: (low + high) / 2)
+    if failure == "cleanup":
+        monkeypatch.setattr(events, "RECONNECT_MIN", 0.001)
 
     class Receiver:
         def __init__(self, *args, **kwargs):
@@ -556,9 +560,10 @@ async def test_failed_receivers_back_off_and_stay_offline_without_repair_churn(
             return True
 
         async def stop(self):
-            self.stopped = True
-            if failure == "cleanup":
+            if failure == "cleanup" and not self.stopped:
+                self.stopped = True
                 raise RuntimeError("private-cleanup-failure")
+            self.stopped = True
 
     async def advance(delay):
         nonlocal time
@@ -655,9 +660,11 @@ async def test_transient_outage_recovers_after_fast_retries_and_restores_event_d
 
 
 @pytest.mark.parametrize("blocked", ["account-required", "cleanup-failed"])
-async def test_account_rejection_or_unconfirmed_cleanup_prevents_retry(monkeypatch, blocked):
+async def test_account_rejection_or_unconfirmed_cleanup_fences_replacement(monkeypatch, blocked):
     listener = EventListener(SimpleNamespace(ring=object()), lambda _: None)
     attempts = []
+    stops = []
+    monkeypatch.setattr("halo_server.ring.events.RECONNECT_MIN", 0.001)
 
     class Receiver:
         def __init__(self, *args, **kwargs):
@@ -669,24 +676,22 @@ async def test_account_rejection_or_unconfirmed_cleanup_prevents_retry(monkeypat
         async def start(self):
             attempts.append(True)
             if blocked == "account-required":
-                raise ring_doorbell.AuthenticationError("expired")
+                raise RingSignInRequired()
             return False
 
         async def stop(self):
-            if blocked == "cleanup-failed":
+            stops.append(self)
+            if blocked == "cleanup-failed" and len(stops) == 1:
                 raise TimeoutError()
 
-    async def advance(_delay):
-        health = listener.diagnostics()
-        assert health["retry_state"] == blocked
-        assert health["next_retry_in_seconds"] is None
-        assert health["transport"] == "offline"
-        listener._stop.set()
-
     monkeypatch.setattr("halo_server.ring.push.create_ring_event_listener", Receiver)
-    monkeypatch.setattr(listener, "_sleep_until_stopped", advance)
-    await listener._run()
+    await asyncio.wait_for(listener._run(), 1)
+    health = listener.diagnostics()
+    assert health["retry_state"] == blocked
+    assert health["next_retry_in_seconds"] is None
+    assert health["transport"] == "offline"
     assert len(attempts) == 1
+    assert stops == [stops[0]] * (2 if blocked == "cleanup-failed" else 1)
 
 
 def test_normalization_and_application_errors_are_counted_without_logging_payloads(caplog):

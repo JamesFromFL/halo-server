@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from ring_doorbell import AuthenticationError, Requires2FAError
 from ring_doorbell.const import (
     KIND_DING,
     KIND_MOTION,
@@ -25,6 +24,7 @@ from ring_doorbell.const import (
     PUSH_NOTIFICATION_MOTION,
 )
 
+from halo_server.ring.auth_refresh import RingSignInRequired
 from halo_server.ring.push_health import PushHealth
 
 _log = logging.getLogger(__name__)
@@ -39,6 +39,7 @@ TRANSPORT_TIMEOUT = 45.0
 REGISTRATION_TIMEOUT = 30.0
 MONITOR_INTERVAL = 2.0
 STOP_TIMEOUT = 5.0
+STOP_RETRY_TIMEOUT = 30.0
 START_TIMEOUT = 5.0
 
 
@@ -233,14 +234,16 @@ class EventListener:
         try:
             future.result(timeout=STOP_TIMEOUT)
         except concurrent.futures.TimeoutError:
-            future.cancel()
+            if not future.done():
+                # Cancelling a thread-safe future marks it done before the SDK
+                # has released its transport. Keep it owned for the next stop.
+                raise TimeoutError("Ring event receiver cleanup still pending") from None
         except Exception:
             _log.debug("Ring event listener stopped with an error")
-        finally:
-            with self._lock:
-                if self._future is future:
-                    self._future = None
-            self._set_state(EventConnectionState.OFFLINE)
+        with self._lock:
+            if self._future is future:
+                self._future = None
+        self._set_state(EventConnectionState.OFFLINE)
 
     def _emit(self, event: Any) -> None:
         if self._stop.is_set():
@@ -343,13 +346,12 @@ class EventListener:
 
                 listener.add_notification_callback(received)
                 self._signal_startup()
-                cleanup_failed = False
                 try:
                     self._health.registering()
                     try:
                         async with asyncio.timeout(REGISTRATION_TIMEOUT):
                             started = await listener.start()
-                    except (AuthenticationError, Requires2FAError):
+                    except RingSignInRequired:
                         self._health.halt("account-required")
                         started = False
                     except Exception:
@@ -360,21 +362,11 @@ class EventListener:
                         probe_interval = PROBE_INTERVAL
                 finally:
                     self._receiver_owner = None
-                    try:
-                        async with asyncio.timeout(STOP_TIMEOUT):
-                            await listener.stop()
-                    except Exception:
-                        cleanup_failed = True
-                if self._stop.is_set() or self._client.ring is not ring:
-                    break
-                if cleanup_failed:
-                    self._health.halt("cleanup-failed")
-                if self._health.halted:
-                    # No new receiver until an explicit owner replacement.
                     self._set_state(EventConnectionState.OFFLINE)
-                    _log.warning("Ring event recovery halted; listener restart required")
-                    while not self._stop.is_set() and self._client.ring is ring:
-                        await self._sleep_until_stopped(MONITOR_INTERVAL)
+                    await self._stop_receiver(listener)
+                if self._stop.is_set() or self._client.ring is not ring or self._health.halted:
+                    # Completion asks the service to repair this listener. The
+                    # account owner suppresses repair for an actual rejection.
                     break
                 probe = retries >= MAX_RECONNECTS or self._health.exhausted
                 if probe:
@@ -388,7 +380,8 @@ class EventListener:
                     retries = MAX_RECONNECTS
                 else:
                     self._set_state(EventConnectionState.CONNECTING)
-                    delay = min(RECONNECT_MIN * (2**retries), RECONNECT_MAX)
+                    base = RECONNECT_MIN * (2**retries)
+                    delay = min(random.uniform(0.8 * base, 1.2 * base), RECONNECT_MAX)
                     retries += 1
                 self._health.schedule(delay, probe=probe)
                 _log.warning("Ring event receiver stopped; retrying in %gs", delay)
@@ -402,6 +395,26 @@ class EventListener:
             self._signal_startup()
             self._health.stopped()
             self._set_state(EventConnectionState.OFFLINE)
+
+    async def _stop_receiver(self, listener) -> None:
+        """Never release ownership until the SDK confirms transport teardown."""
+        delay = RECONNECT_MIN
+        timeout = STOP_TIMEOUT
+        while True:
+            try:
+                async with asyncio.timeout(timeout):
+                    await listener.stop()
+                return
+            except Exception:
+                self._health.halt("cleanup-failed")
+                # Do not keep cancelling a consistently slow TLS teardown at
+                # the same short deadline. Retry on this receiver only.
+                timeout = STOP_RETRY_TIMEOUT
+                _log.warning("Ring event receiver cleanup incomplete; retrying")
+                # External stop may already have been requested. Sleep even
+                # then to avoid spinning while waiting for SDK cleanup.
+                await asyncio.sleep(random.uniform(0.8 * delay, delay))
+                delay = min(RECONNECT_MAX, 2 * delay)
 
     async def _monitor(self, listener, ring) -> bool:
         """Return whether a real, sustained FCM login earned a fresh retry budget."""

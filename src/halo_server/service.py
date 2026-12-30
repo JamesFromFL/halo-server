@@ -659,6 +659,9 @@ class HaloService:
                 return False
             active = self._sessions.active_client
             self._restoring = True
+            # The worker can publish an authenticated client before listener
+            # startup completes. Do not report the previous failure as current.
+            self._last_account_error = None
             try:
                 client = (
                     active
@@ -711,6 +714,9 @@ class HaloService:
             await self._sync_rtsp_cameras()
             await self._replace_listener(client)
         except Exception:
+            if self._sign_in_needed():
+                self._last_account_error = "Ring sign-in needed"
+                return False
             self._last_account_error = "Ring account integrations are unavailable; retrying"
             _log.exception("Ring account integration reconciliation failed")
             return True
@@ -741,7 +747,8 @@ class HaloService:
             while not self._stop_requested.is_set():
                 try:
                     await asyncio.wait_for(
-                        self._stop_requested.wait(), timeout=random.uniform(delay * 0.8, delay)
+                        self._stop_requested.wait(),
+                        timeout=random.uniform(max(0.01, delay * 0.8), delay),
                     )
                     return
                 except TimeoutError:
@@ -1110,6 +1117,18 @@ class HaloService:
         inventory = client.all_devices if client is not None else []
         devices = summarize_cameras(inventory)
         listener_health = getattr(self._listener, "diagnostics", None)
+        event_health = listener_health() if authority_current and listener_health else None
+        # A running supervisor may still be between registrations. Expose the
+        # outage without revoking unrelated camera or device control authority.
+        events_ready = event_health is None or (
+            event_health.get("transport") == EventConnectionState.CONNECTED
+            and event_health.get("registration") == "registered"
+        )
+        account_error = self._last_account_error
+        if self._sign_in_needed():
+            account_error = "Ring sign-in needed"
+        elif not events_ready and not account_error:
+            account_error = "Ring event delivery is not ready"
         incidents = {
             camera_id: {
                 "phase": snapshot.phase,
@@ -1173,17 +1192,16 @@ class HaloService:
                     and client.is_authenticated
                     and self._account_integrations_ready
                     and authority_current
+                    and events_ready
                 ),
-                "last_error": (
-                    "Ring sign-in needed" if self._sign_in_needed() else self._last_account_error
-                ),
+                "last_error": account_error,
             },
             "events": {
                 "connection": self._event_state
                 if authority_current
                 else EventConnectionState.OFFLINE,
                 "expired": self._expired_events if authority_current else 0,
-                "listener": listener_health() if authority_current and listener_health else None,
+                "listener": event_health,
                 "enrollment": summarize_push_enrollment(inventory) if authority_current else None,
                 "processing": dict(self._event_counts) if authority_current else {},
                 "recent": list(self._recent_events)[-25:] if authority_current else [],
@@ -1454,10 +1472,13 @@ class HaloService:
         self._accept_events = False
         self._listener_generation += 1
         generation = self._listener_generation
-        previous = self._listener
-        self._listener = None
+        previous = self._listener if self._listener is not None else self._starting_listener
         if previous is not None:
+            # Keep ownership through a stop timeout. A repair must retry that
+            # same stop before it may open a second push receiver.
             await owned_thread(previous.stop)
+            self._listener = None
+            self._starting_listener = None
             if self._stop_requested.is_set():
                 return
         listener_args = (
@@ -1495,9 +1516,9 @@ class HaloService:
         except BaseException:
             self._event_state = EventConnectionState.OFFLINE
             if not self._stop_requested.is_set() and self._starting_listener is listener:
-                self._starting_listener = None
                 with contextlib.suppress(Exception):
                     await owned_thread(listener.stop)
+                    self._starting_listener = None
             raise
         if self._stop_requested.is_set() or self._starting_listener is not listener:
             return
@@ -1543,8 +1564,11 @@ class HaloService:
         self._accept_events = False
         self._event_state = EventConnectionState.OFFLINE
         self._account_integrations_ready = False
-        self._last_account_error = "Ring event listener stopped; retrying"
         self._notify_homekit_inventory()
+        if self._sign_in_needed():
+            self._last_account_error = "Ring sign-in needed"
+            return
+        self._last_account_error = "Ring event listener stopped; retrying"
         if error is None:
             _log.warning("Ring event listener stopped unexpectedly; repairing")
         else:

@@ -8,6 +8,7 @@ import base64
 import binascii
 import json
 import logging
+import random
 import re
 import time
 from collections import deque
@@ -17,7 +18,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.asymmetric import ec
 from firebase_messaging import FcmPushClient, FcmRegisterConfig
 from http_ece import ECEException
-from ring_doorbell import AuthenticationError, Requires2FAError, RingEventListener
+from ring_doorbell import RingEventListener
 from ring_doorbell.const import (
     API_URI,
     API_VERSION,
@@ -29,6 +30,7 @@ from ring_doorbell.const import (
     SUBSCRIPTION_ENDPOINT,
 )
 
+from halo_server.ring.auth_refresh import RingSignInRequired
 from halo_server.ring.push_health import PushHealth
 
 _log = logging.getLogger(__name__)
@@ -254,6 +256,7 @@ class _HaloRingEventListener(RingEventListener):
         created = False
         for delay in (0, *RENEWAL_BACKOFF):
             if delay:
+                delay = random.uniform(0.8 * delay, delay)
                 self.health.schedule(delay, probe=False)
                 await asyncio.sleep(delay)
             if not self.started or not self.current():
@@ -268,7 +271,7 @@ class _HaloRingEventListener(RingEventListener):
                         return False
                     await self.add_subscription_to_ring(self.fcm_token)
                     success = self.subscribed
-            except (AuthenticationError, Requires2FAError):
+            except RingSignInRequired:
                 self.health.halt("account-required")
                 success = False
             except Exception:
