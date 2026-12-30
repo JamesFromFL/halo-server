@@ -728,6 +728,8 @@ def validate_media_compatibility() -> None:
         ring_version = "missing"
     if ring_version != RING_VERSION:
         errors.append(f"ring-doorbell {ring_version} is not validated")
+    if not webrtc.offer_supported(ring_version):
+        errors.append("ring-doorbell offer contract changed")
     if not webrtc.activation_supported(ring_version):
         errors.append("ring-doorbell activation contract changed")
     if not webrtc.close_patched():
@@ -1694,16 +1696,44 @@ class RingStreamReceiver:
                 self._on_encoded_incompatible(kind, mime_type)
             terminal.set()
 
-        async def submit_offer() -> None:
-            nonlocal ring_session_started, stream_info
-            # Offer preparation and task scheduling both yield. Recheck the
-            # exact lease and rolling start allowance at the Ring boundary.
-            if (
-                stop.is_set()
-                or terminal.is_set()
-                or (self._on_source_open is not None and not self._on_source_open())
-            ):
-                return
+        async def prepare_offer() -> tuple[float, float]:
+            try:
+                async with asyncio.timeout(WEBRTC_OFFER_TIMEOUT):
+                    offer_started = loop.time()
+                    offer = await pc.createOffer()
+                    local_started = loop.time()
+                    await rtc.set_local_description(pc, offer)
+                    local_finished = loop.time()
+                if pipeline is not None:
+                    _diagnostic_notify(pipeline.install_lower_boundaries)
+            except TimeoutError as exc:
+                raise RingMediaNegotiationError(
+                    "Ring WebRTC local offer preparation timed out"
+                ) from exc
+            _log.info(
+                "Ring WebRTC offer camera_id=%s kind=%s session=%s codecs=%s "
+                "create_ms=%.1f set_local_ms=%.1f",
+                camera_id,
+                camera_kind,
+                session_reference,
+                summarize_sdp_codecs(pc.localDescription.sdp),
+                (local_started - offer_started) * 1000,
+                (local_finished - local_started) * 1000,
+            )
+            return local_started, local_finished
+
+        def current() -> bool:
+            return (
+                not stop.is_set()
+                and not terminal.is_set()
+                and not asyncio.current_task().cancelling()
+            )
+
+        def admitted() -> bool:
+            return current() and (self._on_source_open is None or self._on_source_open())
+
+        def observe_signaling() -> None:
+            nonlocal stream_info
             if self._on_receiver_stats is not None:
                 from halo_server.media.ring_stream_info import RingStreamInfo
 
@@ -1716,15 +1746,55 @@ class RingStreamReceiver:
                     stream_info.install(timeout=WEBRTC_SIGNALING_TIMEOUT),
                     "Ring signaling observation",
                 )
+
+        async def submit_offer() -> bool:
+            nonlocal ring_session_started
+            if not webrtc.split_offer(self._device):
+                await prepare_offer()
+                if not admitted():
+                    return False
+                observe_signaling()
+                ring_session_started = True
+                await self._device.generate_async_webrtc_stream(
+                    pc.localDescription.sdp, session_id, on_rtc_message, keep_alive_timeout=None
+                )
+                return True
+
+            if not admitted():
+                return False
+            stream = webrtc.register_stream(self._device, session_id, on_rtc_message)
             ring_session_started = True
-            await self._device.generate_async_webrtc_stream(
-                pc.localDescription.sdp,
-                session_id,
-                on_rtc_message,
-                # Halo owns the finite lifetime. The SDK's independent
-                # watchdog would silently stop pings after five minutes.
-                keep_alive_timeout=None,
+            observe_signaling()
+
+            async def connect() -> tuple[float, float]:
+                started = loop.time()
+                await webrtc.connect_stream(stream, current)
+                return started, loop.time()
+
+            preparation = asyncio.create_task(prepare_offer())
+            connection = asyncio.create_task(connect())
+            try:
+                local, remote = await asyncio.gather(preparation, connection)
+            finally:
+                # gather propagates a failed branch without stopping its sibling.
+                # Join both before cleanup may close the peer or pop this stream.
+                for task in (preparation, connection):
+                    if not task.done():
+                        task.cancel()
+                await _settle_cleanup((preparation, connection))
+
+            # Both network paths yield. Recheck the lease and rolling start
+            # allowance immediately before requesting a physical Ring session.
+            if not admitted():
+                return False
+            await webrtc.send_offer(stream, pc.localDescription.sdp)
+            overlap = max(0, min(local[1], remote[1]) - max(local[0], remote[0]))
+            _log.info(
+                "Ring WebRTC setup signaling_ms=%.1f overlap_ms=%.1f",
+                (remote[1] - remote[0]) * 1000,
+                overlap * 1000,
             )
+            return True
 
         try:
             async with asyncio.timeout(self._first_video_timeout) as startup_deadline:
@@ -1873,29 +1943,6 @@ class RingStreamReceiver:
                         _diagnostic_value(getattr(pc, "iceConnectionState", None)),
                     )
 
-                try:
-                    async with asyncio.timeout(WEBRTC_OFFER_TIMEOUT):
-                        offer_started = loop.time()
-                        offer = await pc.createOffer()
-                        local_started = loop.time()
-                        await rtc.set_local_description(pc, offer)
-                        local_finished = loop.time()
-                    if pipeline is not None:
-                        _diagnostic_notify(pipeline.install_lower_boundaries)
-                except TimeoutError as exc:
-                    raise RingMediaNegotiationError(
-                        "Ring WebRTC local offer preparation timed out"
-                    ) from exc
-                _log.info(
-                    "Ring WebRTC offer camera_id=%s kind=%s session=%s codecs=%s "
-                    "create_ms=%.1f set_local_ms=%.1f",
-                    camera_id,
-                    camera_kind,
-                    session_reference,
-                    summarize_sdp_codecs(pc.localDescription.sdp),
-                    (local_started - offer_started) * 1000,
-                    (local_finished - local_started) * 1000,
-                )
                 signaling = asyncio.create_task(submit_offer())
                 try:
                     async with asyncio.timeout(WEBRTC_SIGNALING_TIMEOUT):
@@ -1903,8 +1950,7 @@ class RingStreamReceiver:
                             if stop.is_set():
                                 return
                             await asyncio.wait((signaling,), timeout=0.05)
-                        signaling.result()
-                        if not ring_session_started:
+                        if not signaling.result():
                             return
                 except TimeoutError as exc:
                     raise RingMediaNegotiationError("Ring WebRTC signaling timed out") from exc
