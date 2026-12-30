@@ -377,10 +377,8 @@ async def test_retirement_callback_failure_keeps_boot_and_stop_retries_same_iden
         await asyncio.wait_for(runtime.start(), 3)
         boot, process = runtime._boot_id, runtime._process
         process.kill()
-        async with asyncio.timeout(2):
-            while not runtime._supervisor.done():
-                await asyncio.sleep(0.01)
-        await asyncio.gather(runtime._supervisor, return_exceptions=True)
+        await _wait_state(runtime, "failed")
+        assert not runtime._supervisor.done()
         assert process.returncode is not None
         assert runtime.state == "failed"
         assert runtime._boot_id == boot
@@ -415,10 +413,8 @@ async def test_persistent_retirement_failure_stays_visible_and_blocks_replacemen
         await asyncio.wait_for(runtime.start(), 3)
         boot, process = runtime._boot_id, runtime._process
         process.kill()
-        async with asyncio.timeout(2):
-            while not runtime._supervisor.done():
-                await asyncio.sleep(0.01)
-        await asyncio.gather(runtime._supervisor, return_exceptions=True)
+        await _wait_state(runtime, "failed")
+        assert not runtime._supervisor.done()
         assert runtime.state == "failed"
         assert runtime._boot_id == boot
         assert process.returncode is not None

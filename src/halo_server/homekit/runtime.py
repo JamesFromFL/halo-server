@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from halo_server.adapter_recovery import restart_delay, retry_retirement
 from halo_server.homekit.controller import CONTROL_SECONDS, MAX_CONTROLS
 from halo_server.homekit.ipc import (
     KINDS,
@@ -477,13 +478,18 @@ class HomeKitRuntime:
                         )
                         self.state, self.reason = "failed", "adapter_retirement_failed"
                         retirement_failed = True
-                if retirement_failed or self._stopping.is_set():
+                if retirement_failed and (
+                    not self._max_restarts
+                    or not await retry_retirement(self._cleanup, self._stopping)
+                ):
+                    break
+                if self._stopping.is_set():
                     break
                 self.state = "degraded"
-                if consecutive >= self._max_restarts:
+                if not self._max_restarts:
                     self.state = "failed"
                     break
-                delay = min(2**consecutive, 30)
+                delay = restart_delay(consecutive, self._max_restarts)
                 consecutive += 1
                 self.restart_count += 1
                 with contextlib.suppress(TimeoutError):

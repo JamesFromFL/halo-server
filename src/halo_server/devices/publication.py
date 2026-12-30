@@ -383,8 +383,8 @@ class DevicePublisher:
             )
             self._runtime_token, self._scope = token, scope
             self._state = "starting"
-            # Keep a failed runtime object: its bounded restart budget may not be
-            # replenished by the periodic observation refresh loop.
+            # The runtime owns both fast and slow retries. Replacing it here
+            # would reset the backoff on every observation refresh.
             try:
                 await self.runtime.start()
             except Exception:

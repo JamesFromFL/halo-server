@@ -447,8 +447,9 @@ async def test_crash_rotates_only_its_owned_boot_and_respects_restart_budget(tmp
         assert child.restart_count == 1 and ready == [old, child.boot_id]
         assert retired == [old]
         child._process.kill()
-        await wait_state(child, "failed")
+        await wait_state(child, "degraded")
         assert retired == ready and child.pid is None
+        assert child.restart_count == 2 and not child._supervisor.done()
     finally:
         await child.stop()
 

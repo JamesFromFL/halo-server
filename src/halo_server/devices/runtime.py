@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from halo_server.adapter_recovery import restart_delay, retry_retirement
 from halo_server.devices.ipc import (
     MAX_CONTROL_BYTES,
     REPLIES,
@@ -154,6 +155,10 @@ class DeviceBridgeRuntime:
         )
 
     async def start(self):
+        # A delayed first boot can succeed after the initial caller was
+        # released from waiting. Do not replay its stale startup exception.
+        if self.state == "ready" and not self._stopping.is_set():
+            return
         if self._supervisor is None:
             if self.retirement_pending:
                 raise DeviceBridgeRuntimeError("Previous device bridge retirement is incomplete")
@@ -324,11 +329,27 @@ class DeviceBridgeRuntime:
                         retirement_failed = True
                 if self._stopping.is_set():
                     break
-                if artifacts_missing or retirement_failed or consecutive >= self._max_restarts:
+                if artifacts_missing or not self._max_restarts:
                     self.state = "failed"
                     break
+                if (
+                    (retirement_failed or consecutive >= self._max_restarts)
+                    and self._first_ready is not None
+                    and not self._first_ready.done()
+                ):
+                    # Release the publisher's admin lock during a prolonged
+                    # outage. It retains this supervisor and observes recovery.
+                    self._first_ready.set_exception(
+                        DeviceBridgeRuntimeError("Device bridge is retrying startup")
+                    )
+                if retirement_failed:
+                    self.state = "failed"
+                    if not await retry_retirement(self._cleanup, self._stopping):
+                        break
+                    if self._stopping.is_set():
+                        break
                 self.state = "degraded"
-                delay = min(2**consecutive, 30)
+                delay = restart_delay(consecutive, self._max_restarts)
                 consecutive += 1
                 self.restart_count += 1
                 with contextlib.suppress(TimeoutError):
