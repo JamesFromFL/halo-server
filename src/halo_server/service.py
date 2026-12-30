@@ -674,6 +674,28 @@ class HaloService:
             # startup completes. Do not report the previous failure as current.
             self._last_account_error = None
             try:
+                if self._sign_in_needed():
+                    self._last_account_error = "Ring sign-in needed"
+                    return False
+                if (
+                    active is not None
+                    and active.is_authenticated
+                    and self._account_integrations_ready
+                    and self._account_authority_current()
+                    and self._listener is None
+                ):
+                    # Only the receiver failed. Full reconciliation would
+                    # temporarily fence every current HomeKit stream.
+                    try:
+                        await self._replace_listener(active)
+                    except Exception:
+                        if self._sign_in_needed():
+                            self._last_account_error = "Ring sign-in needed"
+                            return False
+                        self._last_account_error = "Ring event listener unavailable; retrying"
+                        _log.exception("Ring event listener repair failed")
+                        return True
+                    return False
                 client = (
                     active
                     if active is not None and active.is_authenticated
@@ -1131,14 +1153,21 @@ class HaloService:
         event_health = listener_health() if authority_current and listener_health else None
         # A running supervisor may still be between registrations. Expose the
         # outage without revoking unrelated camera or device control authority.
-        events_ready = event_health is None or (
-            event_health.get("transport") == EventConnectionState.CONNECTED
-            and event_health.get("registration") == "registered"
+        events_ready = (
+            self._listener is not None
+            and self._accept_events
+            and (
+                event_health is None
+                or (
+                    event_health.get("transport") == EventConnectionState.CONNECTED
+                    and event_health.get("registration") == "registered"
+                )
+            )
         )
         account_error = self._last_account_error
         if self._sign_in_needed():
             account_error = "Ring sign-in needed"
-        elif not events_ready and not account_error:
+        elif self._account_integrations_ready and not events_ready and not account_error:
             account_error = "Ring event delivery is not ready"
         incidents = {
             camera_id: {
@@ -1574,8 +1603,10 @@ class HaloService:
         self._listener = None
         self._accept_events = False
         self._event_state = EventConnectionState.OFFLINE
-        self._account_integrations_ready = False
-        self._notify_homekit_inventory()
+        client = self._sessions.active_client
+        if client is None or not client.is_authenticated or not self._account_authority_current():
+            self._account_integrations_ready = False
+            self._notify_homekit_inventory()
         if self._sign_in_needed():
             self._last_account_error = "Ring sign-in needed"
             return
