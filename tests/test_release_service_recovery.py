@@ -61,3 +61,44 @@ async def test_capture_managed_pids_and_retry_busy_drain_before_any_stop(tmp_pat
     controller.web_client.request = drain
     await controller.stop()
     assert controller.stop_attempted and controller.intent.load().phase == "stopped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failed", "enabled", "wanted"),
+    [(True, False, True), (True, True, True), (False, True, True), (False, False, False)],
+)
+async def test_repair_recovers_failed_or_enabled_daemon_but_preserves_disabled_stop(
+    tmp_path, failed, enabled, wanted
+):
+    units = FakeUnits(tmp_path)
+    units.rows[UNIT_NAME].update(active=False, enabled=enabled)
+    controller = units.controller()
+    rate_limited = failed
+
+    async def command(unit, *args):
+        nonlocal rate_limited
+        if unit == UNIT_NAME:
+            if args[0] == "show" and failed and (unit, "stop") not in units.calls:
+                report = await units.command(unit, *args)
+                return report.replace(b"ActiveState=inactive", b"ActiveState=failed")
+            if args[0] == "reset-failed":
+                rate_limited = False
+            if args[0] == "start" and rate_limited:
+                raise ActivationError("systemd start limit reached", code="service_failed")
+        return await units.command(unit, *args)
+
+    controller.command = command
+    await controller.configure(release())
+    await controller.stop()
+    await controller.before_select(release())
+    await controller.start(A)
+    assert await controller.healthy(A)
+    assert units.rows[UNIT_NAME]["active"] is wanted
+    assert units.rows[UNIT_NAME]["enabled"] is enabled
+    assert controller.daemon_wanted is wanted
+    assert units.calls.count((UNIT_NAME, "start")) == int(wanted)
+    if failed:
+        assert units.calls.index((UNIT_NAME, "reset-failed")) < units.calls.index(
+            (UNIT_NAME, "start")
+        )

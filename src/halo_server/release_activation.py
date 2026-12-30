@@ -611,6 +611,8 @@ class ReleaseActivator:
                     gate = self.guard()
                     return ActivationResult("stopped", selected, policy, "rollback_health_failed")
                 return ActivationResult("rolled_back", selected, policy, "local_health_failed")
+            if not getattr(self.service, "daemon_wanted", True):
+                return ActivationResult("selected_not_running", selected, policy, "daemon_inactive")
             return ActivationResult("active", selected, policy)
         finally:
             if gate is not None:

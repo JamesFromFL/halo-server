@@ -291,7 +291,7 @@ async def test_intentionally_inactive_units_and_enablement_survive_reconstructio
     await retry.before_select(release())
     await retry.start(A)
     assert await retry.healthy(A)
-    assert mask(units) == (daemon, web)
+    assert mask(units) == ((daemon[0] or daemon[1], daemon[1]), web)
     assert retry.intent.load().phase == "idle"
     assert await retry.healthy(A)
 
@@ -510,4 +510,19 @@ async def test_failed_uninstall_restores_both_units(units, point):
         await op.uninstall(expected_revision=1)
     assert caught.value.code == "fixture"
     assert (op.selection.load(), op.policy.load(), mask(units)) == before
+    assert op.service.intent.load().phase == "idle"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_activation_reports_daemon_startup_intent(units, enabled):
+    units.rows[UNIT_NAME].update(active=False, enabled=enabled)
+    units.rows[WEB_UNIT_NAME].update(active=False, enabled=False)
+    op = operator(units)
+    result = await op.activate(B, expected_revision=1)
+    assert result.selection.active == B
+    assert result.status == ("active" if enabled else "selected_not_running")
+    assert result.code == ("ok" if enabled else "daemon_inactive")
+    assert mask(units) == ((enabled, enabled), (False, False))
+    assert ((UNIT_NAME, "start") in units.calls) == enabled
     assert op.service.intent.load().phase == "idle"

@@ -61,6 +61,7 @@ class UnitState:
     enabled: bool
     invocation: str = ""
     pid: int = 0
+    failed: bool = False
 
 
 def validate_unit_file(config_directory, prefix, state_directory, unit):
@@ -128,7 +129,12 @@ async def inspect_unit(unit, prefix, paths, config_directory, *, command=unit_co
         raise ActivationError("Managed unit state is unavailable", code="service_failed") from error
     await owned_thread(validate_unit_file, config_directory, prefix, paths.state_directory, unit)
     return UnitState(
-        True, rows["ActiveState"] == "active", rows["UnitFileState"] == "enabled", invocation, pid
+        True,
+        rows["ActiveState"] == "active",
+        rows["UnitFileState"] == "enabled",
+        invocation,
+        pid,
+        failed=rows["ActiveState"] == "failed",
     )
 
 
@@ -382,6 +388,11 @@ class ManagedServicesController:
         await self.capture_intent(first_install=first_install, rollback_from=rollback_from)
 
     @property
+    def daemon_wanted(self):
+        """A verified inactive selection is distinct from a running daemon."""
+        return self.desired is None or self.desired[UNIT_NAME].active
+
+    @property
     def managed_pids(self):
         """Only the observed active MainPIDs are expected to hold the lifetime lock."""
         return frozenset(state.pid for state in (self.original or {}).values() if state.active)
@@ -396,11 +407,14 @@ class ManagedServicesController:
         saved = await owned_thread(self.startup.load)
         if saved.suppressed:
             desired[WEB_UNIT_NAME] = UnitState(True, saved.active, saved.enabled)
-        if first_install:
-            desired[UNIT_NAME] = replace(desired[UNIT_NAME], active=True)
         if pending.phase != "idle":
             desired[UNIT_NAME] = UnitState(True, pending.daemon_active, pending.daemon_enabled)
             desired[WEB_UNIT_NAME] = UnitState(True, pending.web_active, pending.web_enabled)
+        # A failed daemon can be disabled but manually started. Enabled daemons
+        # also need repair after a failed boot, even if the failure was cleared.
+        daemon = desired[UNIT_NAME]
+        if first_install or daemon.failed or daemon.enabled:
+            desired[UNIT_NAME] = replace(daemon, active=True)
         self.original, self.desired = original, desired
         self._intent = ServiceIntent(
             version=2 if rollback_from is not None else 1,
@@ -530,7 +544,12 @@ class ManagedServicesController:
             saved = await owned_thread(self.startup.load)
             if saved.suppressed:
                 await owned_thread(self.startup.update, lambda row: replace(row, suppressed=False))
-        if self.desired[UNIT_NAME].active:
+        if self.daemon_wanted:
+            original = self.original[UNIT_NAME]
+            if original.exists and not original.active:
+                # A crash loop may have exhausted systemd's start limit. Even a
+                # previously failed unit can look inactive on a repair retry.
+                await self.command(UNIT_NAME, "reset-failed")
             await self.command(UNIT_NAME, "start")
             if not await self._poll(self.client, reference, local_release_healthy):
                 raise ActivationError("Daemon local health failed", code="local_health_failed")

@@ -57,6 +57,10 @@ updated during retirement, selection, startup and verification. On retry the
 operator uses those saved states, so an intentionally inactive companion stays
 inactive and a daemon stopped for maintenance starts again. Completion requires
 verified health or confirmed inactivity and the expected login startup state.
+Activation starts a failed daemon or an enabled but inactive daemon, preserving
+its login enablement. To keep the daemon stopped across an upgrade, stop and
+disable it first. An inactive, disabled daemon stays stopped. The operator then
+reports `selected_not_running` with code `daemon_inactive` and exits nonzero.
 Explicit uninstall cancels any pending startup intent.
 
 If the operator exits unexpectedly, check the current revision in

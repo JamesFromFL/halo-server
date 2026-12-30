@@ -173,12 +173,12 @@ async def test_preserves_active_and_enabled_independently(
     await controller.before_select(release())
     await controller.start(A)
     assert await controller.healthy(A)
-    assert units.rows[UNIT_NAME]["active"] == daemon_active
+    assert units.rows[UNIT_NAME]["active"] == (daemon_active or daemon_enabled)
     assert units.rows[UNIT_NAME]["enabled"] == daemon_enabled
     assert units.rows[WEB_UNIT_NAME]["active"] == web_active
     assert units.rows[WEB_UNIT_NAME]["enabled"] == web_enabled
     assert not any(action in {"enable", "disable"} for _, action in units.calls)
-    if daemon_active and web_active:
+    if (daemon_active or daemon_enabled) and web_active:
         assert units.calls.index((UNIT_NAME, "start")) < units.calls.index((WEB_UNIT_NAME, "start"))
 
 
