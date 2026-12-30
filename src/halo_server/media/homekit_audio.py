@@ -331,6 +331,7 @@ class PreparedAudio:
 class _QueuedAudio:
     output: object = field(repr=False)
     received_at: float
+    input_received_at: float
     epoch: int
     generation: int
     outcome: str | None = None
@@ -464,6 +465,8 @@ class AudioTrack:
                 "output_age",
                 "pacing_wait",
                 "pacing_late",
+                "pacing_pre_receipt",
+                "pacing_post_receipt",
                 "output_backpressure",
             ),
         )
@@ -1136,7 +1139,11 @@ class AudioTrack:
                     evicted = self._outputs[1 if self._sending is self._outputs[0] else 0]
                     self._output_result(evicted, "output_overflow")
                     self._remove_output(evicted)
-                item = _QueuedAudio(output, received_at, packet.capture_epoch, generation)
+                # Freshness uses the oldest contributing packet. Timing uses the
+                # WebRTC receipt of the input that released this converter batch.
+                item = _QueuedAudio(
+                    output, received_at, packet.received_at, packet.capture_epoch, generation
+                )
                 self._outputs.append(item)
                 self._output_bytes += len(output.payload)
                 ledger.record(index, "output_queued")
@@ -1176,7 +1183,11 @@ class AudioTrack:
                 self._output_result(item, "output_stale")
                 return
             if self._next_packet_at:
-                self._metric("observe", "pacing_late", max(0, self._clock() - self._next_packet_at))
+                late = max(0, self._clock() - self._next_packet_at)
+                before = min(late, max(0, item.input_received_at - self._next_packet_at))
+                self._metric("observe", "pacing_late", late)
+                self._metric("observe", "pacing_pre_receipt", before)
+                self._metric("observe", "pacing_post_receipt", late - before)
                 self._trace(
                     "maximum", "pacing_late_ms_max", (self._clock() - self._next_packet_at) * 1000
                 )

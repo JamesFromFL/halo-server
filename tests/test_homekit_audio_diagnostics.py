@@ -12,6 +12,7 @@ from test_homekit_audio_live_edge import drain, setup, source
 from halo_server.media.homekit_audio import MAX_AUDIO_AGE
 from halo_server.media.rtp import ReceiverReportStats, sender_report
 from halo_server.media.srtp import SecureVideo
+from halo_server.media.telemetry import safe_diagnostics
 
 
 def batch(packets):
@@ -20,6 +21,33 @@ def batch(packets):
 
 def counters(context):
     return context.track.diagnostics()["metrics"]["counters"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrival_ms", [0, 200, 395])
+async def test_pacing_delay_splits_at_receipt_of_input_that_released_output(
+    monkeypatch, arrival_ms
+):
+    context = setup(monkeypatch, cold=0)
+    track = context.track
+    try:
+        await track._audio_batch(batch((source(0, 100),)))
+        await drain(track)
+        due = track._next_packet_at
+        # The same 396 ms delay can precede or follow receipt. Feed takes
+        # 1 ms. The first output spans an older packet due to codec lookahead.
+        context.now[0] = due + 0.395
+        await track._audio_batch(batch((source(1, due + arrival_ms / 1000),)))
+        assert track._outputs[0].received_at == 100  # freshness still uses oldest
+        await drain(track)
+        metrics = safe_diagnostics(track)["metrics"]
+        timing = metrics["timings"]
+        assert timing["pacing_late"]["sum_us"] == 396_000
+        assert timing["pacing_pre_receipt"]["sum_us"] == arrival_ms * 1000
+        assert timing["pacing_post_receipt"]["sum_us"] == (396 - arrival_ms) * 1000
+        assert len(context.sent) == 6 and track.failure is None
+    finally:
+        await track.close()
 
 
 @pytest.mark.asyncio
