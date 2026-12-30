@@ -144,6 +144,26 @@ async def command(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", [{"owned": False}, {"owner_id": 1001}, {"role": "shared"}, {"location_id": "other"}]
+)
+async def test_chime_read_compares_bridge_authority_independently_of_cameras(change):
+    instance = await setup()
+    try:
+        devices = instance._gateway.devices
+        devices["chimes"] = [{"id": 8, "location_id": "home", "owned": True, "kind": "chime"}]
+        devices["authorized_doorbots"] = [{"id": 9}]
+        await instance.refresh()
+        await instance._refresh_chimes()
+        assert snapshot(instance)["can_set"]
+        devices["beams_bridges"][0].update(change)
+        await instance._refresh_chimes()
+        assert not snapshot(instance)["can_set"]
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 async def test_light_keeps_recent_owner_after_timeout_but_explicit_denial_wins():
     instance = await setup()
     gateway = instance._gateway

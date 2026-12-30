@@ -579,6 +579,134 @@ async def test_write_retry_after_preserved_up_to_one_hour_blocks_followup_comman
         await provider.close()
 
 
+async def refresh_with_timeouts(provider, gateway, *endpoints):
+    async def timeout(url):
+        if url in endpoints:
+            raise TimeoutError
+
+    gateway.before_read = timeout
+    try:
+        assert await provider.refresh() is False
+    finally:
+        gateway.before_read = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial", "later"),
+    [
+        ({"id": 8, "location_id": None}, {"id": 8, "location_id": None}),
+        ({"id": 8}, {"id": 8}),
+        ({"location_id": "home"}, {"location_id": "home"}),
+        (None, {"id": 8, "location_id": "home"}),
+        ({"id": 8, "location_id": "home"}, None),
+        ({"id": 8, "location_id": "home", "owned": True}, {"id": 8, "location_id": "other"}),
+    ],
+    ids=["null-location", "missing-location", "missing-id", "added", "removed", "changed"],
+)
+@pytest.mark.parametrize("short_first", [True, False])
+async def test_camera_rows_do_not_withdraw_alarm_control(initial, later, short_first):
+    now = [100.0]
+    provider, gateway, _, _ = await make(
+        transport_factory=AlarmTransport, monotonic_clock=lambda: now[0], clock=lambda: now[0]
+    )
+    try:
+        gateway.devices["base_stations"] = [{"id": 19, "location_id": "home", "owned": True}]
+        gateway.devices["stickup_cams"] = [initial] if initial else []
+        await provider.refresh()
+        await provider._runtimes["home"].transport.ready.wait()
+        assert alarm_snapshot(provider)["can_set_mode"]
+        now[0] += 20
+        gateway.devices["stickup_cams"] = [later] if later else []
+        if short_first:
+            await provider._refresh_chimes()
+            assert alarm_snapshot(provider)["can_set_mode"] and source(provider)["can_set"]
+        await refresh_with_timeouts(provider, gateway, DEVICES_ENDPOINT, LOCATIONS_ENDPOINT)
+        assert alarm_snapshot(provider)["can_set_mode"]
+        await refresh_with_timeouts(provider, gateway, LOCATIONS_ENDPOINT)
+        assert alarm_snapshot(provider)["can_set_mode"]
+        await provider._refresh_chimes()
+        assert source(provider)["can_set"]
+        assert (await alarm_command(provider))["status"] == "confirmed"
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("change", ["unowned", "owner", "missing-location", "moved", "removed"])
+async def test_chime_and_partial_reads_revoke_changed_station_immediately(change, partial):
+    provider, gateway, _, _ = await make(transport_factory=AlarmTransport)
+    try:
+        station = {"id": 19, "location_id": "home", "owned": True, "owner_id": 11}
+        gateway.devices["base_stations"] = [station]
+        await provider.refresh()
+        transport = provider._runtimes["home"].transport
+        await transport.ready.wait()
+        assert alarm_snapshot(provider)["can_set_mode"]
+        if change == "unowned":
+            station["owned"] = False
+        elif change == "owner":
+            station["owner_id"] = 12
+        elif change == "missing-location":
+            del station["location_id"]
+        elif change == "moved":
+            station["location_id"] = "other"
+        else:
+            gateway.devices["base_stations"] = []
+        if partial:
+            await refresh_with_timeouts(provider, gateway, LOCATIONS_ENDPOINT)
+        else:
+            await provider._refresh_chimes()
+        assert not alarm_snapshot(provider)["can_set_mode"]
+        assert (await alarm_command(provider))["status"] == "rejected"
+        assert not transport.sent
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_moved_chime_loses_control_without_disabling_the_station():
+    provider, gateway, writes, _ = await make(transport_factory=AlarmTransport)
+    try:
+        gateway.devices["base_stations"] = [{"id": 19, "location_id": "home", "owned": True}]
+        await provider.refresh()
+        await provider._runtimes["home"].transport.ready.wait()
+        old = source(provider)
+        gateway.devices["chimes"][0]["location_id"] = "other"
+        await provider._refresh_chimes()
+        assert alarm_snapshot(provider)["can_set_mode"]
+        assert not source(provider)["can_set"]
+        assert (await command(provider, row=old))["status"] == "rejected"
+        assert not writes.requests
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_only_lost_hub_locations_withdraw_alarm_on_partial_read():
+    provider, gateway, _, _ = await make(transport_factory=AlarmTransport)
+    try:
+        gateway.devices["base_stations"] = [{"id": 19, "location_id": "home", "owned": True}]
+        await provider.refresh()
+        await provider._runtimes["home"].transport.ready.wait()
+        locations = [{"location_id": "home"}, {"location_id": "other"}]
+
+        async def partial(url):
+            if url == DEVICES_ENDPOINT:
+                raise TimeoutError
+            return {"user_locations": locations}
+
+        gateway.request_json = partial
+        await provider.refresh()
+        assert alarm_snapshot(provider)["can_set_mode"]
+        locations.pop(0)
+        await provider.refresh()
+        assert not alarm_snapshot(provider)["can_set_mode"]
+    finally:
+        await provider.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retired", [False, True])
 async def test_hub_reports_cannot_extend_station_authority_during_chime_backoff(retired):

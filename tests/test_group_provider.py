@@ -159,6 +159,71 @@ def test_partial_location_inventory_is_not_removal_or_owner_proof(metadata):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("change", ["lost-owner", "ambiguous-id", "missing-id"])
+async def test_short_inventory_can_only_narrow_group_member_authority(change, partial):
+    chime = {"id": 8, "location_id": "home", "owned": True, "kind": "chime"}
+    provider, gateway, groups, batches, _ = make(
+        devices={"stickup_cams": [camera()], "chimes": [chime]}
+    )
+    try:
+        await populate(provider)
+        old = args(provider._groups)
+        assert batches[-1]["lights"][0]["can_set"]
+        if change == "lost-owner":
+            gateway.devices["stickup_cams"][0]["owned"] = False
+        elif change == "ambiguous-id":
+            chime["id"] = 7
+        else:
+            del gateway.devices["stickup_cams"][0]["id"]
+        if partial:
+            read = gateway.request_json
+
+            async def timeout(url):
+                if url == LOCATIONS_ENDPOINT:
+                    raise TimeoutError
+                return await read(url)
+
+            gateway.request_json = timeout
+            await provider.refresh()
+        else:
+            await provider._refresh_chimes()
+        assert provider._rest_valid
+        assert not batches[-1]["lights"][0]["can_set"]
+        assert (await provider.set_light(**old))["status"] == "rejected"
+        assert not groups.calls
+        chime["id"] = 8
+        gateway.devices["stickup_cams"] = [camera()]
+        await provider._refresh_chimes()
+        assert not batches[-1]["lights"][0]["can_set"]
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_partial_location_read_only_revokes_missing_group_locations():
+    provider, gateway, _, batches, _ = make()
+    try:
+        await populate(provider)
+        assert batches[-1]["lights"][0]["can_set"]
+        gateway.locations["user_locations"].append({"location_id": "other"})
+
+        async def timeout(url):
+            if url == DEVICES_ENDPOINT:
+                raise TimeoutError
+            return gateway.locations
+
+        gateway.request_json = timeout
+        await provider.refresh()
+        assert batches[-1]["lights"][0]["can_set"]
+        gateway.locations["user_locations"].pop(0)
+        await provider.refresh()
+        assert not batches[-1]["lights"][0]["can_set"]
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_fresh_rest_owner_revocation_takes_effect_without_group_rediscovery():
     provider, gateway, groups, batches, _ = make()
     try:

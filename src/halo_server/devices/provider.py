@@ -198,7 +198,7 @@ class NoncameraProvider:
         self._chime_commands = ChimeCommands(self, timeout=command_timeout)
         self._chime_locations = {}
         self._discovery_retry_at = 0.0
-        self._authority_rows = None
+        self._hub_authority = None
         self._discovery_sequence = 0
         self._command_timeout = command_timeout
         self._groups: GroupCommands | None = None
@@ -234,6 +234,36 @@ class NoncameraProvider:
             valid = self._rest_valid
         except (ValueError, TypeError):
             names, ownership, valid = {}, {}, False
+        self._set_group_context(names, ownership, cameras, valid)
+
+    def _restrict_group_context(self, *, devices=None, locations=None):
+        """Partial evidence can revoke, never grant or renew, a group write."""
+        if self._groups is None or not self._group_context_valid:
+            return
+        names, ownership = self._group_locations, self._group_ownership
+        cameras = self._group_camera_members
+        try:
+            if devices is not None:
+                # Cameras can be light group members even though they play
+                # no part in alarm, keypad or physical bridge authorization.
+                current = set()
+                _, members = _group_context(devices, self._chime_locations, camera_members=current)
+                ownership = {
+                    key: owned and members[key]
+                    for key, owned in ownership.items()
+                    if key in members and (key in current) == (key in cameras)
+                }
+            if locations is not None:
+                remaining, _ = _group_context({}, locations)
+                names = {key: name for key, name in names.items() if key in remaining}
+                ownership = {key: owned for key, owned in ownership.items() if key[0] in names}
+        except (ValueError, TypeError):
+            self._set_group_context({}, {}, set(), False)
+            return
+        if names != self._group_locations or ownership != self._group_ownership:
+            self._set_group_context(names, ownership, cameras, True)
+
+    def _set_group_context(self, names, ownership, cameras, valid):
         if names.keys() != self._group_locations.keys() or valid and not self._group_context_valid:
             self._group_discovery_at = 0.0
         self._group_locations, self._group_ownership = names, ownership
@@ -499,9 +529,10 @@ class NoncameraProvider:
             sequence = self._discovery_sequence
             try:
                 devices = await self._gateway.request_json(DEVICES_ENDPOINT)
-                if not self._same_authority(devices):
+                if not self._same_hub_authority(devices):
                     await self._invalidate_discovery("invalid-discovery")
                     return
+                self._restrict_group_context(devices=devices)
                 if (
                     not isinstance(devices, Mapping)
                     or "chimes" not in devices
@@ -539,26 +570,34 @@ class NoncameraProvider:
                 )
             await self._publish()
 
-    def _same_authority(self, devices):
-        scope = _authority_rows(devices)
-        return scope is not None and scope == self._authority_rows
+    def _same_hub_authority(self, devices):
+        scope = _hub_authority_rows(devices)
+        return scope is not None and scope == self._hub_authority
 
-    def _can_retain_discovery(self, devices, locations):
+    def _retain_discovery(self, devices, locations):
         # Neither a concurrent timeout nor a successful read of the other
         # endpoint can hide lost ownership. Never advance the evidence clock.
         if not self._rest_valid:
             return False
-        if not isinstance(devices, Exception) and not self._same_authority(devices):
-            return False
+        if not isinstance(devices, Exception):
+            if not self._same_hub_authority(devices):
+                return False
+            self._restrict_group_context(devices=devices)
         if not isinstance(locations, Exception):
             try:
                 _, _, _, names = self._discover({"base_stations": []}, locations)
             except ValueError:
                 return False
-            if names.keys() != {
-                row["location_id"] for row in self._chime_locations["user_locations"]
-            }:
+            if not self._runtimes.keys() <= names.keys():
                 return False
+            # Do not reauthorize a Chime at a removed location on the next
+            # short poll, or add a new location until full discovery.
+            self._chime_locations["user_locations"] = [
+                row
+                for row in self._chime_locations["user_locations"]
+                if row["location_id"] in names
+            ]
+            self._restrict_group_context(locations=locations)
         return True
 
     async def refresh(self):
@@ -589,7 +628,7 @@ class NoncameraProvider:
                     if not self._active():
                         return
                     denial = next((e for e in failures if not _transient_read(e)), None)
-                    if denial is not None or not self._can_retain_discovery(devices, locations):
+                    if denial is not None or not self._retain_discovery(devices, locations):
                         await self._invalidate_discovery(_error_code(denial or failures[0]))
                     else:
                         # Chime settings have their own, shorter readback contract.
@@ -610,7 +649,7 @@ class NoncameraProvider:
                 return
             self._error = None
             self._discovery_observed_at = started
-            self._authority_rows = _authority_rows(devices)
+            self._hub_authority = _hub_authority_rows(devices)
             self._chime_locations = {
                 "user_locations": [
                     {"location_id": key, "name": name} for key, name in names.items()
@@ -1510,17 +1549,17 @@ def _transient_read(error):
     )
 
 
-def _authority_rows(devices):
-    """Compare only identities and ownership, ignoring changing telemetry.
+def _hub_authority_rows(devices):
+    """Compare the hubs used by discovery for alarm, keypad and bridge writes.
 
-    Chimes are checked separately on every short read and invalidated on
-    partial reads. Reject ambiguous rows rather than infer missing owners.
+    Chimes and light group members have separate ownership checks. In
+    particular, camera identity is not required to discover a hub.
     """
     if not isinstance(devices, Mapping) or not devices:
         return None
     scope = {}
     for family, rows in devices.items():
-        if family == "chimes":
+        if family not in _HUB_FAMILIES:
             continue
         if not isinstance(rows, (list, dict)):
             return None
@@ -1530,13 +1569,16 @@ def _authority_rows(devices):
             try:
                 key = (family, _identifier(row.get("id")))
                 location = _identifier(row.get("location_id", row.get("locationId")))
+                owner = row.get("owner_id", row.get("ownerId"))
+                if owner is not None:
+                    owner = _identifier(owner)
             except ValueError:
                 return None
             if key in scope:
                 return None
             scope[key] = (
                 location,
-                _text(row.get("kind"), 128),
+                owner,
                 "owned" in row,
                 row.get("owned") is True,
                 row.get("role") == "owner",
