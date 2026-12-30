@@ -4,6 +4,7 @@ import runpy
 import tempfile
 from pathlib import Path
 
+import av
 import pytest
 from test_homekit_live import prepared
 from test_media_h264 import encode_source
@@ -14,7 +15,7 @@ from halo_server.media.transcode import (
     comparison_endpoint,
     requested_comparison,
 )
-from halo_server.media.transcode_worker import QualitySample
+from halo_server.media.transcode_worker import QualitySample, open_encoder
 from halo_server.paths import ServerPaths
 
 tool = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/measure_live_quality.py"))
@@ -98,3 +99,35 @@ async def test_homekit_start_checks_the_scoped_camera_before_arming(runtime):
     finally:
         receiver.close()
         await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_full_range_camera_survives_both_decoders_and_produces_measurements(runtime):
+    from dataclasses import asdict
+
+    incoming = asdict(VideoConfiguration(1080, 1080, 25, "high", "4.0", 2000))
+    frame = av.VideoFrame(1080, 1080, "yuv420p")
+    frame.color_range = 2
+    for i, plane in enumerate(frame.planes):
+        plane.update(bytes([84 if i == 0 else 128]) * plane.buffer_size)
+    camera = open_encoder(incoming | {"level": "4.1"}, source=frame)
+    adapter = AccessUnitAdapter(VideoConfiguration(960, 960, 30, "high", "4.0", 299))
+    decoder = av.CodecContext.create("h264", "r")
+    try:
+        with tool["listen"](runtime, "full") as listener:
+            listener.settimeout(2)
+            adapter.comparison = requested_comparison("full")
+            for i in range(4):
+                frame.pts = i * 3600
+                (packet,) = camera.encode(frame)
+                (unit,) = await adapter.feed(bytes(packet), frame.pts, capture_epoch=1)
+                (picture,) = decoder.decode(av.Packet(unit.payload))
+                assert picture.format.name == "yuvj420p" and picture.color_range == 2
+            connection, _ = listener.accept()
+        with connection:
+            await adapter.close()
+            rows = list(tool["measurements"](connection))
+            assert [row["pts_90k"] for row in rows] == [0, 3600, 7200, 10800]
+            assert all(row["psnr_cdb"] > 3000 for row in rows)
+    finally:
+        await adapter.close()

@@ -91,9 +91,13 @@ def main():
             connection, _ = listener.accept()
         except TimeoutError:
             raise SystemExit("No matching video worker started") from None
+    measured = False
     with connection:
         for row in measurements(connection):
+            measured = True
             print(json.dumps(row), flush=True)
+    if not measured:
+        raise SystemExit("The video worker connected but returned no comparable pictures")
 
 
 if __name__ == "__main__":

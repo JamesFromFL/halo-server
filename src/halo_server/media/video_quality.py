@@ -7,6 +7,10 @@ import av
 import numpy as np
 
 _IDR = re.compile(rb"\x00\x00\x01[\x05\x25\x45\x65]")
+# FFmpeg may label full-range H.264 output yuvj420p even when the
+# corresponding encoder input is yuv420p with explicit full-range metadata.
+# Both have a planar eight-bit luma plane. Keep its actual sample values.
+_LUMA_FORMATS = {"yuv420p", "yuvj420p"}
 
 
 class PictureComparison:
@@ -56,7 +60,7 @@ class PictureComparison:
         """
         if (
             not isinstance(reference, av.VideoFrame)
-            or reference.format.name != "yuv420p"
+            or reference.format.name not in _LUMA_FORMATS
             or reference.is_corrupt
             or not 16 <= reference.width <= 1920
             or not 16 <= reference.height <= 1080
@@ -82,7 +86,7 @@ class PictureComparison:
             frame = frames[0]
             if (
                 frame.is_corrupt
-                or frame.format.name != "yuv420p"
+                or frame.format.name not in _LUMA_FORMATS
                 or (frame.width, frame.height) != size
             ):
                 self._reset()
