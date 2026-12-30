@@ -37,6 +37,7 @@ export interface Device {
     recording_eligible?: boolean | null;
     latest_delivery?: { stage: string; outcome: string } | null;
     delivery_failure?: string | null;
+    live_failure?: 'camera_offline_no_video' | null;
     recording_active: boolean | null;
     recording_audio_active: boolean | null;
   };

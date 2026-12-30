@@ -3,6 +3,7 @@
   import { api, ApiError, errorMessage, operationId } from '../lib/api.ts';
   import {
     canResumeReset,
+    liveFailureMessage,
     needsAttention,
     pairingIdentity,
     samePairingScope,
@@ -529,6 +530,9 @@
             )}</small
           >
           {#if item.homekit.selected}
+            {#if liveFailureMessage(item, fresh)}
+              <small>{liveFailureMessage(item, fresh)}</small>
+            {/if}
             <small
               >Recording {fresh
                 ? tri(item.homekit.recording_eligible, 'eligible', 'ineligible')
@@ -633,6 +637,9 @@
       }}
     />{/if}
   <h3>Source</h3>
+  {#if liveFailureMessage(device, fresh)}
+    <p class="notice" role="status">{liveFailureMessage(device, fresh)}</p>
+  {/if}
   <div class="group">
     <Row title="Ring availability" subtitle="Latest source observation"
       ><Status value={fresh ? device.observed.source_available : null} /></Row

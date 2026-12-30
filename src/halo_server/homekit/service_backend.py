@@ -31,6 +31,11 @@ _DIAGNOSTIC_SCOPE_ONLY = object()
 
 
 @dataclass
+class _LiveMediaConsumer(BufferedMediaConsumer):
+    offline_silence_callback: Callable[[], float | None] | None = None
+
+
+@dataclass
 class _RecordingMediaConsumer(BufferedMediaConsumer):
     video_configuration_callback: Callable | None = None
 
@@ -329,7 +334,7 @@ class ServiceHomeKitBackend:
             )
         except RuntimeError as exc:
             raise HomeKitOperationError("camera_unavailable") from exc
-        consumer_type = _RecordingMediaConsumer if recording else BufferedMediaConsumer
+        consumer_type = _RecordingMediaConsumer if recording else _LiveMediaConsumer
         request_keyframe = getattr(session, "request_keyframe", None)
         consumer = consumer_type(
             buffer=(
@@ -372,7 +377,19 @@ class ServiceHomeKitBackend:
             consumer.video_configuration_callback = getattr(
                 session, "video_configuration_snapshot", None
             )
+        else:
+            consumer.offline_silence_callback = lambda: self._offline_video_silence(scope, session)
         return consumer
+
+    def _offline_video_silence(self, scope, session):
+        # Recheck the current wrapper without polling Ring or rebuilding the inventory.
+        with self._lock:
+            if not self.scope_current(scope):
+                return None
+            device = self._present[scope.camera_id][0]
+            if _connection_state(device) is not False:
+                return None
+        return session.video_startup_silence()
 
     async def snapshot(
         self, scope: MediaScope, fresh: bool, *, admission: Callable[[], bool]

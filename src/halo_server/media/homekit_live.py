@@ -42,6 +42,9 @@ from halo_server.media.video_repair import RepairQueue, RepairRate
 
 PREPARE_SECONDS = 15.0
 SOURCE_SECONDS = 25.0
+OFFLINE_START_SECONDS = 10.0
+OFFLINE_SILENCE_SECONDS = 8.0
+OFFLINE_NOTICE_SECONDS = 300.0
 RECEIVER_SECONDS = 60.0
 REFUSAL_SECONDS = 1.0
 CLEANUP_SECONDS = 7.0  # Outside the controller's six-second retirement.
@@ -116,6 +119,7 @@ _TRACE_ERROR_CODES = frozenset(
         "media_saturated",
         "media_failed",
         "source_timeout",
+        "camera_offline_no_video",
         "no_keyframe",
         "continuity",
         "audio_alignment",
@@ -534,6 +538,7 @@ class HomeKitLiveManager:
         self._ending: set[asyncio.Task] = set()
         self._closed = False
         self._recent: deque[dict] = deque(maxlen=MAX_SESSIONS)
+        self._offline_views: OrderedDict[MediaScope, float] = OrderedDict()
         self.ready = False
         self.capabilities = None
         self.audio_ready = False
@@ -616,6 +621,13 @@ class HomeKitLiveManager:
             "repair_queue": session.repair_queue.snapshot(),
             "audio": safe_diagnostics(session.audio),
         }
+
+    def live_failure(self, scope: MediaScope) -> str | None:
+        """Expose only the latest bounded, scope-specific offline notice."""
+        ended = self._offline_views.get(scope)
+        if ended is not None and 0 <= self._clock() - ended < OFFLINE_NOTICE_SECONDS:
+            return "camera_offline_no_video"
+        return None
 
     def diagnostics(self):
         # No controller/source reads or ownership locks are needed for status.
@@ -714,6 +726,11 @@ class HomeKitLiveManager:
                 error_code = "none"
             number = getattr(error, "errno", None) if isinstance(error, OSError) else None
             number = number if type(number) is int and 0 <= number <= 4095 else None
+            if error_code == "camera_offline_no_video":
+                self._offline_views[session.scope] = now
+                self._offline_views.move_to_end(session.scope)
+                if len(self._offline_views) > MAX_SESSIONS:
+                    self._offline_views.popitem(last=False)
             session.terminal = {
                 "stage": _trace_label(stage, _TRACE_STAGES),
                 "reason": _trace_label(reason, _TRACE_REASONS),
@@ -976,6 +993,7 @@ class HomeKitLiveManager:
             session.config = config
             session.audio_config, session.speaker_volume = audio_config, speaker_volume
             session.state = "starting"
+            self._offline_views.pop(scope, None)
             self._trace_start(session)
             session.start_task = asyncio.create_task(
                 self._start(session), name="homekit-video-start"
@@ -1327,7 +1345,26 @@ class HomeKitLiveManager:
         since = session.last_source
         if not session.trace_first_frame and session.active_started_at is not None:
             since = session.active_started_at
-        remaining = SOURCE_SECONDS - (self._clock() - since)
+        elapsed = self._clock() - since
+        if (
+            not session.trace_first_frame
+            and session.diagnostic_source_pts is None
+            and elapsed >= OFFLINE_START_SECONDS
+        ):
+            # An offline hint can be stale. Require an actual connected peer
+            # and sustained silence, including before a decodable IDR exists.
+            try:
+                silence = session.handle.offline_video_silence()
+                offline = (
+                    silence is not None
+                    and math.isfinite(silence)
+                    and silence >= OFFLINE_SILENCE_SECONDS
+                )
+            except Exception:
+                offline = False  # Missing evidence keeps the ordinary deadline.
+            if offline:
+                raise HomeKitOperationError("camera_offline_no_video")
+        remaining = SOURCE_SECONDS - elapsed
         if remaining <= 0:
             if not session.trace_first_frame and session.diagnostic_source_pts is not None:
                 raise HomeKitOperationError("no_keyframe")

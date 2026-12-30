@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_hash": "2f1948420ebc4840b30a15cabef36d4620f6dee74bf54b2df5e90b2ed6d1bd05",
+  "source_hash": "3c5c3c37aaf1689e05b8ab1f97fc2262c60e2f36c32e59a82ec9f51bc417f28e",
   "source_files": [
     {
       "path": ".prettierignore",
@@ -208,7 +208,7 @@
     },
     {
       "path": "src/lib/model.ts",
-      "sha256": "e82e9f080a465da1b172317e15d2c548b45e7d4711a5a9054137ea62a73e0729"
+      "sha256": "104988f878e80841fa5792bb0f92ef8927c487d939a04d3263dbc7a109793a16"
     },
     {
       "path": "src/lib/noncamera.ts",
@@ -232,7 +232,7 @@
     },
     {
       "path": "src/lib/types.ts",
-      "sha256": "463380da49ca1e95516a65d5713f3daa2585208ea23bbabcbf67a568ba055ba4"
+      "sha256": "e5a566a5450c93d3f010122fe279fe20d0a745d75c273575eff275cf4db77bdb"
     },
     {
       "path": "src/main.ts",
@@ -244,7 +244,7 @@
     },
     {
       "path": "src/pages/Devices.svelte",
-      "sha256": "582a9c811012f01d215b178b4a19b215a2a954a7b3480994b93c0c28a979aadd"
+      "sha256": "3bfd37564dc3cde87ec6461a30d390808db98f603dd22ddfc99eba9fabe6c894"
     },
     {
       "path": "src/pages/Diagnostics.svelte",
@@ -308,7 +308,7 @@
     },
     {
       "path": "tests/model.test.ts",
-      "sha256": "61df268cdec42ab2f4d193ceb3c515a0092151423268a7da53fefb52f742ee15"
+      "sha256": "988de675355236e6ad6328176cae965c7c883a9b2f0007b2f6ba0bbab54318e3"
     },
     {
       "path": "tests/noncamera.test.ts",
@@ -345,8 +345,8 @@
       "sha256": "ae72a099b645366507d6c4b29b7963f1f3ba17de9f6f3b67c091c160b63970de"
     },
     {
-      "path": "assets/index-D7ihIwb5.js",
-      "sha256": "417b16ec7ca120bf22017be8fc991d29a21693f1c48145804376693c1ed9c528"
+      "path": "assets/index-CqV6vnYg.js",
+      "sha256": "33cc94c7643b062262b627a6ee0d3f36709a1b8e6540fc20cde935be53086d4f"
     },
     {
       "path": "halo.png",
@@ -354,7 +354,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "7c67bf528d4785eafaaa5d534d185ae6b6f2236cefacbed3e13aa719bb4175d7"
+      "sha256": "949ddde897f95ddcb43a1f9b35f3d59d140136c41273f82a2ff1e526832fc8ab"
     }
   ]
 }

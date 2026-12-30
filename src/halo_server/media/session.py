@@ -161,6 +161,7 @@ class CameraMediaSession:
         self._legacy_callback_local = threading.local()
         self._microphone_source = MicrophonePcmBuffer()
         self._started_at: float | None = None
+        self._connected_at: float | None = None
         self._first_video_at: float | None = None
         self._first_audio_at: float | None = None
         self._retry_initial = float(retry_initial)
@@ -481,7 +482,20 @@ class CameraMediaSession:
                 self._video_configuration_floor,
             )
 
+    def _source_connection(self, generation, connected):
+        with self._lock:
+            if self._accepts_media_locked(generation):
+                self._connected_at = self._clock() if connected else None
+
+    def video_startup_silence(self) -> float | None:
+        """Connected time in this attempt before even one encoded video unit."""
+        with self._lock:
+            if self._connected_at is None or self._first_video_at is not None:
+                return None
+            return self._clock() - self._connected_at
+
     def _clear_media_locked(self):
+        self._connected_at = None
         self._keyframe_requester = None
         self._retire_audio_locked()
         self._buffer.clear()
@@ -1010,6 +1024,9 @@ class CameraMediaSession:
         receiver_kwargs = {
             "on_attempt": lambda attempt: self._attempt_started(action.generation, attempt),
             "on_source_open": lambda: self._source_authorized(action.generation),
+            "on_source_connection": lambda connected: self._source_connection(
+                action.generation, connected
+            ),
             "on_attempt_end": lambda attempt, error: self._attempt_ended(
                 action.generation, attempt, error
             ),

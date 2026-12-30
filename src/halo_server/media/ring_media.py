@@ -1432,6 +1432,7 @@ class RingStreamReceiver:
         first_video_timeout: float = FIRST_VIDEO_TIMEOUT,
         video_stall_timeout: float = VIDEO_STALL_TIMEOUT,
         on_source_open: Callable[[], bool] | None = None,
+        on_source_connection: Callable[[bool], None] | None = None,
         on_terminating: Callable[[BaseException | None], None] | None = None,
         diagnostic_trace=None,
         complete_audio: bool = False,
@@ -1457,6 +1458,7 @@ class RingStreamReceiver:
         self._first_video_timeout = first_video_timeout
         self._video_stall_timeout = video_stall_timeout
         self._on_source_open = on_source_open
+        self._on_source_connection = on_source_connection
         self._on_terminating = on_terminating
         self._diagnostic_trace = diagnostic_trace
         # Explicit internal opt-in: legacy users keep the two-positional-arg
@@ -1911,6 +1913,7 @@ class RingStreamReceiver:
                 @pc.on("connectionstatechange")
                 def _on_connection_state_change() -> None:
                     state = getattr(pc, "connectionState", None)
+                    _diagnostic_notify(self._on_source_connection, state == "connected")
                     _log.info(
                         "Ring WebRTC connection camera_id=%s session=%s state=%s",
                         camera_id,

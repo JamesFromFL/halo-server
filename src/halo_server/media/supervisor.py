@@ -89,6 +89,7 @@ async def supervise_receiver(
             "on_recording_audio",
             "on_encoded_incompatible",
             "on_source_open",
+            "on_source_connection",
             "on_source_clock",
             "on_keyframe_requester",
             "on_encoded_ingress",

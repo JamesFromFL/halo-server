@@ -96,6 +96,14 @@ export function managementSummary(snapshot: StateEnvelope | null, fresh: boolean
   ];
 }
 
+export function liveFailureMessage(device: Device, fresh: boolean) {
+  return fresh &&
+    device.homekit.selected &&
+    device.homekit.live_failure === 'camera_offline_no_video'
+    ? 'Ring reported this camera offline. The last live view received no video. Check power and Wi-Fi, then try again.'
+    : null;
+}
+
 export function needsAttention(device: Device, fresh: boolean) {
   const hk = device.homekit;
   return (
@@ -103,6 +111,7 @@ export function needsAttention(device: Device, fresh: boolean) {
     device.observed.source_available !== true ||
     (hk.selected &&
       (hk.published !== true ||
+        !!liveFailureMessage(device, fresh) ||
         device.observed.live_allowed !== true ||
         (hk.owner_warm &&
           (hk.recording_eligible !== true || device.observed.recording_allowed !== true)) ||

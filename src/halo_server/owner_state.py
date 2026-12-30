@@ -56,9 +56,10 @@ def _cameras(service, context, inventory, scope, epoch):
         ):
             privacy = service._camera_privacy.view(camera_id)
         capture = policies.get((inventory.profile_id, inventory.account_generation, camera_id))
-        eligible = stage = failure = None
+        eligible = stage = failure = live_failure = None
         if capture and camera_id in selected:
             native_scope, video_allowed, audio_allowed = capture
+            live_failure = bridge._live.live_failure(native_scope)
             current = bridge._recording_row(native_scope)
             eligible = bool(
                 current
@@ -107,6 +108,7 @@ def _cameras(service, context, inventory, scope, epoch):
                     "recording_eligible": eligible,
                     "latest_delivery": stage,
                     "delivery_failure": failure,
+                    "live_failure": live_failure,
                     "owner_warm": settings.owner_warm if settings else False,
                     "recording_active": settings.preferences.active if settings else False,
                     "recording_audio_active": settings.preferences.audio_active

@@ -930,6 +930,12 @@ class NativeLiveHandle:
         resource = self._claim.resource
         return self._controller._valid(self._claim) and bool(resource.is_current())
 
+    def offline_video_silence(self) -> float | None:
+        probe = getattr(self._claim.resource, "offline_silence_callback", None)
+        if not self._recording and probe is not None and self.is_current():
+            return probe()
+        return None
+
     @property
     def source_clocks(self):
         if not self.is_current():

@@ -4,6 +4,7 @@ import {
   authority,
   configurationBody,
   isFresh,
+  liveFailureMessage,
   managementSummary,
   needsAttention,
   pairingIdentity,
@@ -206,6 +207,19 @@ test('overview reports broken services even on a fresh feed and flags affected c
   device.homekit.delivery_failure = null;
   device.observed.source_available = null;
   assert.equal(needsAttention(device, true), true);
+});
+
+test('recent offline view failures explain an empty stream without denying another try', () => {
+  const device = {
+    observed: { source_available: true, live_allowed: true },
+    homekit: { selected: true, published: true, live_failure: 'camera_offline_no_video' },
+  } as Device;
+  assert.equal(needsAttention(device, true), true);
+  assert.match(liveFailureMessage(device, true) ?? '', /Ring reported.*offline.*no video/);
+  assert.equal(liveFailureMessage(device, false), null);
+  device.homekit.live_failure = null;
+  assert.equal(liveFailureMessage(device, true), null);
+  assert.equal(needsAttention(device, true), false);
 });
 
 import { neededPages, expandPages, type PageCache } from '../src/lib/pages.ts';
