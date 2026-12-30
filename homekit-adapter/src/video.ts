@@ -7,11 +7,13 @@ import {
   type StreamingRequest, type VideoInfo, type AudioInfo,
 } from "@homebridge/hap-nodejs";
 import type { AccessoryAudio, AudioConfiguration, CameraPolicy, VideoConfiguration, VideoPrepare } from "./protocol.js";
+import { Negotiation, NegotiationObserver } from "./negotiation.js";
 import { ProtocolError } from "./protocol.js";
 import type { CameraDelegate, VideoDelegate } from "./session.js";
 
 export const PREPARED_VIDEO_TIMEOUT_MS = 10_000;
 interface OwnedVideo {
+  timing: Negotiation;
   hapId: string; wireId: string; retired: boolean; phase: "preparing" | "prepared" | "starting" | "active" | "reconfiguring";
   transport: VideoDelegate | null; config: VideoConfiguration | null; timer: NodeJS.Timeout | null; closing: Promise<void> | null;
   callbacks: Set<() => void>;
@@ -81,6 +83,7 @@ const level = (value: H264Level): VideoConfiguration["level"] => {
 
 /** HAP owns authorization/negotiation; Python owns UDP/SRTP/capture resources. */
 export class HapVideoDelegate implements CameraStreamingDelegate {
+  readonly negotiations = new NegotiationObserver();
   private readonly sessions = new Map<string, OwnedVideo>();
   private closed = false;
   private snapshotPolicyChange: Promise<void> | null = null;
@@ -145,6 +148,9 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
       if (error !== undefined) {
         if (!quiet) this.report("video-prepare", error);
         callback(new Error("camera-stream-unavailable"));
+      } else if (owner) {
+        owner.timing.mark("ready");
+        this.negotiations.respond(owner.timing, request.targetAddress, () => callback(undefined, response));
       } else callback(undefined, response);
     };
     const cancel = (): void => finish(new ProtocolError("video-retired"), undefined, true);
@@ -153,6 +159,7 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
   }
   handleStreamRequest(request: StreamingRequest, callback: Parameters<CameraStreamingDelegate["handleStreamRequest"]>[1]): void {
     const owner = request.type === StreamRequestTypes.STOP ? undefined : this.sessions.get(request.sessionID);
+    if (request.type === StreamRequestTypes.START) owner?.timing.mark("start");
     let completed = false;
     const finish = (error?: unknown, quiet = false): void => {
       if (completed) return;
@@ -187,7 +194,7 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
         !Buffer.isBuffer(request.video.srtp_key) || request.video.srtp_key.length !== 16 ||
         !Buffer.isBuffer(request.video.srtp_salt) || request.video.srtp_salt.length !== 14 ||
         !Number.isSafeInteger(request.video.port) || request.video.port < 1 || request.video.port > 65535) throw new ProtocolError("invalid-video-prepare");
-    const session: OwnedVideo = {hapId: request.sessionID, wireId: randomUUID(), retired: false,
+    const session: OwnedVideo = {timing: new Negotiation(), hapId: request.sessionID, wireId: randomUUID(), retired: false,
       phase: "preparing", transport: null, config: null, timer: null, closing: null, callbacks: new Set()};
     this.sessions.set(session.hapId, session);
     owned(session);
@@ -207,7 +214,8 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
     }, PREPARED_VIDEO_TIMEOUT_MS);
     try {
       await this.synchronizePolicy(); this.current(session);
-      const transport = await this.native.prepareVideo(session.wireId, prepared, () => this.ended(session));
+      session.timing.mark("policy");
+      const transport = await this.native.prepareVideo(session.wireId, prepared, () => this.ended(session), session.timing);
       session.transport = transport; this.current(session); session.phase = "prepared";
       const endpoint = transport.endpoint;
       if (!literalUnicastAddress(endpoint.address, prepared.address_version)) throw new ProtocolError("invalid-video-endpoint");
@@ -254,7 +262,7 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
         if (transport.endpoint.audio !== null && !uint32(request.audio.ssrc)) throw new ProtocolError("audio-start-conflict");
         const audio = transport.endpoint.audio === null ? null : this.audioConfiguration(request.audio);
         session.phase = "starting";
-        await transport.start(config, audio); this.current(session); session.phase = "active"; session.config = config;
+        await transport.start(config, audio, session.timing); this.current(session); session.phase = "active"; session.config = config;
         if (session.timer) clearTimeout(session.timer); session.timer = null;
       } else if (request.type === StreamRequestTypes.RECONFIGURE) {
         if (session.phase !== "active" || !session.config) throw new ProtocolError("video-reconfigure-conflict");
@@ -324,6 +332,7 @@ export class HapVideoDelegate implements CameraStreamingDelegate {
   }
   async close(): Promise<void> {
     this.closed = true;
+    this.negotiations.close();
     await this.fence();
   }
 }

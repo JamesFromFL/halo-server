@@ -113,6 +113,34 @@ notices force-stop only the matching HAP session. Shutdown keeps only owned clea
 results flowing while new acquisition admission is closed. Tests use a fake
 publisher; actual Apple pairing and delivery remain S15 device qualification.
 
+### Live negotiation timing
+
+Each observed START can include a bounded `negotiation` record with the existing
+request. The Python broker logs one `HomeKit live negotiation` line containing
+the selected dimensions and bitrate, millisecond timings and three flags.
+An unavailable measurement is `-1`. The adapter observes public events on each
+stream slot. It leaves the library's callbacks, notification schedule and
+controller's choices intact.
+
+Elapsed times begin at the SetupEndpoints write.
+
+| Field | Observation |
+| --- | --- |
+| `status_ms`, `subscribed` | Local StreamingStatus change and whether the setup connection subscribed to it. Delivery to the client is unknown. |
+| `prepare_ms`, `policy_ms` | Delegate preparation begins and finishes policy synchronization. |
+| `reply_ms`, `ready_ms` | Python's preparation reply arrives and the adapter returns the endpoint to HAP. The interval can include inventory synchronization. |
+| `read_ms`, `read_done_ms` | First endpoint read on the setup connection and completion of its local HTTP response. The HAP proxy must still forward the response. |
+| `selected_ms`, `start_ms` | SelectedRTPStreamConfiguration write and START delegate handling. |
+| `dispatch_ms` | START enters the private control channel after any pending inventory refresh. |
+| `same_peer`, `same_connection` | Whether the control peer address matched the requested media destination and whether the same control connection supplied START. Neither flag identifies the viewer or a VPN. |
+
+`handoff_ms` is a separate duration from dispatch to Python broker entry.
+The peer processes use the same host monotonic clock. Only the control message
+carries the `sent_ms` clock reading. The timing log omits addresses, session
+identifiers, characteristic values, keys and media. A long gap between the
+read response and the selection spans the controller exchange. It cannot
+identify the controller's decision rule or tell when video became visible.
+
 ## S09 audio and saved settings
 
 The same public stream delegate negotiates mono Opus with classic HAP sample-rate

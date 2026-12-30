@@ -481,3 +481,78 @@ test("prepare diagnostics emit only fixed protocol codes and cannot change callb
     await delegate.close(); peer.session.close();
   }
 });
+
+test("setup, endpoint read and delayed START stay scoped to each HAP stream slot", async context => {
+  const peer = new Peer(); await peer.ready();
+  const camera = new CameraAccessory({camera_id: "front", accessory_id: randomUUID(), username: "02:11:22:33:44:56", doorbell: true},
+    peer.current, {native: peer.session.camera("front")});
+  context.after(async () => { camera.retire(); await camera.closeStreams(); peer.session.close(); });
+  camera.accessory.aid = 1;
+  const slots = camera.accessory.services.filter(s => s.UUID === Service.CameraRTPStreamManagement.UUID)
+    .map((service, index) => {
+      const status = service.getCharacteristic(Characteristic.StreamingStatus);
+      status.iid = 100 + index;
+      const connection = Object.assign(new EventEmitter(), {
+        localAddress: "127.0.0.1", remoteAddress: index ? "192.0.2.1" : "::ffff:127.0.0.1",
+        hasEventNotifications: (aid: number, iid: number) => !index && aid === 1 && iid === 100,
+      });
+      return {setup: service.getCharacteristic(Characteristic.SetupEndpoints),
+        selected: service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration),
+        values: publicStreamValues(randomUUID()), connection};
+    });
+  assert.equal(slots.length, 2);
+  const a = slots[0]!, b = slots[1]!;
+  await Promise.all(slots.map(s => s.setup.handleSetRequest(s.values.setup, s.connection as never)));
+  for (const s of slots) assert.equal(s.connection.listenerCount("request"), 1);
+  const response = new EventEmitter();
+  a.connection.emit("request", {method: "GET"}, response);
+  await a.setup.handleGetRequest(a.connection as never);
+  response.emit("finish");
+  await b.selected.handleSetRequest(b.values.start, a.connection as never);
+  await new Promise(resolve => setTimeout(resolve, 250));
+  await a.selected.handleSetRequest(a.values.start, a.connection as never);
+  const starts = peer.sent.filter(m => m.kind === "video_start");
+  assert.equal(starts.length, 2);
+  const delayed = starts[1]!.payload.negotiation as Record<string, number>;
+  const other = starts[0]!.payload.negotiation as Record<string, number>;
+  assert.deepEqual(Object.keys(delayed).sort(), ["sent_ms", "prepare_ms", "policy_ms", "reply_ms", "ready_ms",
+    "read_ms", "read_done_ms", "selected_ms", "start_ms", "dispatch_ms", "status_ms", "subscribed", "same_peer", "same_connection"].sort());
+  assert.ok(Object.values(delayed).every(n => Number.isSafeInteger(n) && n >= 0));
+  assert.deepEqual([delayed.subscribed, delayed.same_peer, delayed.same_connection], [1, 1, 1]);
+  assert.deepEqual([other.subscribed, other.same_peer, other.same_connection, other.read_ms, other.read_done_ms], [0, 0, 0, -1, -1]);
+  const steps = ["status_ms","prepare_ms","policy_ms","reply_ms","ready_ms","read_ms","read_done_ms","selected_ms","start_ms","dispatch_ms"];
+  assert.ok(steps.every((name, i) => i === 0 || delayed[name]! >= delayed[steps[i-1]!]!));
+  assert.ok(delayed.selected_ms! - delayed.read_done_ms! >= 240);
+  for (const s of slots) assert.equal(s.connection.listenerCount("request"), 0);
+  await a.selected.handleSetRequest(a.values.reconfigure, a.connection as never);
+  for (const s of slots) await s.selected.handleSetRequest(s.values.stop, s.connection as never);
+  assert.ok(peer.sent.every(m => m.kind === "video_start" || !("negotiation" in m.payload)));
+});
+
+test("a cancelled preparation and unavailable status information cannot contaminate a new view", async context => {
+  const peer = new Peer(); await peer.ready();
+  const camera = new CameraAccessory({camera_id: "front", accessory_id: randomUUID(), username: "02:11:22:33:44:56", doorbell: true},
+    peer.current, {native: peer.session.camera("front")});
+  context.after(async () => { camera.retire(); await camera.closeStreams(); peer.session.close(); });
+  camera.accessory.aid = 1;
+  const service = camera.accessory.services.find(s => s.UUID === Service.CameraRTPStreamManagement.UUID)!;
+  service.getCharacteristic(Characteristic.StreamingStatus).iid = 100;
+  const setup = service.getCharacteristic(Characteristic.SetupEndpoints);
+  const selected = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration);
+  const connection = Object.assign(new EventEmitter(), {localAddress: "127.0.0.1",
+    hasEventNotifications() {throw new Error("no diagnostic data");}});
+  const first = publicStreamValues(randomUUID()), next = publicStreamValues(randomUUID());
+  await setup.handleSetRequest(first.setup, connection as never);
+  const response = new EventEmitter();
+  connection.emit("request", {method: "GET"}, response);
+  await setup.handleGetRequest(connection as never);
+  await selected.handleSetRequest(first.stop, connection as never);
+  assert.equal(connection.listenerCount("request"), 0);
+  await setup.handleSetRequest(next.setup, connection as never);
+  response.emit("finish");
+  await selected.handleSetRequest(next.start, connection as never);
+  const timing = peer.sent.find(m => m.kind === "video_start")!.payload.negotiation as Record<string, number>;
+  assert.deepEqual([timing.subscribed, timing.same_peer, timing.read_ms, timing.read_done_ms], [-1, -1, -1, -1]);
+  assert.equal(connection.listenerCount("request"), 0);
+  await selected.handleSetRequest(next.stop, connection as never);
+});

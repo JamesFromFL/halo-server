@@ -308,6 +308,11 @@ const audioConfiguration = object({sample_rate:value=>[8000,16000,24000].include
 const videoConfiguration = object({width:integer(2,1920),height:integer(2,1080),fps:integer(1,30),
   profile:choice("baseline","main","high"),level:choice("3.1","3.2","4.0"),max_bit_rate:integer(1,8000),
   payload_type:integer(96,127),rtcp_interval:rtcpInterval,mtu:integer(256,1378)});
+const offset = integer(-1,60_000), flag = integer(-1,1);
+const negotiation = object({sent_ms:revision, prepare_ms:offset, policy_ms:offset, reply_ms:offset,
+  ready_ms:offset, read_ms:offset, read_done_ms:offset, selected_ms:offset, start_ms:offset,
+  dispatch_ms:offset, status_ms:offset, subscribed:flag, same_peer:flag, same_connection:flag});
+const videoStart = {...resource,config:videoConfiguration,audio_config:nullable(audioConfiguration)};
 const videoResultFields = object({...resource,status:choice("accepted","rejected"),code});
 const videoResult: Check = value => videoResultFields(value) && record(value) && ((value.status === "accepted") === (value.code === "ok"));
 const videoPrepareResultFields = object({...resource,status:choice("accepted","rejected"),code,endpoint:nullable(endpoint)});
@@ -351,7 +356,7 @@ const payloadValidators: Record<Kind, Check> = {
   audio_settings_result:value=>object({scope,accepted:bool,code,revision})(value) && record(value) && ((value.accepted===true)===(value.code==="ok")),
   video_prepare:object({...resource,source_address:address,target_address:address,address_version:choice("ipv4","ipv6"),target_port:integer(1,65535),key:secret(16),salt:secret(14),audio:nullable(audioPrepare)}),
   video_prepare_result:videoPrepareResult,
-  video_start:object({...resource,config:videoConfiguration,audio_config:nullable(audioConfiguration)}),video_start_result:videoResult,
+  video_start:value=>object(videoStart)(value)||object({...videoStart,negotiation})(value),video_start_result:videoResult,
   video_reconfigure:object({...resource,config:videoConfiguration}),video_reconfigure_result:videoResult,
   video_stop:object(resource),video_stop_result:videoResult,
   video_ended:object({...resource,code}),

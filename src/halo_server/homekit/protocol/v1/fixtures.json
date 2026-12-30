@@ -2530,6 +2530,50 @@
     },
     {
       "v": 1,
+      "kind": "video_start",
+      "boot_id": "00000000-0000-0000-0000-000000000001",
+      "request_id": "00000000-0000-0000-0000-000000000002",
+      "payload": {
+        "scope": {
+          "profile_id": "00000000-0000-0000-0000-000000000003",
+          "account_generation": 1,
+          "camera_id": "42",
+          "device_generation": 1,
+          "privacy_generation": 1
+        },
+        "session_id": "00000000-0000-0000-0000-000000000004",
+        "config": {
+          "width": 320,
+          "height": 240,
+          "fps": 15,
+          "profile": "baseline",
+          "level": "3.1",
+          "max_bit_rate": 300,
+          "payload_type": 99,
+          "rtcp_interval": 0.5,
+          "mtu": 1200
+        },
+        "audio_config": null,
+        "negotiation": {
+          "sent_ms": 12345678,
+          "prepare_ms": 0,
+          "policy_ms": 1,
+          "reply_ms": 2,
+          "ready_ms": 3,
+          "read_ms": 13,
+          "read_done_ms": 14,
+          "selected_ms": 292,
+          "start_ms": 293,
+          "dispatch_ms": 294,
+          "status_ms": -1,
+          "subscribed": 1,
+          "same_peer": 0,
+          "same_connection": -1
+        }
+      }
+    },
+    {
+      "v": 1,
       "kind": "video_start_result",
       "boot_id": "00000000-0000-0000-0000-000000000001",
       "request_id": "00000000-0000-0000-0000-000000000002",
@@ -3612,6 +3656,50 @@
     }
   ],
   "invalid": [
+    {
+      "v": 1,
+      "kind": "video_start",
+      "boot_id": "00000000-0000-0000-0000-000000000001",
+      "request_id": "00000000-0000-0000-0000-000000000002",
+      "payload": {
+        "scope": {
+          "profile_id": "00000000-0000-0000-0000-000000000003",
+          "account_generation": 1,
+          "camera_id": "42",
+          "device_generation": 1,
+          "privacy_generation": 1
+        },
+        "session_id": "00000000-0000-0000-0000-000000000004",
+        "config": {
+          "width": 320,
+          "height": 240,
+          "fps": 15,
+          "profile": "baseline",
+          "level": "3.1",
+          "max_bit_rate": 300,
+          "payload_type": 99,
+          "rtcp_interval": 0.5,
+          "mtu": 1200
+        },
+        "audio_config": null,
+        "negotiation": {
+          "sent_ms": 12345678,
+          "prepare_ms": 0,
+          "policy_ms": 1,
+          "reply_ms": 2,
+          "ready_ms": 3,
+          "read_ms": 13,
+          "read_done_ms": 14,
+          "selected_ms": 292,
+          "start_ms": 293,
+          "dispatch_ms": 294,
+          "status_ms": -1,
+          "subscribed": 1,
+          "same_peer": true,
+          "same_connection": -1
+        }
+      }
+    },
     {
       "v": 2,
       "kind": "hello",

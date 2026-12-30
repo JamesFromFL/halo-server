@@ -131,6 +131,7 @@ export class CameraAccessory {
       if (!(error instanceof PolicyUnavailableError)) options.failure?.();
     };
     for (const service of this.accessory.services.filter(service => service.UUID === Service.CameraRTPStreamManagement.UUID)) {
+      this.streamingDelegate?.negotiations.attach(this.accessory, service);
       if (square) {
         // HAP excludes characteristic values from its configuration number.
         // Describe the actual sizes in the metadata so paired controllers are

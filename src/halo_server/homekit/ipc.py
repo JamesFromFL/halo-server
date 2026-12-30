@@ -521,6 +521,30 @@ _audio_configuration = _object(
     ),
     clock_mode=_enum("classic_hap"),
 )
+_video_start_fields = dict(
+    **_RESOURCE, config=_video_configuration, audio_config=_nullable(_audio_configuration)
+)
+_video_start = _object(**_video_start_fields)
+_offset_ms = _integer(-1, 60_000)
+_video_start_with_timing = _object(
+    **_video_start_fields,
+    negotiation=_object(
+        sent_ms=_integer(0),
+        prepare_ms=_offset_ms,
+        policy_ms=_offset_ms,
+        reply_ms=_offset_ms,
+        ready_ms=_offset_ms,
+        read_ms=_offset_ms,
+        read_done_ms=_offset_ms,
+        selected_ms=_offset_ms,
+        start_ms=_offset_ms,
+        dispatch_ms=_offset_ms,
+        status_ms=_offset_ms,
+        subscribed=_integer(-1, 1),
+        same_peer=_integer(-1, 1),
+        same_connection=_integer(-1, 1),
+    ),
+)
 _video_endpoint = _object(
     address=_address,
     port=_integer(1, 65535),
@@ -785,9 +809,7 @@ PAYLOAD_VALIDATORS = {
         audio=_nullable(_audio_endpoint_request),
     ),
     "video_prepare_result": _prepared_result,
-    "video_start": _object(
-        **_RESOURCE, config=_video_configuration, audio_config=_nullable(_audio_configuration)
-    ),
+    "video_start": lambda value: _video_start(value) or _video_start_with_timing(value),
     "video_start_result": _video_result,
     "video_reconfigure": _object(**_RESOURCE, config=_video_configuration),
     "video_reconfigure_result": _video_result,

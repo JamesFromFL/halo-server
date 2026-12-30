@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import logging
 import math
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from time import monotonic_ns
 from typing import Any
 from uuid import uuid4
 
@@ -32,6 +34,42 @@ RETIRED_SESSION_SECONDS = 60.0
 RECORDING_POSTROLL_SECONDS = 2.0
 RECORDING_EVENT_SECONDS = 150.0
 RECORDING_TRANSFER_SECONDS = 5.0
+_log = logging.getLogger(__name__)
+
+
+def _trace_negotiation(config: dict, timing: dict) -> None:
+    """Only fixed numeric observations may leave the validated START envelope."""
+    # The adapter and broker share Linux's monotonic clock. Suppress the raw
+    # anchor and mark incompatible clock readings unknown.
+    handoff_ms = -1
+    with contextlib.suppress(Exception):
+        elapsed = monotonic_ns() // 1_000_000 - timing["sent_ms"]
+        if 0 <= elapsed <= 60_000:
+            handoff_ms = elapsed
+    with contextlib.suppress(Exception):
+        _log.info(
+            "HomeKit live negotiation width=%d height=%d bitrate_kbps=%d "
+            "prepare_ms=%d policy_ms=%d reply_ms=%d ready_ms=%d read_ms=%d read_done_ms=%d "
+            "selected_ms=%d start_ms=%d dispatch_ms=%d status_ms=%d "
+            "subscribed=%d same_peer=%d same_connection=%d handoff_ms=%d",
+            config["width"],
+            config["height"],
+            config["max_bit_rate"],
+            timing["prepare_ms"],
+            timing["policy_ms"],
+            timing["reply_ms"],
+            timing["ready_ms"],
+            timing["read_ms"],
+            timing["read_done_ms"],
+            timing["selected_ms"],
+            timing["start_ms"],
+            timing["dispatch_ms"],
+            timing["status_ms"],
+            timing["subscribed"],
+            timing["same_peer"],
+            timing["same_connection"],
+            handoff_ms,
+        )
 
 
 @dataclass(frozen=True)
@@ -976,6 +1014,9 @@ class HomeKitBroker:
             raise HomeKitOperationError("cleanup_pending")
 
     async def _video_request(self, boot: str, kind: str, data: dict) -> dict:
+        if kind == "video_start" and "negotiation" in data:
+            _trace_negotiation(data["config"], data["negotiation"])
+
         from halo_server.media.h264 import H264Error, VideoConfiguration
 
         result = {"scope": data["scope"], "session_id": data["session_id"]}

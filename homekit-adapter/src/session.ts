@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { Negotiation } from "./negotiation.js";
 import type { BulkChannel, ReceiveHandle } from "./bulk.js";
 import {
   BULK_LIMITS, MAX_INVENTORY_DEVICES, MAX_INVENTORY_PAGE, ProtocolError, REPLY_KINDS,
@@ -742,7 +743,7 @@ export class AdapterSession {
     return job.stopping;
   }
 
-  async prepareVideo(cameraId: string, identity: string, sessionId: string, options: VideoPrepare, ended: () => void): Promise<VideoDelegate> {
+  async prepareVideo(cameraId: string, identity: string, sessionId: string, options: VideoPrepare, ended: () => void, timing?: Negotiation): Promise<VideoDelegate> {
     const scope = {...this.entry(cameraId, identity, "streaming").camera.scope};
     if (this.videos.has(sessionId) || this.videos.size + this.live.size >= MAX_LIVE_SESSIONS ||
         [...this.videos.values()].filter(video => video.scope.camera_id === cameraId).length >= 2) throw new ProtocolError("video-capacity");
@@ -750,6 +751,7 @@ export class AdapterSession {
     this.videos.set(sessionId, resource);
     try {
       const reply = await this.request("video_prepare", {scope, session_id: sessionId, ...options});
+      timing?.mark("reply");
       if (!this.complete && this.refreshing) await this.settleInventory(this.refreshing);
       this.video(sessionId);
       if (reply.payload.status !== "accepted" || reply.payload.code !== "ok") throw new ProtocolError("video-prepare-rejected");
@@ -771,11 +773,12 @@ export class AdapterSession {
     if (!sameScope(current.camera.scope, resource.scope)) throw new ProtocolError("video-retired");
     return resource;
   }
-  async startVideo(sessionId: string, config: VideoConfiguration, reconfigure = false, audio: AudioConfiguration | null = null): Promise<void> {
+  async startVideo(sessionId: string, config: VideoConfiguration, reconfigure = false, audio: AudioConfiguration | null = null, timing?: Negotiation): Promise<void> {
     if (!this.complete && this.refreshing) await this.settleInventory(this.refreshing);
     const resource = this.video(sessionId);
+    const negotiation = reconfigure ? undefined : timing?.snapshot();
     const reply = await this.request(reconfigure ? "video_reconfigure" : "video_start", {scope: resource.scope, session_id: sessionId, config,
-      ...(reconfigure ? {} : {audio_config: audio})});
+      ...(reconfigure ? {} : {audio_config: audio}), ...(negotiation ? {negotiation} : {})});
     if (!this.complete && this.refreshing) await this.settleInventory(this.refreshing);
     this.video(sessionId);
     if (reply.payload.status !== "accepted" || reply.payload.code !== "ok") throw new ProtocolError("video-configuration-rejected");
@@ -1075,8 +1078,8 @@ export class CameraDelegate {
   openRecording(configuration: RecordingConfiguration, signal?: AbortSignal, timing?: RecordingTiming): Promise<NativeRecording> {
     return this.session.openRecording(this.info.scope, configuration, signal, timing);
   }
-  prepareVideo(sessionId: string, options: VideoPrepare, ended: () => void): Promise<VideoDelegate> {
-    return this.session.prepareVideo(this.cameraId, this.identity, sessionId, options, ended);
+  prepareVideo(sessionId: string, options: VideoPrepare, ended: () => void, timing?: Negotiation): Promise<VideoDelegate> {
+    return this.session.prepareVideo(this.cameraId, this.identity, sessionId, options, ended, timing);
   }
   stopVideo(sessionId: string): Promise<void> { return this.session.stopVideo(sessionId); }
   acquireLive(ttlMs?: number): Promise<LiveDelegate> { return this.session.acquireLive(this.cameraId, this.identity, ttlMs); }
@@ -1097,7 +1100,9 @@ export class VideoDelegate {
     this.preparedEndpoint = structuredClone(endpoint);
   }
   get endpoint(): VideoEndpoint { return structuredClone(this.preparedEndpoint); }
-  start(config: VideoConfiguration, audio: AudioConfiguration | null = null): Promise<void> { return this.session.startVideo(this.sessionId, config, false, audio); }
+  start(config: VideoConfiguration, audio: AudioConfiguration | null = null, timing?: Negotiation): Promise<void> {
+    return this.session.startVideo(this.sessionId, config, false, audio, timing);
+  }
   reconfigure(config: VideoConfiguration): Promise<void> { return this.session.startVideo(this.sessionId, config, true); }
   close(): Promise<void> { return this.session.stopVideo(this.sessionId); }
 }
