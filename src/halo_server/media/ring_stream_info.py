@@ -138,12 +138,11 @@ class RingStreamInfo:
             return False
 
     def _observe(self, message):
-        if type(message) is not str:
+        if type(message) not in {str, bytes}:
             self._invalid = min(MAX_COUNTER, self._invalid + 1)
             return
-        if (
-            len(message) > MAX_MESSAGE
-            or len(message.encode("utf-8", "surrogatepass")) > MAX_MESSAGE
+        if len(message) > MAX_MESSAGE or (
+            type(message) is str and len(message.encode("utf-8", "surrogatepass")) > MAX_MESSAGE
         ):
             self._oversized = min(MAX_COUNTER, self._oversized + 1)
             return

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 
-RING_VERSION = "0.9.14"
+RING_VERSION = "0.11.2"
 AIORTC_VERSION = "1.15.0"
 AIOICE_VERSION = "0.10.2"
 

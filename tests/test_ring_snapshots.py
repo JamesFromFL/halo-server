@@ -202,7 +202,7 @@ async def test_real_sdk_fresh_trigger_poll_and_image_all_use_bounded_transport(m
     async def fast_sleep(_delay):
         await original_sleep(0)
 
-    monkeypatch.setattr("ring_doorbell.doorbot.asyncio.sleep", fast_sleep)
+    monkeypatch.setattr("ring_doorbell.videodevice.asyncio.sleep", fast_sleep)
     timestamp = json.dumps({"timestamps": [{"timestamp": (time.time() + 60) * 1000}]}).encode()
     replies = [Response(b"{}"), Response(timestamp), Response(b"\xff\xd8fresh\xff\xd9")]
     reader, transport, session, device = fixture(replies)
@@ -303,14 +303,15 @@ async def test_401_sdk_refresh_keeps_bounded_response_closed_and_persists_token(
     }
     unauthorized = Response(status=401)
     reader, transport, session, device = fixture(
-        [unauthorized, Response(json.dumps(latest).encode())]
+        [unauthorized, Response(json.dumps(latest).encode()), Response(b"\xff\xd8ok\xff\xd9")]
     )
     updates = []
     reader._ring.auth.token_updater = updates.append
-    assert await reader.fetch(device) is None  # Pinned SDK does not replay the 401 GET.
+    assert await reader.fetch(device) == b"\xff\xd8ok\xff\xd9"
     assert unauthorized.closed and unauthorized.eager_reads == 0
     assert updates[-1]["refresh_token"] == "new-refresh"
-    assert len(session.calls) == 2
+    assert [method for method, *_ in session.calls] == ["GET", "POST", "GET"]
+    assert session.calls[-1][2]["headers"]["Authorization"] == "Bearer new-fixture"
     await transport.close()
 
 
@@ -451,21 +452,32 @@ async def test_native_https_snapshot_boundary(tmp_path, monkeypatch, mode):
 
 
 @pytest.mark.asyncio
-async def test_malformed_fresh_sdk_timestamps_can_use_bounded_cached_fallback(monkeypatch):
+@pytest.mark.parametrize(
+    ("timestamps", "polls"),
+    [
+        (b'{"timestamps":[{"timestamp":"malformed"}]}', 1),
+        # An empty list means still pending to the new SDK. Keep the original
+        # bounded poll budget, then fall back to the cached picture.
+        (b'{"timestamps":[]}', snapshots.SNAPSHOT_FRESH_SECONDS),
+    ],
+)
+async def test_malformed_fresh_sdk_timestamps_can_use_bounded_cached_fallback(
+    monkeypatch, timestamps, polls
+):
     original_sleep = asyncio.sleep
 
     async def fast_sleep(_delay):
         await original_sleep(0)
 
-    monkeypatch.setattr("ring_doorbell.doorbot.asyncio.sleep", fast_sleep)
+    monkeypatch.setattr("ring_doorbell.videodevice.asyncio.sleep", fast_sleep)
     responses = [
         Response(b"{}"),
-        Response(b'{"timestamps":[]}'),
+        *(Response(timestamps) for _ in range(polls)),
         Response(b"\xff\xd8cached\xff\xd9"),
     ]
     reader, transport, session, device = fixture(responses)
     assert await reader.fetch(device, fresh=True) == b"\xff\xd8cached\xff\xd9"
-    assert len(session.calls) == 3
+    assert [method for method, *_ in session.calls] == ["POST"] * (polls + 1) + ["GET"]
     assert all(response.closed and response.eager_reads == 0 for response in responses)
     await transport.close()
 
@@ -654,7 +666,9 @@ async def test_401_snapshot_diagnostic_keeps_image_status_after_real_token_refre
         "expires_in": 3600,
     }
     response = Response(status=401)
-    reader, transport, session, device = fixture([response, Response(json.dumps(token).encode())])
+    reader, transport, session, device = fixture(
+        [response, Response(json.dumps(token).encode()), Response(status=401)]
+    )
     updates = []
     reader._ring.auth.token_updater = updates.append
     try:
@@ -664,7 +678,7 @@ async def test_401_snapshot_diagnostic_keeps_image_status_after_real_token_refre
         assert records[0]["reason"] == "unauthorized"
         assert records[0]["stage"] == "image" and records[0]["http_status"] == "401"
         assert records[0]["error_class"] == "ClientResponseError"
-        assert len(session.calls) == 2 and len(updates) == 1
+        assert len(session.calls) == 3 and len(updates) == 1
         assert response.closed and response.eager_reads == 0
     finally:
         await reader.close()
@@ -830,7 +844,7 @@ def instant_snapshot_poll(monkeypatch):
     async def immediate(_delay):
         await sleep(0)
 
-    monkeypatch.setattr("ring_doorbell.doorbot.asyncio.sleep", immediate)
+    monkeypatch.setattr("ring_doorbell.videodevice.asyncio.sleep", immediate)
 
 
 @pytest.mark.asyncio
@@ -891,6 +905,7 @@ async def test_mains_non_404_errors_never_trigger_fresh_capture(caplog, status):
                 ).encode()
             )
         )
+        responses.append(Response(status=401))
     reader, transport, session, device = mains_fixture(responses)
     try:
         assert await reader.fetch(device) is None

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -59,6 +60,12 @@ def oauth(tmp_path, monkeypatch):
         async def read(self, size):
             data, self.body = self.body[:size], self.body[size:]
             return data
+
+        def raise_for_status(self):
+            if self.status >= 400:
+                raise aiohttp.ClientResponseError(
+                    SimpleNamespace(real_url="offline"), (), status=self.status
+                )
 
         async def text(self):
             return self.body.decode()

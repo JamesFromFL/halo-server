@@ -27,8 +27,9 @@ from ring_doorbell.const import OAuth
 from ring_doorbell.exceptions import RingError
 
 from halo_server.media.formats import SNAPSHOT_FRESH_SECONDS, SnapshotSource
-from halo_server.ring.auth_refresh import check_refresh_response
+from halo_server.ring.auth_refresh import check_refresh_response, check_sdk_attempt
 from halo_server.ring.power import MAINS_ONLY_KINDS
+from halo_server.sdk_contracts import RING_VERSION
 
 MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 MAX_TIMESTAMP_BYTES = 64 * 1024
@@ -255,8 +256,6 @@ class _SnapshotResponse:
             )
 
     def raise_for_status(self):
-        # Auth may refresh a token before checking the ORIGINAL 401 response.
-        # Restore that response's provenance instead of reporting OAuth's200.
         self._observe_response()
         return self._response.raise_for_status()
 
@@ -372,7 +371,7 @@ class SnapshotHttpSession:
     """
 
     def __init__(self, *, session=None) -> None:
-        if version("ring-doorbell") != "0.9.14":
+        if version("ring-doorbell") != RING_VERSION:
             raise SnapshotError("Unsupported snapshot SDK contract", reason="sdk_contract")
         self._session = session or aiohttp.ClientSession(
             cookie_jar=aiohttp.DummyCookieJar(), trust_env=False
@@ -381,12 +380,19 @@ class SnapshotHttpSession:
     def request(self, method, url, **kwargs):
         return _SessionRequest(self._request(method, url, **kwargs))
 
+    def ws_connect(self, url, **kwargs):
+        # The SDK now shares this loop's session for WebRTC signaling.
+        if _snapshot_scope.get() is not None:
+            raise SnapshotError("Unexpected snapshot request endpoint", reason="endpoint_rejected")
+        return self._session.ws_connect(url, **kwargs)
+
     def post(self, url, **kwargs):
         # Ring passes this same provided session to firebase-messaging, whose
         # registration uses async-with post(), rather than awaiting request().
         return self.request("POST", url, **kwargs)
 
     async def _request(self, method, url, **kwargs):
+        check_sdk_attempt(method.upper())
         limit = _endpoint(url, method.upper())
         budget = _snapshot_scope.get()
         if budget is not None and budget.admission is not None and not budget.admission():

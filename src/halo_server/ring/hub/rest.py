@@ -22,6 +22,7 @@ from halo_server.ring.json_transport import (
 from halo_server.ring.json_transport import (
     _retry_after as _retry_after,
 )
+from halo_server.sdk_contracts import RING_VERSION
 
 APP_API_ORIGIN = "https://prd-api-us.prd.rings.solutions"
 TICKET_ENDPOINT = APP_API_ORIGIN + "/api/v1/clap/tickets"
@@ -119,7 +120,7 @@ class RingAlarmRestGateway:
         if self._admission is not None and self._admission() is not True:
             raise AlarmRestError("session-retired")
         try:
-            compatible = version("ring-doorbell") == "0.9.14"
+            compatible = version("ring-doorbell") == RING_VERSION
         except Exception:
             compatible = False
         if not compatible:

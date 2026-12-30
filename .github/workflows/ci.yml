@@ -170,12 +170,12 @@ jobs:
                   raise SystemExit(f"{group} audit returned invalid data")
               reports[group] = report["dependencies"]
 
-          # Ring 0.9.14 requires oauthlib<4 and uses LegacyApplicationClient
-          # password/refresh, not an OAuth authorization/token server.
+          # Ring 0.11.2 uses LegacyApplicationClient for password and refresh.
+          # The current lock retains oauthlib 3.3.1.
           # Provider-only exceptions, exact locked version, reviewed 2026-10-28:
           # https://github.com/oauthlib/oauthlib/security/advisories/GHSA-xpv3-w29h-x7cv
           # https://github.com/oauthlib/oauthlib/security/advisories/GHSA-3jp2-3mrg-2vxc
-          # Revisit when Ring permits a patched release; raw findings stay intact.
+          # Revisit on oauthlib upgrade. Raw findings stay intact.
           allowed = {
               "PYSEC-2026-4114", "CVE-2026-49265", "GHSA-xpv3-w29h-x7cv",
               "CVE-2026-49272", "GHSA-3jp2-3mrg-2vxc",

@@ -18,16 +18,6 @@ MAX_DEVICE_ID_UNITS = 128
 MAX_DEVICE_NAME_UNITS = 256
 MAX_DEVICE_KIND_UNITS = 128
 MAX_DEVICE_MODEL_UNITS = 128
-SDK_MODEL_FALLBACKS = {
-    "stickup_cam_mini_v3": "Indoor Cam Plus",
-    "cocoa_camera_v3": "Outdoor Cam Pro",
-}
-# Match the 0.11.2 kind tables while retaining the pinned 0.9.14 SDK.
-INFERRED_KIND_CAPABILITY_FALLBACKS = {
-    "stickup_cam_mini_v3": frozenset({"siren"}),
-    # ring-doorbell 0.11.2 OUTDOOR_CAM_PRO_KINDS. The 0.9.14 SDK lacks this entry.
-    "cocoa_camera_v3": frozenset({"siren", "video", "motion_detection"}),
-}
 
 _log = logging.getLogger(__name__)
 _unknown_models: dict[tuple[bool, str], str] = {}
@@ -61,8 +51,6 @@ def inventory_model(device) -> str:
     kind = _safe_attr(device, "kind")
     if not isinstance(kind, str):
         return ""
-    if kind in SDK_MODEL_FALLBACKS:
-        return SDK_MODEL_FALLBACKS[kind]
     stickup = device.family == "stickup_cams"
     # The pinned SDK logs the raw kind itself on an unknown Stick Up Cam.
     # Never pass arbitrary text through to that diagnostic.
@@ -89,12 +77,9 @@ def summarize_device(device: Any) -> DeviceSummary | None:
     if device_id is None:
         return None
     kind = _text_attr(device, "kind", maximum_units=MAX_DEVICE_KIND_UNITS)
-    model = SDK_MODEL_FALLBACKS.get(kind)
-    if model is None:
-        publication = _safe_attr(_safe_attr(device, "_ring"), "_devices")
-        models = _safe_attr(publication, "_halo_models")
-        if isinstance(models, dict):
-            model = models.get((family, device_id, kind))
+    publication = _safe_attr(_safe_attr(device, "_ring"), "_devices")
+    models = _safe_attr(publication, "_halo_models")
+    model = models.get((family, device_id, kind)) if isinstance(models, dict) else None
     if model is None:
         model = (
             inventory_model(device)
@@ -124,7 +109,7 @@ def summarize_device(device: Any) -> DeviceSummary | None:
 def summarize_push_enrollment(devices: list[Any]) -> dict[str, dict[str, int]]:
     """Count explicit notification hints in the authorized inventory, without I/O.
 
-    ring-doorbell 0.9.14 reports both SDK subscription properties as true
+    ring-doorbell 0.11.2 reports both SDK subscription properties as true
     for ANY non-null field (including false). Only count literal booleans.
     No assumption about endpoint requirements, entitlement or reachability.
     """
@@ -166,17 +151,8 @@ def supports_ring_camera_snapshot(device: Any) -> bool:
     family = _text_attr(device, "family")
     if family not in CAMERA_FAMILIES:
         return False
-    kind = _text_attr(device, "kind", maximum_units=MAX_DEVICE_KIND_UNITS)
-    return callable(_safe_attr(device, "async_get_snapshot")) and (
-        kind in SDK_MODEL_FALLBACKS or _capability(device, "video")
-    )
-
-
-def has_ring_camera_capability(device: Any, capability: str) -> bool:
-    """Return one SDK capability plus Halo's exact-kind compatibility overrides."""
-    kind = _text_attr(device, "kind", maximum_units=MAX_DEVICE_KIND_UNITS)
-    return capability in INFERRED_KIND_CAPABILITY_FALLBACKS.get(kind, frozenset()) or _capability(
-        device, capability
+    return callable(_safe_attr(device, "async_get_snapshot")) and has_ring_camera_capability(
+        device, "video"
     )
 
 
@@ -243,7 +219,7 @@ def _siren_on_attr(device: Any) -> bool | None:
     return value > 0
 
 
-def _capability(device: Any, capability: str) -> bool:
+def has_ring_camera_capability(device: Any, capability: str) -> bool:
     checker = _safe_attr(device, "has_capability")
     if not callable(checker):
         return False

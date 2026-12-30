@@ -26,7 +26,7 @@ async def test_mains_missing_cache_accepts_third_poll_with_one_trigger(caplog, m
         waits.append(delay)
         await sleep(0)
 
-    monkeypatch.setattr("ring_doorbell.doorbot.asyncio.sleep", instant)
+    monkeypatch.setattr("ring_doorbell.videodevice.asyncio.sleep", instant)
     replies = [
         Response(status=404),
         Response(b"{}"),
@@ -59,7 +59,7 @@ async def test_extra_polling_does_not_reset_whole_operation_deadline(caplog, mon
     async def delayed(_delay):
         await sleep(0.08)
 
-    monkeypatch.setattr("ring_doorbell.doorbot.asyncio.sleep", delayed)
+    monkeypatch.setattr("ring_doorbell.videodevice.asyncio.sleep", delayed)
     reader, transport, session, device = mains_fixture(
         [Response(status=404), Response(b"{}"), *[Response(OLD) for _ in range(5)]]
     )
@@ -90,7 +90,7 @@ async def test_revocation_before_additional_poll_prevents_all_further_io(caplog,
             admitted = False
         await sleep(0)
 
-    monkeypatch.setattr("ring_doorbell.doorbot.asyncio.sleep", revoke_third)
+    monkeypatch.setattr("ring_doorbell.videodevice.asyncio.sleep", revoke_third)
     reader, transport, session, device = mains_fixture(
         [Response(status=404), Response(b"{}"), Response(OLD), Response(OLD)]
     )
@@ -113,7 +113,7 @@ async def test_close_joins_owner_blocked_in_additional_poll(monkeypatch):
     async def instant(_delay):
         await sleep(0)
 
-    monkeypatch.setattr("ring_doorbell.doorbot.asyncio.sleep", instant)
+    monkeypatch.setattr("ring_doorbell.videodevice.asyncio.sleep", instant)
     pending = Response(content=Content(wait=asyncio.Event()))
     reader, transport, session, device = mains_fixture(
         [Response(status=404), Response(b"{}"), Response(OLD), Response(OLD), pending]

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 from collections.abc import Callable
 from importlib import metadata
@@ -113,7 +112,7 @@ class RingStreamOptions:
                     if self._sent:
                         return False
                     socket = getattr(stream, "websocket", None)
-                    send = getattr(socket, "send", None)
+                    send = getattr(socket, "send_json", None)
                     if not callable(send):
                         raise RingStreamOptionsError("Ring signaling socket is unavailable")
                     ring_session_id = stream.session_id
@@ -122,7 +121,7 @@ class RingStreamOptions:
                     )
                     self._check(registry, stream)
                     try:
-                        await send(json.dumps(message, separators=(",", ":")))
+                        await send(message)
                     except Exception:
                         raise RingStreamOptionsError(
                             "Ring stream options command failed", code="send_failed"

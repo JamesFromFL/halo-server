@@ -24,6 +24,7 @@ from oauthlib.oauth2 import TokenExpiredError
 from yarl import URL
 
 from halo_server.ring.control_routes import allowed_read, allowed_write
+from halo_server.sdk_contracts import RING_VERSION
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_WRITE_REPLY_BYTES = 64 * 1024
@@ -133,7 +134,7 @@ class RingJsonTransport:
         if self._closed:
             raise RingJsonError("closed")
         try:
-            compatible = version("ring-doorbell") == "0.9.14"
+            compatible = version("ring-doorbell") == RING_VERSION
         except Exception:
             compatible = False
         if not compatible:
@@ -260,11 +261,11 @@ class RingJsonTransport:
                     # Innermost placement also blocks a session middleware that
                     # invokes its downstream handler twice. Keep existing SDK
                     # middleware rather than changing the shared session.
-                    middlewares = (*getattr(self._auth._session, "_middlewares", ()), send_once)
+                    middlewares = (*getattr(self._auth.session, "_middlewares", ()), send_once)
                     # No await separates the final authority check and handoff.
                     # Connector work may await, so this is possibly, not proven, sent.
                     sent = True
-                    response = await self._auth._session.request(
+                    response = await self._auth.session.request(
                         method,
                         URL(prepared, encoded=True),
                         headers=headers,
@@ -379,7 +380,7 @@ class RingJsonTransport:
                         if admission is not None:
                             _callback(admission)
                         remaining = max(0.001, deadline - asyncio.get_running_loop().time())
-                        response = await self._auth._session.request(
+                        response = await self._auth.session.request(
                             "GET",
                             URL(prepared, encoded=True),
                             headers=headers,
@@ -425,7 +426,7 @@ class RingJsonTransport:
         from ring_doorbell import AuthenticationError
 
         try:
-            self._auth._token = await self._auth.async_refresh_tokens()
+            await self._auth.async_refresh_tokens()
         except asyncio.CancelledError:
             raise
         except AuthenticationError:

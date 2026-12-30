@@ -1,4 +1,4 @@
-"""Ring SDK 0.9.14 signaling boundary for one WebRTC stream.
+"""Ring SDK 0.11.2 signaling boundary for one WebRTC stream.
 
 The SDK activates before publishing the ping task. Upgrade qualification
 exercises that ordering against an in-memory socket in test_ring_stream_options.
@@ -7,19 +7,18 @@ exercises that ordering against an in-memory socket in test_ring_stream_options.
 from __future__ import annotations
 
 import asyncio
-import functools
 import uuid
 
 from ring_doorbell import doorbot, webrtcstream
 from ring_doorbell.webrtcstream import RingWebRtcStream
 
-from halo_server.media.manager import owned_thread
 from halo_server.sdk_contracts import RING_VERSION, accepts
 
 # Keep references to the installed SDK entry points. Replacing one in a running
 # process invalidates the corresponding qualification, even at the same version.
 _activate = getattr(RingWebRtcStream, "_activate", None)
 _close = getattr(RingWebRtcStream, "_close", None)
+_connect = getattr(RingWebRtcStream, "_connect", None)
 _generate = getattr(doorbot.RingDoorBell, "generate_async_webrtc_stream", None)
 
 
@@ -36,6 +35,8 @@ def offer_supported(version):
             on_message_callback=None,
             on_close_callback=None,
         )
+        and getattr(RingWebRtcStream, "_connect", None) is _connect
+        and accepts(_connect, 2)
         and accepts(getattr(RingWebRtcStream, "reader", None), 1)
     )
 
@@ -52,15 +53,17 @@ def register_stream(device, session_id, on_message):
     if not isinstance(registry, dict) or session_id in registry:
         raise RuntimeError("Ring stream registration unavailable")
 
-    async def close():
-        await device.close_webrtc_stream(session_id)
+    async def forget_stream():
+        # Match RingVideoDevice._generate_stream on a remote close.
+        if registry.get(session_id) is stream:
+            del registry[session_id]
 
     stream = RingWebRtcStream(
         device._ring,
         device.device_api_id,
         on_message_callback=on_message,
         keep_alive_timeout=None,  # Halo owns the finite lifetime.
-        on_close_callback=close,
+        on_close_callback=forget_stream,
     )
     registry[session_id] = stream
     return stream
@@ -69,7 +72,7 @@ def register_stream(device, session_id, on_message):
 async def connect_stream(stream, current):
     """Only the ticket and TLS websocket are independent of the final SDP.
 
-    SDK 0.9.14 combines these with live_view in _generate. Split that method
+    SDK 0.11.2 combines these with live_view in _generate. Split that method
     here, retaining the SDK's reader, answer handling, activation and closure.
     """
     if not current():
@@ -85,11 +88,7 @@ async def connect_stream(stream, current):
         uri = webrtcstream.RTC_STREAMING_WEB_SOCKET_ENDPOINT.format(
             uuid.uuid4(), request.json()["ticket"]
         )
-        stream.ssl_context = await owned_thread(webrtcstream.ssl.create_default_context)
-        if current():
-            stream.websocket = await webrtcstream.connect(
-                uri, user_agent_header="android:com.ringapp", ssl=stream.ssl_context
-            )
+        stream.websocket = await stream._connect(uri)
     except Exception:
         # Transport errors can contain the ticket-bearing URL.
         raise RuntimeError("Ring signaling connection failed") from None
@@ -111,7 +110,7 @@ async def send_offer(stream, sdp):
     }
     stream.read_task = asyncio.create_task(stream.reader())
     try:
-        await stream.websocket.send(webrtcstream.json_dumps(offer))
+        await stream.websocket.send_json(offer)
     except Exception:
         raise RuntimeError("Ring signaling offer failed") from None
     stream._offered_event.set()
@@ -144,7 +143,9 @@ def signaling_abort(device, session_id):
     if not isinstance(stream, RingWebRtcStream):
         return None
     websocket = stream.websocket
-    transport = getattr(websocket, "transport", None)
+    # aiohttp exposes no public hard abort. Retain the transport before
+    # close() detaches it. Without proof of local teardown keep quarantine.
+    transport = getattr(getattr(websocket, "_conn", None), "transport", None)
     if not callable(getattr(transport, "abort", None)):
         return None
     workers = tuple(task for task in (stream.ping_task, stream.read_task) if task is not None)
@@ -171,30 +172,10 @@ def activation_events(stream):
     return getattr(stream, "_offered_event", None), getattr(stream, "_sdp_answer_event", None)
 
 
-def close_patched():
+def close_supported(version):
+    """The pinned SDK protects both its reader and pinger against self-await."""
     return (
-        getattr(RingWebRtcStream, "_halo_reader_self_await_patch_applied", False)
-        and getattr(RingWebRtcStream, "_close", None) is _close_without_self_await
+        version == RING_VERSION
+        and getattr(RingWebRtcStream, "_close", None) is _close
+        and accepts(_close, 1, closed_by_self=False)
     )
-
-
-@functools.wraps(_close)
-async def _close_without_self_await(self, *, closed_by_self: bool) -> None:
-    if getattr(self, "read_task", None) is asyncio.current_task():
-        self.read_task = None
-    await _close(self, closed_by_self=closed_by_self)
-
-
-def patch_close(version):
-    """Prevent the Ring reader awaiting itself during natural stream retirement."""
-    if version != RING_VERSION:
-        return False
-    if close_patched():
-        return True
-    if getattr(RingWebRtcStream, "_close", None) is not _close or not accepts(
-        _close, 1, closed_by_self=False
-    ):
-        return False
-    RingWebRtcStream._close = _close_without_self_await
-    RingWebRtcStream._halo_reader_self_await_patch_applied = True
-    return True

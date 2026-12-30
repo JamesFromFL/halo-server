@@ -764,7 +764,7 @@ def _real_sdk_ring(rows):
         requests=[],
     )
 
-    async def query(url, **_kwargs):
+    async def query(url, *_args, **_kwargs):
         state.requests.append(url)
         if url == DEVICES_ENDPOINT:
             if state.get_entered is not None:

@@ -54,7 +54,7 @@ async def synthetic_ring(tmp_path, monkeypatch, *, delay=None, missing=False, he
         return Response(NEW if fresh else OLD, headers=headers)
 
     monkeypatch.setattr(time, "time", lambda: start + clock.seconds)
-    monkeypatch.setattr("ring_doorbell.doorbot.asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr("ring_doorbell.videodevice.asyncio", SimpleNamespace(sleep=sleep))
     session.request = request
     images = HomeKitSnapshots(service.homekit, worker_factory=Worker)
     images.ready = True
@@ -260,11 +260,12 @@ async def test_unknown_timestamp_still_allows_a_marked_cached_image(monkeypatch)
     async def immediate(_delay):
         await asyncio.sleep(0)
 
-    monkeypatch.setattr("ring_doorbell.doorbot.asyncio", SimpleNamespace(sleep=immediate))
+    monkeypatch.setattr("ring_doorbell.videodevice.asyncio", SimpleNamespace(sleep=immediate))
     reader, transport, session, device = mains_fixture(
         [
             Response(b"{}"),
-            Response(b'{"timestamps":[{"timestamp":null}]}'),
+            # Null now means pending to the SDK. Exhaust all six polls.
+            *(Response(b'{"timestamps":[{"timestamp":null}]}') for _ in range(6)),
             Response(OLD, headers={"Last-Modified": "invalid", "Date": formatdate(usegmt=True)}),
         ]
     )
@@ -273,7 +274,7 @@ async def test_unknown_timestamp_still_allows_a_marked_cached_image(monkeypatch)
         assert image.data == OLD
         assert image.capture_time is None
         assert image.source == "ring_cached"
-        assert [call[0] for call in session.calls] == ["POST", "POST", "GET"]
+        assert [call[0] for call in session.calls] == ["POST"] * 7 + ["GET"]
     finally:
         await transport.close()
 

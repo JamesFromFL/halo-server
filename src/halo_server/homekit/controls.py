@@ -26,7 +26,7 @@ def observed_control_values(device):
             light = value == "on"
 
     if has_ring_camera_capability(device, "siren"):
-        # SDK 0.9.14's public siren property returns zero for absent source
+        # The SDK's public siren property returns zero for absent source
         # fields. Only an explicitly observed countdown is evidence of off.
         try:
             attributes = device._attrs

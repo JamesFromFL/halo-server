@@ -36,14 +36,15 @@ def info(**overrides):
 
 
 @pytest.mark.asyncio
-async def test_actual_sdk_unknown_method_becomes_typed_report_without_changing_dispatch():
+@pytest.mark.parametrize("binary", [False, True])
+async def test_actual_sdk_unknown_method_becomes_typed_report_without_changing_dispatch(binary):
     stream, _device, _current, now, owner = fixture()
     original = stream.handle_message.__func__
     assert await owner.install()
     try:
         assert owner.snapshot()["state"] == "not_seen"
         assert owner.snapshot()["installed_before_reader"] is True
-        assert await stream.handle_message(info()) is None
+        assert await stream.handle_message(info().encode() if binary else info()) is None
         now[0] += 0.25
         assert owner.snapshot() == {
             "state": "observed",
@@ -280,12 +281,7 @@ async def test_created_reader_is_covered_and_guard_failure_remains_available_as_
 @pytest.mark.asyncio
 async def test_actual_sdk_creation_prefix_arms_during_generate_before_reader(monkeypatch):
     entered, release = asyncio.Event(), asyncio.Event()
-    device = SimpleNamespace(_ring=None, device_api_id=123, _webrtc_streams={})
-
-    async def close(_session_id):
-        pass
-
-    device.close_webrtc_stream = close
+    device = RingDoorBell(SimpleNamespace(), 123)
 
     async def generate(stream, _offer):
         entered.set()
@@ -297,17 +293,16 @@ async def test_actual_sdk_creation_prefix_arms_during_generate_before_reader(mon
     owner = RingStreamInfo(device, "attempt", current=lambda: True)
     installer = asyncio.create_task(owner.install())
     generation = asyncio.create_task(
-        RingDoorBell.generate_async_webrtc_stream(
-            device, "synthetic-offer", "attempt", lambda _msg: None
-        )
+        device.generate_async_webrtc_stream("synthetic-offer", "attempt", lambda _msg: None)
     )
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), 1)
     assert await installer
     assert owner.snapshot()["installed_before_reader"] is True
     release.set()
     await generation
     assert owner.snapshot()["observations"] == 1
     owner.fence()
+    await device.close_webrtc_stream("attempt")
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@ from firebase_messaging.proto.mcs_pb2 import DataMessageStanza
 from http_ece import ECEException, encrypt
 from ring_doorbell import RingEventListener, RingEventListenerConfig
 from ring_doorbell.const import FCM_API_KEY, FCM_APP_ID, FCM_PROJECT_ID, FCM_RING_SENDER_ID
+from ring_doorbell.listen.fcmclient import RingFcmPushClient
 
 from halo_server.ring import push
 from halo_server.ring.events import EventListener
@@ -189,7 +190,7 @@ def _stanza(encrypted, *, identifier="fixture", key=None):
 async def test_named_push_headers_reach_sdk_callback_without_mutating_stanza(encrypted, key, salt):
     receiver = push.create_ring_event_listener(
         _ring(), encrypted.credentials, None, config=RingEventListenerConfig.default_config()
-    )._receiver
+    )._create_receiver()
     delivered, acknowledged = [], []
     receiver.callback = lambda data, *args: delivered.append(data)
 
@@ -215,7 +216,7 @@ async def test_named_push_headers_reach_sdk_callback_without_mutating_stanza(enc
 async def test_bad_push_is_acknowledged_and_next_delivers(encrypted, problem, caplog):
     receiver = push.create_ring_event_listener(
         _ring(), encrypted.credentials, None, config=RingEventListenerConfig.default_config()
-    )._receiver
+    )._create_receiver()
     delivered, acknowledged = [], []
     receiver.callback = lambda data, *args: delivered.append(data)
 
@@ -286,7 +287,7 @@ async def test_malformed_headers_drop_with_bounded_warning_and_next_message_deli
 
 def _ring():
     return SimpleNamespace(
-        auth=SimpleNamespace(get_device_model=lambda: "offline-fixture", _session=object())
+        auth=SimpleNamespace(get_device_model=lambda: "offline-fixture", session=object())
     )
 
 
@@ -323,7 +324,7 @@ async def test_encrypted_push_through_sdk_parser_to_content_free_diagnostics(leg
         health=listener._health,
     )
     sdk.add_notification_callback(listener._emit)
-    receiver = sdk._receiver
+    receiver = sdk._create_receiver()
 
     async def acknowledge(identifier):
         acknowledged.append(identifier)
@@ -367,7 +368,7 @@ async def test_sdk_resets_cannot_loop_or_leave_tasks_running(monkeypatch):
     monkeypatch.setattr(FcmPushClient, "_reset", reset)
     receiver = push.create_ring_event_listener(
         _ring(), None, None, config=RingEventListenerConfig.default_config()
-    )._receiver
+    )._create_receiver()
     await receiver.stop()  # Even a failed check-in must be safe to retire.
     receiver.do_listen = True
     receiver.tasks = [asyncio.create_task(asyncio.Event().wait())]
@@ -387,17 +388,17 @@ def test_factory_installs_only_its_receiver_with_exact_sdk_inputs():
     listener = push.create_ring_event_listener(ring, credentials, updates.append, config=config)
     second = push.create_ring_event_listener(ring, None, None, config=config)
     original = RingEventListener(ring, credentials, config=config)
-    receiver = listener._receiver
+    receiver = listener._create_receiver()
     assert isinstance(listener, RingEventListener)
     assert isinstance(receiver, push._HaloFcmPushClient)
-    assert receiver is not second._receiver
+    assert receiver is not second._create_receiver()
     assert original._receiver is None
-    assert sdk_listener.FcmPushClient is FcmPushClient
+    assert sdk_listener.RingFcmPushClient is RingFcmPushClient
     assert receiver.callback == listener._on_notification
     assert receiver.credentials is credentials
     assert receiver.credentials_updated_callback == listener._credentials_updated_cb
     assert receiver.config is config
-    assert receiver._http_client_session is ring.auth._session
+    assert receiver._http_client_session is ring.auth.session
     assert receiver.fcm_config == FcmRegisterConfig(
         FCM_PROJECT_ID, FCM_APP_ID, FCM_API_KEY, FCM_RING_SENDER_ID
     )
@@ -409,19 +410,20 @@ def test_factory_installs_only_its_receiver_with_exact_sdk_inputs():
 
 
 @pytest.mark.asyncio
-async def test_sdk_start_and_stop_reuse_the_preinstalled_receiver(monkeypatch):
+async def test_sdk_start_and_stop_use_only_the_listener_receiver(monkeypatch):
     ring = _ring()
     ring._add_event_to_dings_data = lambda event: None
     updates, calls = [], []
     listener = push.create_ring_event_listener(
         ring, None, updates.append, config=RingEventListenerConfig.default_config()
     )
-    receiver = listener._receiver
+    assert listener._receiver is None
+    create = listener._create_receiver
     updated = {"fixture": "updated"}
 
     async def checkin():
         calls.append("checkin")
-        receiver.credentials_updated_callback(updated)
+        listener._receiver.credentials_updated_callback(updated)
         return "offline-fixture-token"
 
     async def subscribe(token):
@@ -439,23 +441,32 @@ async def test_sdk_start_and_stop_reuse_the_preinstalled_receiver(monkeypatch):
         await asyncio.Event().wait()
 
     def unexpected_receiver(*args, **kwargs):
-        raise AssertionError("SDK replaced the preinstalled receiver")
+        raise AssertionError("SDK bypassed listener receiver factory")
 
-    monkeypatch.setattr(sdk_listener, "FcmPushClient", unexpected_receiver)
-    monkeypatch.setattr(receiver, "checkin_or_register", checkin)
-    monkeypatch.setattr(receiver, "start", start)
-    monkeypatch.setattr(receiver, "stop", stop)
+    def create_once():
+        calls.append("create")
+        receiver = create()
+        receiver.checkin_or_register = checkin
+        receiver.start = start
+        receiver.is_started = lambda: True
+        receiver.stop = stop
+        return receiver
+
+    monkeypatch.setattr(sdk_listener, "RingFcmPushClient", unexpected_receiver)
+    monkeypatch.setattr(listener, "_create_receiver", create_once)
     monkeypatch.setattr(listener, "add_subscription_to_ring", subscribe)
-    monkeypatch.setattr(listener, "_periodic_session_refresh", refresh)
+    monkeypatch.setattr(listener, "_renew_periodically", refresh)
     assert await listener.start()
     refresh_task = listener.session_refresh_task
-    assert listener._receiver is receiver
-    assert receiver._http_client_session is ring.auth._session
+    receiver = listener._receiver
+    assert isinstance(receiver, push._HaloFcmPushClient)
+    assert receiver._http_client_session is ring.auth.session
     assert listener._credentials is updated
     assert updates == [updated]
     await listener.stop()
     await asyncio.sleep(0)
-    assert calls == ["checkin", "subscribe", "start", "stop"]
+    assert calls == ["create", "checkin", "subscribe", "start", "stop"]
+    assert listener._receiver is None
     assert not listener.started
     assert listener._callbacks == {}
     assert listener.session_refresh_task is None
@@ -469,8 +480,31 @@ def test_factory_version_gate_precedes_private_contract_access(monkeypatch, unsu
             raise PackageNotFoundError(name)
         if name == unsupported:
             return "999.0"
-        return {"ring-doorbell": "0.9.14", "firebase-messaging": "0.4.5"}[name]
+        return {"ring-doorbell": "0.11.2", "firebase-messaging": "0.4.5"}[name]
 
     monkeypatch.setattr(push, "version", installed)
     with pytest.raises(push.RingPushCompatibilityError, match="^unsupported-ring-push-contract$"):
         push.create_ring_event_listener(object(), None, None, config=object())
+
+
+def test_unidentified_new_push_is_rejected_without_sdk_payload_log(caplog):
+    from ring_doorbell import const
+
+    listener = push.create_ring_event_listener(
+        _ring(), None, None, config=RingEventListenerConfig.default_config()
+    )
+    ding = {"created_at": "2026-01-02T00:00:00Z", "subtype": "active"}
+    event = {"ding": ding}
+    payload = {"device": {"id": 12, "name": "private-fixture"}, "event": event}
+    data = {"android_config": json.dumps({"category": const.PUSH_NOTIFICATION_MOTION})}
+    delivered = []
+    listener.add_notification_callback(delivered.append)
+    with caplog.at_level(logging.DEBUG):
+        data["data"] = json.dumps(payload)
+        listener._on_notification({"data": data}, "private-message")
+        event["eventito"] = {"timestamp": 42}
+        data["data"] = json.dumps(payload)
+        listener._on_notification({"data": data}, "private-message")
+    assert "private" not in caplog.text
+    assert [received.id for received in delivered] == [42]
+    assert listener.health.snapshot()["parse_rejected"] == 1

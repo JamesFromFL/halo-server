@@ -650,7 +650,7 @@ async def test_actual_aiohttp_put_disconnect_cannot_replay_submitted_write():
                         method, local, middlewares=(local_guard,), **kwargs
                     )
 
-            auth._session = LoopbackSession()
+            auth.session = LoopbackSession()
             core = RingJsonTransport(auth)
             receipt = await volume(core)
             assert receipt == RingWriteReceipt("uncertain", "write-replay-blocked", None, True)
@@ -685,7 +685,7 @@ async def test_request_middleware_rechecks_authority_and_rejects_changed_destina
 
             return await middlewares[-1](request, send)
 
-    auth._session = Session()
+    auth.session = Session()
     receipt = await RingJsonTransport(auth).request_write(
         device_url(7), method="PUT", json=VOLUME, admission=lambda: allowed[0]
     )

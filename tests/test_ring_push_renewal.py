@@ -36,15 +36,40 @@ def clock(monkeypatch):
     monkeypatch.setattr(
         push,
         "asyncio",
-        SimpleNamespace(sleep=sleep, timeout=asyncio.timeout, gather=asyncio.gather),
+        SimpleNamespace(
+            sleep=sleep,
+            timeout=asyncio.timeout,
+            gather=asyncio.gather,
+            create_task=asyncio.create_task,
+        ),
     )
     return clock
+
+
+def offline_receiver(listener):
+    """Exercise real listener lifecycle, replacing only the FCM network."""
+    create = listener._create_receiver
+    transport = SimpleNamespace(
+        checkin_or_register=AsyncMock(return_value="offline-fixture"),
+        start=AsyncMock(),
+    )
+
+    def offline():
+        receiver = create()
+        receiver.checkin_or_register = transport.checkin_or_register
+        receiver.start = transport.start
+        receiver.is_started = lambda: True
+        receiver.run_state = SimpleNamespace(name="STARTED")
+        return receiver
+
+    listener._create_receiver = offline
+    return transport
 
 
 @pytest.fixture
 def owner():
     auth = SimpleNamespace(
-        _session=object(),
+        session=object(),
         get_device_model=lambda: "offline-model",
         async_query=AsyncMock(return_value=SimpleNamespace(status_code=204)),
     )
@@ -64,9 +89,9 @@ def owner():
         config=RingEventListenerConfig.default_config(),
         current=lambda: client.ring is ring,
     )
-    sdk._receiver.checkin_or_register = AsyncMock(return_value="offline-fixture")
-    sdk._receiver.start = AsyncMock()
-    return SimpleNamespace(sdk=sdk, ring=ring, client=client, query=auth.async_query)
+    return SimpleNamespace(
+        sdk=sdk, ring=ring, client=client, query=auth.async_query, transport=offline_receiver(sdk)
+    )
 
 
 async def test_registration_matches_pinned_sdk_without_logging_failure_bodies(owner, caplog):
@@ -87,7 +112,7 @@ async def test_registration_matches_pinned_sdk_without_logging_failure_bodies(ow
     ("responses", "expected", "refreshes"),
     [
         ([401, 204], "registered", 1),
-        ([401, 401], "account-required", 2),
+        ([401, 401], "account-required", 1),
         ([401, 403], "account-required", 1),
         ([403], "account-required", 0),
     ],
@@ -114,8 +139,7 @@ async def test_sdk_registration_recovery_uses_one_receiver(
 
     def create(*args, **kwargs):
         receiver = factory(*args, **kwargs)
-        receiver._receiver.checkin_or_register = AsyncMock(return_value="offline-fixture")
-        receiver._receiver.start = AsyncMock()
+        receiver.transport = offline_receiver(receiver)
         receivers.append(receiver)
         return receiver
 
@@ -129,7 +153,7 @@ async def test_sdk_registration_recovery_uses_one_receiver(
     assert calls == ["PATCH"] * len(responses)
     assert len(persisted) == refreshes
     assert len(receivers) == 1 and not receivers[0].current()
-    assert receivers[0]._receiver.start.await_count == int(expected == "registered")
+    assert receivers[0].transport.start.await_count == int(expected == "registered")
     assert receivers[0].session_refresh_task is None
     assert report["reconnects"] == 0
     if expected == "registered":
@@ -149,27 +173,31 @@ async def test_shutdown_after_refresh_prevents_registration_retry(owner):
     owner.query.side_effect = retired
     assert not await owner.sdk.start()
     owner.query.assert_awaited_once()
-    owner.sdk._receiver.start.assert_not_awaited()
+    owner.transport.start.assert_not_awaited()
     assert not owner.sdk.health.halted
 
 
 async def test_periodic_registration_can_recover_after_completed_refresh(owner, clock):
     clock.pause_after = 1
-    owner.ring.auth._halo_refresh_generation = 0
+    calls, persisted = [], []
 
-    async def register(*args, **kwargs):
-        if owner.query.await_count == 2:
-            owner.ring.auth._halo_refresh_generation += 1
-            return SimpleNamespace(status_code=401)
-        return SimpleNamespace(status_code=204)
+    class Session:
+        async def request(self, method, url, **kwargs):
+            calls.append(method)
+            if str(url) == OAuth.ENDPOINT:
+                return TokenResponse()
+            response = Response(status=401 if len(calls) == 2 else 204)
+            response.read = AsyncMock(return_value=b"")
+            return response
 
-    owner.query.side_effect = register
+    owner.ring.auth = real_auth(Session(), persisted)
     assert await owner.sdk.start()
     try:
         await asyncio.wait_for(clock.paused.wait(), timeout=1)
         assert owner.sdk.health.snapshot()["renewals"] == 1
-        assert owner.query.await_count == 3
-        owner.sdk._receiver.start.assert_awaited_once()
+        assert calls == ["PATCH", "PATCH", "POST", "PATCH"]
+        assert len(persisted) == 1
+        owner.transport.start.assert_awaited_once()
     finally:
         await owner.sdk.stop()
 
@@ -274,7 +302,6 @@ async def test_failed_renewal_exhausts_once_without_replacing_the_receiver(
     owner.ring.async_create_session.side_effect = TimeoutError()
     sdk = owner.sdk
     sdk.health = listener._health
-    sdk._receiver.health = listener._health
     monkeypatch.setattr(push, "create_ring_event_listener", lambda *args, **kwargs: sdk)
 
     async def tick(_delay):
@@ -288,7 +315,7 @@ async def test_failed_renewal_exhausts_once_without_replacing_the_receiver(
     assert owner.query.await_count == 1
     assert owner.ring.async_create_session.await_count == 3
     assert sdk.session_refresh_task is None
-    assert sdk._receiver.checkin_or_register.await_count == 1
+    assert owner.transport.checkin_or_register.await_count == 1
     report = listener.diagnostics()
     assert report["retry_exhausted"]
     assert report["transport"] == "offline"
@@ -336,7 +363,7 @@ async def test_unclassified_authentication_error_retries_renewal_on_owned_receiv
         report = owner.sdk.health.snapshot()
         assert report["renewals"] == report["renewal_failures"] == 1
         assert not report["retry_exhausted"]
-        assert owner.sdk._receiver.start.await_count == 1
+        assert owner.transport.start.await_count == 1
     finally:
         await owner.sdk.stop()
 
@@ -370,9 +397,7 @@ async def test_login_outage_during_push_resumes_with_one_receiver(
     def create(*args, **kwargs):
         assert all(not item.current() and item.session_refresh_task is None for item in receivers)
         receiver = factory(*args, **kwargs)
-        receiver._receiver.checkin_or_register = AsyncMock(return_value="offline-fixture")
-        receiver._receiver.start = AsyncMock()
-        receiver._receiver.run_state = SimpleNamespace(name="STARTED")
+        receiver.transport = offline_receiver(receiver)
         receivers.append(receiver)
         return receiver
 
@@ -389,7 +414,7 @@ async def test_login_outage_during_push_resumes_with_one_receiver(
 
     if renewal:
         sdk = owner.sdk
-        sdk.started = True
+        sdk.session_refresh_task = asyncio.create_task(asyncio.Event().wait())
         sdk.fcm_token = "offline-fixture"
         try:
             assert await sdk._renew_registration()
@@ -403,7 +428,7 @@ async def test_login_outage_during_push_resumes_with_one_receiver(
         monkeypatch.setattr(listener, "_sleep_until_stopped", tick)
         await asyncio.wait_for(listener._run(), 1)
         assert len(receivers) == 2
-        assert sum(item._receiver.start.await_count for item in receivers) == 1
+        assert sum(item.transport.start.await_count for item in receivers) == 1
         assert seen == ["motion", "doorbell"]
         assert 0.8 <= clock.now - started_at <= 1.21
     assert calls == ["POST", "POST", "PATCH"] and len(persisted) == 1

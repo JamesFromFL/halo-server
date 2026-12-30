@@ -20,15 +20,8 @@ from halo_server.homekit.models import (
 from halo_server.media.consumers import BufferedMediaConsumer
 from halo_server.media.formats import MAX_NATIVE_CAMERAS, SnapshotSource
 from halo_server.media.leases import LeasePurpose
-from halo_server.media.ring_speaker import (
-    VALIDATED_INTERCOM_VIDEO_KINDS,
-    supports_ring_camera_intercom,
-)
-from halo_server.ring.devices import (
-    INFERRED_KIND_CAPABILITY_FALLBACKS,
-    summarize_device,
-    supports_ring_camera_snapshot,
-)
+from halo_server.media.ring_speaker import supports_ring_camera_intercom
+from halo_server.ring.devices import summarize_device, supports_ring_camera_snapshot
 from halo_server.ring.inventory import unique_device
 
 if TYPE_CHECKING:
@@ -447,20 +440,10 @@ def _capabilities(device) -> CameraCapabilities:
 
     sdk = {name: sdk_capability(name) for name in ("video", "light", "siren", "battery")}
     sdk["doorbell"] = sdk_capability("ding")
-    try:
-        kind = getattr(device, "kind", None)
-        video_override = kind in VALIDATED_INTERCOM_VIDEO_KINDS
-        inferred = INFERRED_KIND_CAPABILITY_FALLBACKS.get(kind, frozenset())
-    except Exception:
-        video_override = False
-        inferred = frozenset()
     flags = sdk | {
-        "video": sdk["video"] or video_override,
-        "light": sdk["light"] or "light" in inferred,
-        "siren": sdk["siren"] or "siren" in inferred,
         "audio": False,  # Source audio format has not been measured here.
-        "snapshot": (sdk["video"] or video_override) and supports_ring_camera_snapshot(device),
-        "talkback": (sdk["video"] or video_override) and supports_ring_camera_intercom(device),
+        "snapshot": sdk["video"] and supports_ring_camera_snapshot(device),
+        "talkback": sdk["video"] and supports_ring_camera_intercom(device),
     }
     evidence = tuple(
         sorted(

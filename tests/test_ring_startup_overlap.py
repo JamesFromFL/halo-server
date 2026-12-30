@@ -1,7 +1,6 @@
 """Verify one Ring startup with synthetic signaling and local sockets only."""
 
 import asyncio
-import json
 import logging
 import threading
 import time
@@ -11,10 +10,8 @@ import pytest
 from aioice import ice
 from aiortc.sdp import SessionDescription
 from ring_doorbell import doorbot, webrtcstream
-from test_media_cleanup_recovery import LoopClient
+from test_media_cleanup_recovery import LoopClient, loopback_signaling
 from test_ring_media import install_media_fakes
-from websockets.asyncio.client import connect
-from websockets.asyncio.server import serve
 
 from halo_server.media import ring_media
 from halo_server.media.leases import LeasePurpose
@@ -28,6 +25,7 @@ class FixtureRing:
     def __init__(self, step):
         self.step = step
         self.requests = 0
+        self.auth = SimpleNamespace(session=SimpleNamespace())
 
     async def async_query(self, endpoint, **kwargs):
         assert endpoint == webrtcstream.RTC_STREAMING_TICKET_ENDPOINT
@@ -39,7 +37,7 @@ class FixtureRing:
 
 class Socket:
     def __init__(self, send):
-        self.send = send
+        self.send_json = send
         self.closed = asyncio.Event()
         self.reader = None
 
@@ -83,9 +81,9 @@ async def test_offer_gathers_addresses_during_one_loopback_connection(monkeypatc
             related_port=local.port,
         ), None
 
-    async def server(connection):
+    async def server(connection, _transport):
         async for raw in connection:
-            messages.append(json.loads(raw))
+            messages.append(raw.json())
             finish["offer"] = time.monotonic()
             stop.set()
             offered.set()
@@ -95,25 +93,25 @@ async def test_offer_gathers_addresses_during_one_loopback_connection(monkeypatc
     monkeypatch.setattr(ice, "get_host_addresses", lambda **kwargs: ["127.0.0.1"])
     monkeypatch.setattr(ice, "server_reflexive_candidate", local_stun)
     monkeypatch.setattr(device, "get_ice_servers", lambda: ["stun:127.0.0.1:3478"])
-    async with serve(server, "127.0.0.1", 0) as listener:
-        port = listener.sockets[0].getsockname()[1]
+    async with loopback_signaling(server) as (http, url):
 
         async def local_connect(uri, **kwargs):
             assert uri.endswith("fixture")
-            assert kwargs["user_agent_header"] == "android:com.ringapp"
-            assert kwargs["ssl"].check_hostname
+            assert kwargs["headers"]["User-Agent"] == "android:com.ringapp"
+            assert kwargs["ssl"] is True
+            assert kwargs["heartbeat"] == 20
             await step("websocket")
-            socket = await connect(f"ws://127.0.0.1:{port}", proxy=None)
-            sockets.append(socket)
+            socket = await http.ws_connect(url)
+            sockets.append((socket, socket._conn.transport))
             return socket
 
-        monkeypatch.setattr(webrtcstream, "connect", local_connect)
+        ring.auth.session.ws_connect = local_connect
         receiver = ring_media.RingStreamReceiver(device, None, on_receiver_stats=lambda *_: None)
         assert not ring.requests and not sockets and not device._webrtc_streams
         await asyncio.wait_for(receiver.receive(stop), 3)
         assert offered.is_set()
         assert len(messages) == len(sockets) == ring.requests == 1
-        assert not device._webrtc_streams and sockets[0].transport.is_closing()
+        assert not device._webrtc_streams and sockets[0][0].closed and sockets[0][1].is_closing()
         assert len(transports) == 2 and all(t.is_closing() for t in transports)
     (message,) = messages
     assert message["method"] == "live_view" and message["dialog_id"]
@@ -142,8 +140,6 @@ async def test_interrupted_start_releases_every_owner(monkeypatch, phase, fault)
     peer = install_media_fakes(monkeypatch)
     entered, release = asyncio.Event(), asyncio.Event()
     sockets, tasks, results, sent = [], [], [], []
-    thread_release = threading.Event()
-    loop = asyncio.get_running_loop()
 
     async def step(name):
         if name != phase:
@@ -152,14 +148,6 @@ async def test_interrupted_start_releases_every_owner(monkeypatch, phase, fault)
         if fault == "fail":
             raise OSError("synthetic startup fault")
         await release.wait()
-
-    def context():
-        if phase == "tls":
-            loop.call_soon_threadsafe(entered.set)
-            if fault == "fail":
-                raise OSError("synthetic startup fault")
-            assert thread_release.wait(2)
-        return object()
 
     async def create():
         await step("offer")
@@ -170,11 +158,13 @@ async def test_interrupted_start_releases_every_owner(monkeypatch, phase, fault)
         peer.localDescription = SimpleNamespace(sdp="complete")
 
     async def local_connect(*args, **kwargs):
+        assert kwargs["ssl"] is True
+        await step("tls")
         await step("websocket")
 
         async def send(raw):
             await step("send")
-            sent.append(json.loads(raw))
+            sent.append(raw)
 
         sockets.append(Socket(send))
         return sockets[-1]
@@ -190,9 +180,8 @@ async def test_interrupted_start_releases_every_owner(monkeypatch, phase, fault)
 
     peer.createOffer = create
     peer.setLocalDescription = gather
-    monkeypatch.setattr(webrtcstream, "ssl", SimpleNamespace(create_default_context=context))
-    monkeypatch.setattr(webrtcstream, "connect", local_connect)
     ring = FixtureRing(step)
+    ring.auth.session.ws_connect = local_connect
     device = doorbot.RingDoorBell(ring, 1)
     client, budget = LoopClient(), SourceBudget(attempts=1, camera_starts_per_minute=1)
     session = CameraMediaSession(
@@ -214,8 +203,6 @@ async def test_interrupted_start_releases_every_owner(monkeypatch, phase, fault)
         if fault == "close":
             # Release the lease without cancelling its worker proxy.
             retire = session.fence()
-        if phase == "tls":
-            thread_release.set()
         await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(client.submissions[0])), 0.75)
         await asyncio.to_thread(session.release, lease.id)
         assert len(results) == len(tasks) == len(client.submissions) == 1
@@ -231,7 +218,6 @@ async def test_interrupted_start_releases_every_owner(monkeypatch, phase, fault)
         assert all(s.closed.is_set() and (not s.reader or s.reader.done()) for s in sockets)
         assert not (asyncio.all_tasks() - baseline)
     finally:
-        thread_release.set()
         release.set()
         await asyncio.to_thread(session.finish_fence, retire)
         await asyncio.to_thread(session.stop_all)
@@ -257,8 +243,8 @@ async def test_recheck_source_authority_after_socket_opens(monkeypatch):
         allowed = False
         return socket
 
-    monkeypatch.setattr(webrtcstream, "connect", local_connect)
     ring = FixtureRing(step)
+    ring.auth.session.ws_connect = local_connect
     device = doorbot.RingDoorBell(ring, 1)
     receiver = ring_media.RingStreamReceiver(device, None, on_source_open=lambda: allowed)
     await asyncio.wait_for(receiver.receive(stop), 1)
@@ -295,7 +281,10 @@ async def test_failed_ticket_cancels_both_live_ice_transports(monkeypatch):
     assert all(task.cancelled() for task in workers)
 
 
-async def test_sdk_reader_activates_and_reasserts_options_after_split_offer(monkeypatch):
+@pytest.mark.parametrize("split", [False, True], ids=["sdk", "halo"])
+async def test_sdk_reader_activates_and_reasserts_options_after_split_offer(monkeypatch, split):
+    activated = asyncio.Event()
+    arrivals = {}
     stop, methods = threading.Event(), []
     peer = install_media_fakes(monkeypatch)
 
@@ -306,36 +295,65 @@ async def test_sdk_reader_activates_and_reasserts_options_after_split_offer(monk
     async def step(_name):
         pass
 
-    async def server(connection):
+    async def server(connection, _transport):
         async for raw in connection:
-            method = json.loads(raw)["method"]
+            method = raw.json()["method"]
             methods.append(method)
+            arrivals[method] = time.monotonic()
             if method == "live_view":
-                await connection.send(
-                    json.dumps({"method": "session_created", "body": {"session_id": "fixture"}})
+                assert raw.json()["body"]["stream_options"] == {
+                    "audio_enabled": True,
+                    "video_enabled": True,
+                }
+                await connection.send_json(
+                    {"method": "session_created", "body": {"session_id": "fixture"}}
                 )
-                await connection.send(json.dumps({"method": "sdp", "body": {"sdp": "answer"}}))
+                await connection.send_json({"method": "sdp", "body": {"sdp": "answer"}})
+            elif method == "activate_session":
+                activated.set()
             elif method == "stream_options":
                 stop.set()
 
     peer.setRemoteDescription = answer
     ring = FixtureRing(step)
     device = doorbot.RingDoorBell(ring, 1)
-    async with serve(server, "127.0.0.1", 0) as listener:
-        port = listener.sockets[0].getsockname()[1]
+    async with loopback_signaling(server) as (http, url):
 
         async def local_connect(*args, **kwargs):
-            return await connect(f"ws://127.0.0.1:{port}", proxy=None)
+            return await http.ws_connect(url)
 
-        monkeypatch.setattr(webrtcstream, "connect", local_connect)
-        receiver = ring_media.RingStreamReceiver(device, None)
-        await asyncio.wait_for(receiver.receive(stop), 2)
-    assert methods == ["live_view", "activate_session", "stream_options"]
-    assert peer.answer_started.is_set() and ring.requests == 1
-    assert peer.closed and not device._webrtc_streams
+        ring.auth.session.ws_connect = local_connect
+        if split:
+            receiver = ring_media.RingStreamReceiver(device, None)
+            await asyncio.wait_for(receiver.receive(stop), 2)
+            assert peer.answer_started.is_set() and peer.closed
+        else:
+            await device.generate_async_webrtc_stream("offer", "attempt", lambda _msg: None)
+            await asyncio.wait_for(activated.wait(), 1)
+            await device.close_webrtc_stream("attempt")
+    assert methods == ["live_view", "activate_session"] + (["stream_options"] if split else [])
+    assert ring.requests == 1 and not device._webrtc_streams
+    activation = arrivals["activate_session"] - arrivals["live_view"]
+    options = (
+        arrivals.get("stream_options", arrivals["activate_session"]) - arrivals["activate_session"]
+    )
+    print(f"split={split} activation_ms={activation * 1000:.1f} options_ms={options * 1000:.1f}")
 
 
-def test_startup_checks_pinned_offer_contract(monkeypatch):
-    monkeypatch.setattr(webrtcstream.RingWebRtcStream, "reader", None)
+@pytest.mark.parametrize("attribute", ["reader", "_connect"])
+def test_startup_checks_pinned_offer_contract(monkeypatch, attribute):
+    monkeypatch.setattr(webrtcstream.RingWebRtcStream, attribute, None)
     with pytest.raises(ring_media.MediaCompatibilityError, match="offer contract changed"):
         ring_media.validate_media_compatibility()
+
+
+async def test_sdk_natural_close_cannot_forget_a_replacement():
+    device = doorbot.RingDoorBell(FixtureRing(None), 1)
+    old = ring_media.webrtc.register_stream(device, "attempt", None)
+    replacement = webrtcstream.RingWebRtcStream(None, 1)
+    device._webrtc_streams["attempt"] = replacement
+    await old.handle_close_message(
+        {"body": {"reason": {"code": "stream_timeout", "text": "ended"}}}
+    )
+    assert device._webrtc_streams["attempt"] is replacement and replacement.is_alive
+    await device.close_webrtc_stream("attempt")

@@ -72,6 +72,12 @@ class Response:
     async def read(self):
         pytest.fail("Alarm must never call SDK eager response.read")
 
+    def raise_for_status(self):
+        if self.status >= 400:
+            raise aiohttp.ClientResponseError(
+                SimpleNamespace(real_url="offline"), (), status=self.status
+            )
+
     def close(self):
         self.closed = True
 
@@ -104,7 +110,7 @@ def fake_auth(*responses, request=None):
         user_agent="fixture-user-agent",
         get_hardware_id=lambda: "fixture-hardware",
         _oauth_client=Client(),
-        _session=SimpleNamespace(request=send),
+        session=SimpleNamespace(request=send),
         _halo_refresh_serialized=True,
         _halo_auth_request_scope=scope,
         async_refresh_tokens=AsyncMock(return_value={}),
@@ -281,7 +287,7 @@ async def test_version_and_token_preparation_cannot_widen_contract(monkeypatch):
     monkeypatch.setattr(rest, "version", lambda _name: "0.9.15")
     with pytest.raises(AlarmRestError, match="unsupported-auth-contract"):
         await gateway.request_json(LOCATIONS_ENDPOINT)
-    monkeypatch.setattr(rest, "version", lambda _name: "0.9.14")
+    monkeypatch.setattr(rest, "version", lambda _name: "0.11.2")
     auth._oauth_client.add_token = lambda _url, **kwargs: (
         "https://evil.invalid",
         kwargs["headers"],
@@ -346,16 +352,10 @@ async def test_real_sdk_staggered_old_401_reuses_shared_refresh_generation(refre
             if url == DEVICES_ENDPOINT and header == "Bearer access-a":
                 entered.set()
                 await release.wait()
-            if header == "Bearer access-a":
-                response = Response(status=401)
-                if url.endswith("/sdk-fixture"):
-
-                    async def sdk_read():
-                        return b"{}"
-
-                    response.read = sdk_read
-                return response
-            return Response()
+            response = Response(status=401 if header == "Bearer access-a" else 200)
+            if url.endswith("/sdk-fixture"):
+                response.read = AsyncMock(return_value=b"{}")
+            return response
 
     session = Session()
     auth = real_auth(session, persisted)
@@ -374,7 +374,7 @@ async def test_real_sdk_staggered_old_401_reuses_shared_refresh_generation(refre
                 ),
                 raise_for_status=False,
             )
-            assert result.status_code == 401
+            assert result.status_code == 200
         assert session.refreshes == len(persisted) == 1
         release.set()
         assert await late == {}

@@ -1504,7 +1504,7 @@ async def test_plugin_camera_controls_use_sdk_methods_and_bounded_siren_duration
 
 
 @pytest.mark.asyncio
-async def test_mini_v3_exact_kind_override_dispatches_sdk_siren_setter(tmp_path):
+async def test_mini_v3_requires_sdk_siren_evidence_before_dispatch(tmp_path):
     sessions = FakeSessions()
     device = FakeAccessoryDevice(capabilities=("video",))
     device.kind = "stickup_cam_mini_v3"
@@ -1514,9 +1514,12 @@ async def test_mini_v3_exact_kind_override_dispatches_sdk_siren_setter(tmp_path)
     service._media_client = client
     service._account_integrations_ready = True
 
+    with pytest.raises(PluginCameraOperationError) as raised:
+        await service._set_plugin_camera_control("42", "siren", True)
+    assert raised.value.code == "siren_unsupported"
+    assert device.siren_values == []
+    device.capabilities.add("siren")
     await service._set_plugin_camera_control("42", "siren", True)
-
-    assert device.has_capability("siren") is False
     assert device.siren_values == [30]
 
 

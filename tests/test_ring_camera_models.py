@@ -66,7 +66,7 @@ def test_unpublished_sdk_wrapper_also_observes_unknown_kind_once_and_avoids_raw_
 async def test_outdoor_cam_pro_projects_upstream_capabilities_without_sdk_errors(caplog):
     ring, _ = _real_sdk_ring([_camera_row(1, kind="cocoa_camera_v3")])
     (device,) = await publish(ring)
-    assert not device.has_capability("video")  # 0.9.14 has no entry for this kind.
+    assert device.has_capability("video") and device.has_capability("siren")
     summary = summarize_device(device)
     capabilities = _capabilities(device)
     assert summary.model == "Outdoor Cam Pro"
@@ -74,6 +74,6 @@ async def test_outdoor_cam_pro_projects_upstream_capabilities_without_sdk_errors
     assert has_ring_camera_capability(device, "motion_detection")
     assert has_ring_camera_capability(device, "video")
     assert capabilities.video and capabilities.snapshot and capabilities.talkback
-    assert capabilities.siren and "halo:siren" in capabilities.evidence
+    assert capabilities.siren and "sdk:siren" in capabilities.evidence
     assert not (capabilities.doorbell or capabilities.battery or capabilities.light)
     assert not caplog.records

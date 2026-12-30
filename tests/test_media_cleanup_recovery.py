@@ -3,21 +3,43 @@
 import asyncio
 import logging
 import time
+from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
 
 import pytest
-from ring_doorbell import doorbot, webrtcstream
+from aiohttp import ClientSession, web
+from ring_doorbell import doorbot
 from test_media_session import SPS_PPS_IDR, FakeClock
 from test_media_source_budget import LIVE, SubmittedClient, camera
 from test_ring_media import FakeDevice, install_media_fakes
-from websockets.asyncio.client import connect
-from websockets.asyncio.server import serve
 
 from halo_server.media import ring_media
 from halo_server.media.session import CameraMediaSession
 from halo_server.media.source_budget import SourceBudget, SourceBudgetExceeded
 from halo_server.media.supervisor import supervise_receiver
+
+
+@asynccontextmanager
+async def loopback_signaling(handler):
+    async def accept(request):
+        connection = web.WebSocketResponse()
+        await connection.prepare(request)
+        await handler(connection, request.transport)
+        return connection
+
+    app = web.Application()
+    app.router.add_get("/", accept)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"ws://127.0.0.1:{runner.addresses[0][1]}/"
+        async with ClientSession() as client:
+            yield client, url
+    finally:
+        await runner.cleanup()
 
 
 class LoopClient:
@@ -35,20 +57,21 @@ class LoopClient:
 async def test_real_sdk_lost_signaling_during_close_can_reopen_within_thirty_seconds(monkeypatch):
     """Drop all replies to a real websocket close, then restore service."""
     sockets = []
+    transports = []
     callbacks = {}
     offered = asyncio.Event()
     restored = asyncio.Event()
 
-    async def server(connection):
-        await connection.recv()
+    async def server(connection, transport):
+        await connection.receive_json()
         if not restored.is_set():
-            connection.transport.pause_reading()
+            transport.pause_reading()
             offered.set()
             await restored.wait()
-            connection.transport.resume_reading()
+            transport.resume_reading()
         else:
             offered.set()
-        await connection.wait_closed()
+        await connection.receive()
 
     class LocalRing:
         devices_data = {
@@ -58,11 +81,11 @@ async def test_real_sdk_lost_signaling_during_close_can_reopen_within_thirty_sec
         async def async_query(self, *_args, **_kwargs):
             return SimpleNamespace(json=lambda: {"ticket": "fixture"})
 
-    async with serve(server, "127.0.0.1", 0) as listener:
-        port = listener.sockets[0].getsockname()[1]
+    async with loopback_signaling(server) as (http, url):
 
         async def local_connect(*_args, **_kwargs):
-            connection = await connect(f"ws://127.0.0.1:{port}", close_timeout=10, proxy=None)
+            connection = await http.ws_connect(url)
+            transports.append(connection._conn.transport)
             sockets.append(connection)
             return connection
 
@@ -81,7 +104,7 @@ async def test_real_sdk_lost_signaling_during_close_can_reopen_within_thirty_sec
             callbacks[kind] = callback
 
         monkeypatch.setattr(ring_media, "install_encoded_frame_adapter", install)
-        monkeypatch.setattr(webrtcstream, "connect", local_connect)
+        LocalRing.auth = SimpleNamespace(session=SimpleNamespace(ws_connect=local_connect))
         device = doorbot.RingDoorBell(LocalRing(), 1)
         monkeypatch.setattr(device, "get_ice_servers", lambda: [])
         peer = install_media_fakes(monkeypatch)
@@ -104,7 +127,7 @@ async def test_real_sdk_lost_signaling_during_close_can_reopen_within_thirty_sec
                 "Unresponsive signaling close after %.6f s", time.monotonic() - close_start
             )
             assert peer.closed
-            assert sockets[0].transport.is_closing()
+            assert sockets[0].closed and transports[0].is_closing()
             assert session.receiver_retired
             offered.clear()
             start = time.monotonic()
@@ -220,7 +243,7 @@ async def test_transient_abort_error_retries_exact_socket_in_background(monkeypa
 
     async def generated(identity, _notify):
         socket = device._webrtc_streams[identity].websocket
-        socket.transport = Transport()
+        socket._conn = SimpleNamespace(transport=Transport())
         socket.close = stall
         stop.set()
 

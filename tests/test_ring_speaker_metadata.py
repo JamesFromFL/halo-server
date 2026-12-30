@@ -40,7 +40,7 @@ def metadata(monkeypatch, value):
 
 
 def test_metadata_is_read_once_across_repeated_seven_camera_inventory_checks(monkeypatch):
-    calls = metadata(monkeypatch, "0.9.14")
+    calls = metadata(monkeypatch, "0.11.2")
     cameras = [Camera() for _ in range(7)]
     for _ in range(100):
         for camera in cameras:
@@ -49,7 +49,7 @@ def test_metadata_is_read_once_across_repeated_seven_camera_inventory_checks(mon
 
 
 def test_cached_version_does_not_cache_device_capability_or_contract(monkeypatch):
-    calls = metadata(monkeypatch, "0.9.14")
+    calls = metadata(monkeypatch, "0.11.2")
     camera = Camera()
     assert ring_speaker.supports_ring_camera_intercom(camera)
     camera.video = False

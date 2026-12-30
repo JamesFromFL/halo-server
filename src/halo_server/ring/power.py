@@ -1,7 +1,7 @@
 """Positive mains-only hardware kinds shared by bounded Ring consumers."""
 
-# Reviewed against ring-doorbell 0.9.14 and the hardware sources recorded in
-# S12 power-config evidence. Shared battery/plug-in product kinds stay denied.
+# Reviewed against the SDK and the hardware sources in the S12 power review.
+# Shared battery/plug-in product kinds stay denied.
 MAINS_ONLY_KINDS = frozenset(
     {
         "hp_cam_v1",

@@ -355,17 +355,6 @@ def install_source_clock_observer(
     return observe
 
 
-def patch_ring_doorbell_webrtc_close() -> bool:
-    """Prevent ring-doorbell's reader task from awaiting itself on a Ring close."""
-    try:
-        version = importlib_metadata.version("ring-doorbell")
-    except importlib_metadata.PackageNotFoundError:
-        _log.debug("Could not apply ring-doorbell WebRTC close patch: package not installed")
-        return False
-
-    return webrtc.patch_close(version)
-
-
 class _EncodedFrameQueue(queue.Queue):
     """Observe validated encoded frames before optionally forwarding them to aiortc."""
 
@@ -732,15 +721,14 @@ def validate_media_compatibility() -> None:
         errors.append("ring-doorbell offer contract changed")
     if not webrtc.activation_supported(ring_version):
         errors.append("ring-doorbell activation contract changed")
-    if not webrtc.close_patched():
-        errors.append("ring-doorbell WebRTC close patch is missing")
+    if not webrtc.close_supported(ring_version):
+        errors.append("ring-doorbell WebRTC close contract changed")
 
     if errors:
         raise MediaCompatibilityError("; ".join(errors))
 
 
 patch_aiortc_h264()
-patch_ring_doorbell_webrtc_close()
 
 
 MIC_SAMPLE_RATE = 48000

@@ -17,6 +17,7 @@ from halo_server.paths import PathSecurityError, ServerPaths, open_private_direc
 from halo_server.release import NATIVE_PROBE
 from halo_server.release_execution import python_probe_command
 from halo_server.release_guard import inherited_guard_environment, inherited_guard_fds
+from halo_server.sdk_contracts import RING_VERSION
 
 if TYPE_CHECKING:
     from halo_server.homekit.bridge import AdapterResources
@@ -25,7 +26,7 @@ QUALIFIED = {
     "aiortc": "1.15.0",
     "av": "17.1.0",
     "pylibsrtp": "1.0.0",
-    "ring-doorbell": "0.9.14",
+    "ring-doorbell": RING_VERSION,
 }
 QUALIFIED_NODE = "v26.12.1"
 PROBE_OUTPUT_LIMIT = 4096

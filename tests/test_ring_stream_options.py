@@ -1,7 +1,6 @@
 """Actual pinned SDK activation with in-memory signaling and no network."""
 
 import asyncio
-import json
 import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -24,8 +23,7 @@ class Socket:
         self.closed = False
         self.fail = False
 
-    async def send(self, value):
-        message = json.loads(value)
+    async def send_json(self, message):
         if message["method"] == self.block_method:
             self.entered.set()
             try:
@@ -267,7 +265,7 @@ async def test_receiver_integrates_actual_sdk_reassertion_before_ready_and_joins
 @pytest.mark.asyncio
 async def test_expired_write_that_suppresses_cancellation_cannot_report_success():
     async with source() as (stream, socket, _device, _admission, owner):
-        original_send = socket.send
+        original_send = socket.send_json
 
         async def delayed_send(value):
             try:
@@ -275,7 +273,7 @@ async def test_expired_write_that_suppresses_cancellation_cannot_report_success(
             except asyncio.CancelledError:
                 await original_send(value)
 
-        socket.send = delayed_send
+        socket.send_json = delayed_send
         with pytest.raises(RingStreamOptionsError) as caught:
             await owner.enable(timeout=0.01)
         assert caught.value.code == "timeout"

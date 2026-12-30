@@ -163,6 +163,7 @@ async def test_push_repair_keeps_authorized_homekit_view_current(tmp_path, monke
     from unittest.mock import AsyncMock
 
     from test_native_service import select, service_fixture
+    from test_ring_push_renewal import offline_receiver
 
     service, client, sessions = service_fixture(tmp_path)
     boot, scope = await select(service, streaming=True)
@@ -184,7 +185,7 @@ async def test_push_repair_keeps_authorized_homekit_view_current(tmp_path, monke
         return SimpleNamespace(status_code=204)
 
     auth = SimpleNamespace(
-        _session=object(),
+        session=object(),
         _halo_refresh_generation=0,
         get_device_model=lambda: "offline-model",
         async_query=AsyncMock(side_effect=register),
@@ -199,9 +200,7 @@ async def test_push_repair_keeps_authorized_homekit_view_current(tmp_path, monke
 
     def create(*args, **kwargs):
         listener = factory(*args, **kwargs)
-        listener._receiver.checkin_or_register = AsyncMock(return_value="offline-fixture")
-        listener._receiver.start = AsyncMock()
-        listener._receiver.run_state = SimpleNamespace(name="STARTED")
+        offline_receiver(listener)
         if fault == "cleanup" and not receivers:
             stop = listener.stop
 

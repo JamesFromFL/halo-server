@@ -128,7 +128,7 @@ def test_device_summary_ignores_stray_battery_value_without_sdk_capability():
     assert summary.battery_percent is None
 
 
-def test_device_summary_uses_quiet_fallback_for_sdk_unknown_model():
+def test_device_summary_uses_upstream_model_even_for_previously_unknown_kind():
     model_accesses = []
 
     class NewCamera(FakeCamera):
@@ -137,13 +137,13 @@ def test_device_summary_uses_quiet_fallback_for_sdk_unknown_model():
         @property
         def model(self):
             model_accesses.append(True)
-            raise AssertionError("noisy SDK model accessor must not run")
+            return "Indoor Cam Plus"
 
     summary = summarize_device(NewCamera())
 
     assert summary.kind == "stickup_cam_mini_v3"
     assert summary.model == "Indoor Cam Plus"
-    assert model_accesses == []
+    assert model_accesses == [True]
 
 
 def test_unknown_future_kind_does_not_infer_controls_from_raw_status_fields():

@@ -1,7 +1,6 @@
 """Contract tests for Ring WebRTC speaker signaling."""
 
 import asyncio
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -13,8 +12,8 @@ class FakeSocket:
     def __init__(self):
         self.messages = []
 
-    async def send(self, message):
-        self.messages.append(json.loads(message))
+    async def send_json(self, message):
+        self.messages.append(message)
 
 
 def ready_stream():
@@ -71,7 +70,7 @@ def validated_version(monkeypatch):
     monkeypatch.setattr(
         ring_speaker.importlib_metadata,
         "version",
-        lambda _name: "0.9.14",
+        lambda _name: "0.11.2",
     )
     yield
     ring_speaker._ring_doorbell_version.cache_clear()
@@ -100,11 +99,12 @@ def test_intercom_support_requires_video_and_complete_validated_webrtc_contract(
     assert ring_speaker.supports_ring_camera_intercom(camera) is False
 
 
-def test_intercom_support_accepts_validated_kind_missing_from_sdk_video_allowlist():
+def test_intercom_support_requires_sdk_video_even_for_previously_overridden_kind():
     camera = CompatibleCamera()
     camera.kind = "stickup_cam_mini_v3"
     camera.has_capability = lambda _capability: False
-
+    assert not ring_speaker.supports_ring_camera_intercom(camera)
+    camera.has_capability = lambda capability: capability == "video"
     assert ring_speaker.supports_ring_camera_intercom(camera) is True
 
     camera.close_webrtc_stream = None

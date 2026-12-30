@@ -215,13 +215,17 @@ def test_inventory_conflicts_and_truncation_are_incomplete(tmp_path):
     assert not inventory.complete
 
 
-def test_halo_override_evidence_is_not_labelled_sdk(tmp_path):
+def test_known_kind_does_not_override_missing_sdk_evidence(tmp_path):
     camera = Camera(capabilities=())
     camera.kind = "stickup_cam_mini_v3"
     service, _, _ = service_fixture(tmp_path, cameras=[camera])
     caps = service._homekit_backend.inventory().cameras[0].capabilities
+    assert not (caps.video or caps.snapshot or caps.siren or caps.talkback)
+    assert not caps.evidence
+    camera.capabilities.update(("video", "siren"))
+    caps = service._homekit_backend.inventory().cameras[0].capabilities
     assert caps.video and caps.snapshot and caps.siren and caps.talkback
-    assert set(caps.evidence) == {"halo:video", "halo:snapshot", "halo:siren", "halo:talkback"}
+    assert set(caps.evidence) == {"sdk:video", "halo:snapshot", "sdk:siren", "halo:talkback"}
 
 
 @pytest.mark.parametrize("mode", [ServerMode.COMPATIBILITY, ServerMode.RING_ONLY])

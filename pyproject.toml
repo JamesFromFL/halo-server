@@ -33,7 +33,7 @@ dependencies = [
     "numpy>=1.26,<2.6",
     "pyopenssl>=26.4.0,<27",
     "pylibsrtp==1.0.0",
-    "ring-doorbell==0.9.14",
+    "ring-doorbell==0.11.2",
     "textual>=8.2.8,<9",
 ]
 

@@ -1,4 +1,4 @@
-"""Ring 0.9.14 device inventory adapter.
+"""Validate discovery before the Ring SDK reconciles its wrappers.
 
 Validate raw families before the SDK collapses them, preserve surviving wrappers
 and publish the new collection and its unique API-ID index in a single handoff.
@@ -95,7 +95,7 @@ def _index_device_inventory(rows: object, previous: dict) -> dict:
 async def update_inventory(ring, *, check_current, clock) -> float:
     """Stage only the device GET. Push and group discovery have separate owners.
 
-    SDK 0.9.14 indexes before validation and never rebuilds RingDevices.
+    The SDK indexes before checking for duplicates or replacement evidence.
     Its aggregate updater also waits on unrelated dings and group queries.
     """
     from importlib.metadata import version
@@ -110,7 +110,7 @@ async def update_inventory(ring, *, check_current, clock) -> float:
         await ring.async_update_data()
         return clock()
     if version("ring-doorbell") != RING_VERSION:
-        raise RuntimeError("Ring inventory adapter requires ring-doorbell 0.9.14")
+        raise RuntimeError(f"Ring inventory adapter requires ring-doorbell {RING_VERSION}")
     previous_session = ring.session
     previous_refresh = ring.session_refresh_time
     staged = copy.copy(ring)
@@ -118,7 +118,7 @@ async def update_inventory(ring, *, check_current, clock) -> float:
     if staged.session is None:
         await staged.async_create_session()
         check_current()
-    response = await staged._async_query(DEVICES_ENDPOINT)
+    response = await staged.async_query(DEVICES_ENDPOINT)
     received_at = clock()
     check_current()
     staged.devices_data = _index_device_inventory(response.json(), ring.devices_data)
@@ -131,25 +131,18 @@ async def update_inventory(ring, *, check_current, clock) -> float:
         if device.family in _CAMERA_FAMILIES
     }
     previous = ring.devices()
-    old_rows = ring.devices_data
+    # Seed only truly unchanged wrappers. The SDK reconciles by API ID alone,
+    # which could otherwise transfer a session to replacement hardware. Let
+    # it construct new devices on the permanent owner and build its own index.
     for family in refreshed:
-        old_devices = {device.id: device for device in previous[family]}
-        for index, device in enumerate(refreshed[family]):
-            old = old_devices.get(device.id)
-            old_row = old_rows.get(family, {}).get(device.id)
-            row = staged.devices_data[family][device.id]
-            if old is not None and _same_device_identity(old_row, row):
-                refreshed[family][index] = old
-            else:
-                device._ring = ring
-    # SDK lookup and family lists must agree, including shared doorbells.
-    indexed = {}
-    for family in refreshed:
-        for device in refreshed[family]:
-            if device.id in indexed:
-                raise ValueError("Invalid or ambiguous Ring device inventory")
-            indexed[device.id] = device
-    refreshed._all_devices = indexed
+        old_rows = ring.devices_data.get(family, {})
+        rows = staged.devices_data.get(family, {})
+        refreshed[family][:] = [
+            device
+            for device in previous[family]
+            if device.id in rows and _same_device_identity(old_rows.get(device.id), rows[device.id])
+        ]
+    refreshed.update(ring, staged.devices_data)
     # No awaits after this point: publish only the fully successful refresh.
     check_current()
     ring.devices_data = staged.devices_data

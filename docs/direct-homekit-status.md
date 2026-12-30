@@ -9,7 +9,7 @@ the Apple protocols. Direct HomeKit works independently of the optional plugin
 and RTSP service. A fresh source checkout defaults to `homekit`. Existing saved
 modes take precedence.
 
-The source pins `ring-doorbell==0.9.14`, `aiortc==1.15.0`, `aioice==0.10.2`
+The source pins `ring-doorbell==0.11.2`, `aiortc==1.15.0`, `aioice==0.10.2`
 and `av==17.1.0`.
 Before changing HAP, run the [vendor upgrade gate](../homekit-adapter/vendor/README.md#reproduce-and-maintain)
 from the repository root on the qualified toolchain.

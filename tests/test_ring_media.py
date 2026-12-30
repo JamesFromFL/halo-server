@@ -1,7 +1,6 @@
 """Lifecycle tests for the headless Ring WebRTC receiver."""
 
 import asyncio
-import json
 import queue
 import threading
 from types import SimpleNamespace
@@ -94,8 +93,8 @@ class FakeDevice:
         device = self
 
         class Socket:
-            async def send(self, message):
-                device.messages.append(json.loads(message))
+            async def send_json(self, message):
+                device.messages.append(message)
 
             async def close(self):
                 pass
@@ -495,6 +494,7 @@ async def test_microphone_track_sends_queued_pcm_before_silence():
 
 @pytest.mark.asyncio
 async def test_ring_doorbell_natural_close_does_not_await_reader_task():
+    assert "_halo_reader_self_await_patch_applied" not in vars(RingWebRtcStream)
     stream = RingWebRtcStream(SimpleNamespace(), 1)
     callback_messages = []
     close_callbacks = 0
@@ -525,24 +525,20 @@ async def test_ring_doorbell_natural_close_does_not_await_reader_task():
     assert callback_messages[0].error_code == "stream_timeout"
 
 
-def test_ring_doorbell_close_patch_rejects_unvalidated_version(monkeypatch):
+def test_ring_doorbell_close_gate_rejects_unvalidated_version(monkeypatch):
     monkeypatch.setattr(ring_media.importlib_metadata, "version", lambda _name: "0.9.15")
 
-    assert ring_media.patch_ring_doorbell_webrtc_close() is False
+    with pytest.raises(ring_media.MediaCompatibilityError, match="WebRTC close contract changed"):
+        ring_media.validate_media_compatibility()
 
 
-def test_ring_doorbell_close_patch_rejects_changed_contract(monkeypatch):
+def test_ring_doorbell_close_gate_rejects_changed_contract(monkeypatch):
     async def changed_close(self, *, closed_by_self):
         self.is_alive = not closed_by_self
 
     monkeypatch.setattr(RingWebRtcStream, "_close", changed_close)
-    monkeypatch.delattr(
-        RingWebRtcStream,
-        "_halo_reader_self_await_patch_applied",
-        raising=False,
-    )
-
-    assert ring_media.patch_ring_doorbell_webrtc_close() is False
+    with pytest.raises(ring_media.MediaCompatibilityError, match="WebRTC close contract changed"):
+        ring_media.validate_media_compatibility()
 
 
 def test_media_compatibility_gate_accepts_installed_validated_contracts():
@@ -769,14 +765,14 @@ async def test_receiver_keeps_sdk_pings_until_last_bounded_consumer_retires(monk
     async def generated(session_id, _notify):
         stream = device._webrtc_streams[session_id]
         stream._last_keep_alive = now[0]
-        original_send = stream.websocket.send
+        original_send = stream.websocket.send_json
 
         async def send(message):
-            if json.loads(message)["method"] == "ping":
+            if message["method"] == "ping":
                 ping_times.append(now[0] - 100.0)
             await original_send(message)
 
-        stream.websocket.send = send
+        stream.websocket.send_json = send
 
         async def advance(seconds):
             now[0] += seconds
