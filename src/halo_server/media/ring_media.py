@@ -487,9 +487,16 @@ async def request_startup_keyframes(
     terminal: asyncio.Event,
     *,
     requester=None,
+    ready: Callable[[], bool] | None = None,
 ) -> None:
     """Startup and live recovery share one validated per-source PLI owner."""
-    if stop.is_set() or terminal.is_set():
+
+    def pending() -> bool:
+        # Recheck at send time too. A complete IDR can arrive while the PLI
+        # task is queued. This gate belongs to startup alone, never recovery.
+        return not stop.is_set() and not terminal.is_set() and (ready is None or not ready())
+
+    if not pending():
         return
     owned = requester is None
     if owned:
@@ -505,16 +512,11 @@ async def request_startup_keyframes(
     deadline = loop.time() + STARTUP_KEYFRAME_DEADLINE_SECONDS
     count = 0
     try:
-        while (
-            count < STARTUP_KEYFRAME_REQUESTS
-            and loop.time() < deadline
-            and not stop.is_set()
-            and not terminal.is_set()
-        ):
-            attempted = await requester.request(lambda: not stop.is_set() and not terminal.is_set())
+        while count < STARTUP_KEYFRAME_REQUESTS and loop.time() < deadline and pending():
+            attempted = await requester.request(pending)
             if attempted:
                 count += 1
-            if count < STARTUP_KEYFRAME_REQUESTS:
+            if count < STARTUP_KEYFRAME_REQUESTS and pending():
                 await asyncio.sleep(
                     STARTUP_KEYFRAME_INTERVAL_SECONDS
                     if attempted
@@ -1417,7 +1419,7 @@ class RingStreamReceiver:
         on_video,
         on_audio=None,
         *,
-        on_encoded_video: Callable[[bytes, int], None] | None = None,
+        on_encoded_video: Callable[[bytes, int], bool | None] | None = None,
         on_encoded_audio: Callable[[bytes, int], None] | None = None,
         on_recording_audio=None,
         on_source_clock: Callable[[SourceClockObservation], None] | None = None,
@@ -1529,7 +1531,9 @@ class RingStreamReceiver:
             nal_types = h264_nal_types(payload)
             have_sps |= 7 in nal_types
             have_pps |= 8 in nal_types
-            have_keyframe |= have_sps and have_pps and 5 in nal_types
+            # The jitter buffer releases complete pictures. Parameter sets may
+            # have arrived separately, but the IDR itself must be admitted.
+            have_keyframe |= accepted is not False and have_sps and have_pps and 5 in nal_types
             if accepted is not False and have_keyframe and nal_types & {1, 5}:
                 video_progress()
             return accepted
@@ -2010,6 +2014,7 @@ class RingStreamReceiver:
                             stop,
                             terminal,
                             requester=keyframes,
+                            ready=lambda: have_keyframe,
                         ),
                         "startup keyframe requests",
                     )
