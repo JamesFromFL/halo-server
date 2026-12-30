@@ -77,12 +77,16 @@ class ThreeOutputs(CopyAudio):
         )
 
 
-async def replay_pair(video, audio, *, prefetch=False):
+async def replay_pair(
+    video, audio, *, prefetch=False, picture=None, adapter_factory=None, config=CONFIG, change=None
+):
     """Inputs are pairs of monotonic arrival and source time, both in seconds."""
     manager, controller, identity, prepared, video_peer, audio_peer = await prepared_audio(
         audio_factory=ThreeOutputs
     )
     session = manager._sessions[identity]
+    if adapter_factory is not None:
+        manager._adapter_factory = adapter_factory
     track = session.audio
     clock = asyncio.get_running_loop().time
     manager._clock = track._clock = clock
@@ -97,9 +101,8 @@ async def replay_pair(video, audio, *, prefetch=False):
             for i, (arrival, pts) in enumerate(rows):
                 receipt = 100 + arrival
                 if kind == MediaStreamKind.VIDEO:
-                    packet = EncodedPacket(
-                        i, kind, encoded_picture(), round(90000 * pts), receipt, frozenset({5}), 1
-                    )
+                    payload, nals = picture(i) if picture else (encoded_picture(), frozenset({5}))
+                    packet = EncodedPacket(i, kind, payload, round(90000 * pts), receipt, nals, 1)
                     release = receipt
                 else:
                     release = 100 + rows[max(i, 4)][0] if prefetch else receipt
@@ -133,10 +136,14 @@ async def replay_pair(video, audio, *, prefetch=False):
             controller.boot,
             controller.scope,
             identity,
-            replace(CONFIG, rtcp_interval=0.5),
+            replace(config, rtcp_interval=0.5),
             audio_config=replace(AUDIO, rtcp_interval=0.5),
         )
-        await asyncio.sleep(max(video[-1][0], audio[-1][0]) + 1.5)
+        if change is not None:
+            at, target = change
+            await asyncio.sleep(at)
+            await manager.reconfigure(controller.boot, controller.scope, identity, target)
+        await asyncio.sleep(100 + max(video[-1][0], audio[-1][0]) + 1.5 - clock())
         assert not session.retired, session.terminal
         assert session.timeline is track._timeline
         assert len(pictures.frames) == len(video)
@@ -148,10 +155,10 @@ async def replay_pair(video, audio, *, prefetch=False):
         await manager.close()
 
 
-def run_pair(monkeypatch, enabled, video, audio, *, prefetch=False):
+def run_pair(monkeypatch, enabled, video, audio, **options):
     monkeypatch.setenv("HALO_LIVE_SMOOTHING", "1" if enabled else "0")
     with asyncio.Runner(loop_factory=virtual_loop) as runner:
-        return runner.run(replay_pair(video, audio, prefetch=prefetch))
+        return runner.run(replay_pair(video, audio, **options))
 
 
 def offsets(pictures, sound):

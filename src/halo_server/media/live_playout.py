@@ -22,6 +22,7 @@ class LivePlayout:
         self._epoch = self._phase = self._video_floor = None
         self._previous = self._receipt = self._due = None
         self._last_peak = 0.0
+        self._catch_up_until = 0.0
         self._advanced = asyncio.Event()
         self._shown = None
         self._holds = OrderedDict()
@@ -36,6 +37,7 @@ class LivePlayout:
             self._video_floor = transit
             self._phase = None
             self.delay = self.target = 0.0
+            self._catch_up_until = 0.0
             self._holds.clear()
             return received
         if source == self._previous:
@@ -50,6 +52,12 @@ class LivePlayout:
         if received - self._receipt >= 0.100 and excess > 0.040:
             # Leave headroom for the next burst, not just the last sample.
             wanted = min(MAX_DELAY, excess + max(0.080, excess * 0.25))
+            if not self.delay:
+                # The first stall already cost us this transit time. Retain
+                # most of it so the next stall doesn't empty both queues.
+                # Allow a short catch-up for audio already sent ahead.
+                self.delay = min(MAX_DELAY, max(0.0, excess - 0.150))
+                self._catch_up_until = source + 0.200
             if wanted >= self.target:
                 self.target, self._last_peak = wanted, source
         if source - self._last_peak > 12:
@@ -60,7 +68,8 @@ class LivePlayout:
         self.delay += min(0.10 * pace, max(-0.025 * pace, self.target - self.delay))
         due = received
         if self.delay:
-            due = max(due, source + self._video_floor + self.delay, self._due + 0.80 * step)
+            spacing = step / 3 if source < self._catch_up_until else 0.80 * step
+            due = max(due, source + self._video_floor + self.delay, self._due + spacing)
             due = min(received + MAX_DELAY, due)
         self._previous, self._receipt, self._due = source, received, due
         return due
@@ -96,12 +105,18 @@ class LivePlayout:
             and presentation > self._shown + 0.030
             and now < min(receipt + MAX_DELAY, due + 0.200)
         ):
-            # During the ramp the end of a prefetched Opus packet can straddle
-            # a video pause. Give the next picture a chance to set the phase.
-            self._advanced.clear()
+            # Several backlogged pictures can precede this Opus packet.
+            # Follow their changing phase under one shared wait budget.
             try:
                 async with asyncio.timeout(min(receipt + MAX_DELAY, due + 0.200) - now):
-                    await self._advanced.wait()
+                    while (
+                        epoch == self._epoch
+                        and self._phase is not None
+                        and self.delay < self.target
+                        and presentation > self._shown + 0.030
+                    ):
+                        self._advanced.clear()
+                        await self._advanced.wait()
             except TimeoutError:
                 pass
             return self.audio(epoch, presentation, receipt)
