@@ -8,6 +8,7 @@ import {
   HapStatusError,
   Service,
 } from "@homebridge/hap-nodejs";
+import { HapPublication } from "./publication.js";
 import { DeviceAlarm } from "./device-alarm.js";
 import { DeviceKeypad } from "./device-keypad.js";
 import { DeviceLight } from "./device-light.js";
@@ -152,22 +153,19 @@ export interface DevicePublisher {
   unpublish(bridge: Bridge): Promise<void>;
 }
 export function deviceHapPublisher(store: PairingStore): DevicePublisher {
+  const publication = new HapPublication();
   return {
     async publish(bridge, identity) {
       store.initialize();
-      await bridge.publish(
-        {
-          username: identity.username,
-          pincode: store.pincode(identity.username),
-          category: Categories.BRIDGE,
-          port: 0,
-          addIdentifyingMaterial: false,
-        },
-        false,
+      await publication.publish(
+        bridge,
+        identity.username,
+        store.pincode(identity.username),
+        Categories.BRIDGE,
       );
     },
     async unpublish(bridge) {
-      await bridge.unpublish();
+      await publication.unpublish(bridge);
     },
   };
 }

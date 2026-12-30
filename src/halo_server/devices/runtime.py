@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import logging
 import os
 import socket
 import time
@@ -14,7 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from halo_server.adapter_recovery import restart_delay, retry_retirement
+from halo_server.adapter_recovery import (
+    finish_adapter_stderr,
+    read_adapter_stderr,
+    restart_delay,
+    retry_retirement,
+)
 from halo_server.devices.ipc import (
     MAX_CONTROL_BYTES,
     REPLIES,
@@ -30,6 +36,7 @@ from halo_server.media.manager import settle_owned
 from halo_server.operation_history import SeenIds
 from halo_server.release_guard import inherited_guard_environment, inherited_guard_fds
 
+LOGGER = logging.getLogger(__name__)
 MAX_PENDING_REQUESTS = 8
 REQUEST_SECONDS = 5.0
 HEARTBEAT_SECONDS = 5.0
@@ -125,6 +132,7 @@ class DeviceBridgeRuntime:
         self._first_ready: asyncio.Future | None = None
         self._reader_task: asyncio.Task | None = None
         self._heartbeat_task: asyncio.Task | None = None
+        self._stderr_task: asyncio.Task | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._pending: dict[str, _Pending] = {}
@@ -391,7 +399,7 @@ class DeviceBridgeRuntime:
                 env=env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
         )
         try:
@@ -400,6 +408,12 @@ class DeviceBridgeRuntime:
             except asyncio.CancelledError:
                 self._process = await settle_owned(spawn)
                 raise
+            finally:
+                if self._process is not None and self._process.stderr is not None:
+                    self._stderr_task = asyncio.create_task(
+                        read_adapter_stderr(self._process.stderr, LOGGER, "devices bridge"),
+                        name="device-hap-stderr",
+                    )
             if self._stopping.is_set():
                 raise DeviceBridgeRuntimeError("Device bridge startup was retired")
             reader, self._writer = await asyncio.open_connection(
@@ -675,6 +689,9 @@ class DeviceBridgeRuntime:
     async def _cleanup(self):
         self._handshake_complete = False
         await self._terminate()
+        if self._stderr_task is not None:
+            await finish_adapter_stderr(self._stderr_task)
+            self._stderr_task = None
         for task in (self._reader_task, self._heartbeat_task):
             if task is not None:
                 task.cancel()

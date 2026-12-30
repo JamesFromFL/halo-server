@@ -1,4 +1,5 @@
 import { AccessoryEventTypes, Categories } from "@homebridge/hap-nodejs";
+import { HapPublication } from "./publication.js";
 import { CameraAccessory, type AccessoryIdentity, type MotionState } from "./camera.js";
 import { ProtocolError, type AccountScope, type AccessoryPublicationStatus, type JsonObject, type MediaScope, type PairingIdentity, type PairingStatus, type PairingReveal, type PairingReset } from "./protocol.js";
 import { pairingSnapshot } from "./pairing.js";
@@ -17,15 +18,15 @@ export interface AccessoryPublisher {
 }
 /** Parent configuration only enables this after its native media worker preflight. */
 export function hapPublisher(store: PairingStore): AccessoryPublisher {
+  const publication = new HapPublication();
   return {
     mediaReady: true,
     async publish(camera) {
       store.initialize();
-      await camera.accessory.publish({username: camera.identity.username, pincode: store.pincode(camera.identity.username),
-        category: camera.identity.doorbell ? Categories.VIDEO_DOORBELL : Categories.IP_CAMERA,
-        port: 0, addIdentifyingMaterial: false}, false);
+      await publication.publish(camera.accessory, camera.identity.username, store.pincode(camera.identity.username),
+        camera.identity.doorbell ? Categories.VIDEO_DOORBELL : Categories.IP_CAMERA);
     },
-    async unpublish(camera) { await camera.accessory.unpublish(); },
+    async unpublish(camera) { await publication.unpublish(camera.accessory); },
   };
 }
 

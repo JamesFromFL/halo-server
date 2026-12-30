@@ -911,3 +911,23 @@ async def test_real_compiled_device_adapter_handshake_without_publication(tmp_pa
         assert await child.request("ping", {}) == {}
     finally:
         await child.stop()
+
+
+@pytest.mark.asyncio
+async def test_bridge_listener_fallback_logs_only_an_exact_warning_once(tmp_path, caplog):
+    entry = fake_child(
+        tmp_path,
+        hello=r"""
+        process.stderr.write('x'.repeat(100000) + 'Halo HAP: port-fallback\n');
+        process.stderr.write('Halo HAP: port-fallback secret\n');
+        process.stderr.write('Halo HAP: port-fallback\n'.repeat(2));
+        """,
+    )
+    child = runtime(tmp_path, entry=entry)
+    try:
+        await child.start()
+    finally:
+        await child.stop()
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("WARNING", "HomeKit devices bridge preferred port unavailable, using fallback")
+    ]

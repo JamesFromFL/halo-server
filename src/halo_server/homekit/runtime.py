@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from halo_server.adapter_recovery import restart_delay, retry_retirement
+from halo_server.adapter_recovery import (
+    finish_adapter_stderr,
+    read_adapter_stderr,
+    restart_delay,
+    retry_retirement,
+)
 from halo_server.homekit.controller import CONTROL_SECONDS, MAX_CONTROLS
 from halo_server.homekit.ipc import (
     KINDS,
@@ -55,7 +60,6 @@ _ADAPTER_FATAL_CODES = frozenset(
 _ADAPTER_FATAL_LINES = {
     f"Halo HAP adapter: {code}".encode("ascii"): code for code in _ADAPTER_FATAL_CODES
 }
-_MAX_STDERR_LINE_BYTES = 256
 _PROTOCOL_REASONS = {
     "too many HomeKit adapter requests": "child_capacity",
     "duplicate HomeKit adapter request": "duplicate_request",
@@ -609,32 +613,7 @@ class HomeKitRuntime:
         )
 
     async def _read_stderr(self, reader: asyncio.StreamReader) -> None:
-        line = bytearray()
-        dropping = False
-        reported: set[str] = set()
-        try:
-            while chunk := await reader.read(1024):
-                for byte in chunk:
-                    if byte == 10:
-                        if not dropping:
-                            code = _ADAPTER_FATAL_LINES.get(bytes(line))
-                            if code is not None and code not in reported:
-                                reported.add(code)
-                                LOGGER.error("HomeKit adapter fatal code=%s", code)
-                        line.clear()
-                        dropping = False
-                    elif not dropping:
-                        if len(line) >= _MAX_STDERR_LINE_BYTES:
-                            line.clear()
-                            dropping = True
-                        else:
-                            line.append(byte)
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            LOGGER.warning(
-                "HomeKit adapter diagnostic channel closed error_class=%s", _error_class(error)
-            )
+        await read_adapter_stderr(reader, LOGGER, "camera", _ADAPTER_FATAL_LINES)
 
     async def _read(self, reader: asyncio.StreamReader) -> None:
         kind = "frame"
@@ -1005,14 +984,7 @@ class HomeKitRuntime:
     async def _cleanup(self) -> None:
         await self._terminate()
         if self._stderr_task is not None:
-            # Drain the terminal fixed code before releasing this process owner.
-            # A descendant must not hold retirement open through an inherited pipe.
-            try:
-                await asyncio.wait_for(asyncio.shield(self._stderr_task), 1.0)
-            except TimeoutError:
-                self._stderr_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._stderr_task
+            await finish_adapter_stderr(self._stderr_task)
             self._stderr_task = None
         for task in (self._reader_task, self._heartbeat_task):
             if task is not None:

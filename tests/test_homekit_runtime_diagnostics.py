@@ -66,3 +66,15 @@ def test_unknown_protocol_text_is_never_logged_as_a_reason():
     assert _failure_reason(HomeKitProtocolError("too many HomeKit adapter requests")) == (
         "child_capacity"
     )
+
+
+@pytest.mark.asyncio
+async def test_camera_listener_fallback_logs_only_an_exact_warning_once(caplog):
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"Halo HAP: port-fallback secret\n")
+    reader.feed_data(b"Halo HAP: port-fallback\n" * 2)
+    reader.feed_eof()
+    await runtime()._read_stderr(reader)
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("WARNING", "HomeKit camera preferred port unavailable, using fallback")
+    ]

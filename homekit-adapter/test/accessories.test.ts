@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { Server } from "node:net";
 import { test } from "node:test";
 import {
   Accessory, AccessoryEventTypes, AccessoryInfo, Characteristic, DoorbellController, HAPStatus, Service, StreamRequestTypes,
-  decode as tlvDecode, decodeWithLists,
+  decode as tlvDecode, decodeWithLists, EventedHTTPServer, type PublishInfo,
 } from "@homebridge/hap-nodejs";
 import { IdentifierCache } from "@homebridge/hap-nodejs/dist/lib/model/IdentifierCache.js";
 import { AccessoryManager, hapPublisher, type AccessoryConfigurationPage, type AccessoryPublisher } from "../src/accessories.js";
@@ -254,7 +255,16 @@ test("failed status delivery closes software readiness rather than continuing wi
 
 test("configuration pages apply atomically and only the complete parent configuration enables publication", async context => {
   let publications = 0, initialized = 0;
-  context.mock.method(Accessory.prototype, "publish", async (_info: unknown, insecure?: boolean) => { assert.equal(insecure, false); publications++; });
+  context.mock.method(Accessory.prototype, "publish", async function(this: Accessory, info: PublishInfo, insecure?: boolean) {
+    assert.equal(insecure, false);
+    assert.ok(info.port && info.port >= 1024);
+    publications++;
+    // Supply the HAP bind event without opening the mocked listener.
+    const tcpServer = new Server();
+    const httpServer = Object.assign(new EventedHTTPServer(), {tcpServer});
+    Object.assign(this, {_server: {httpServer}});
+    queueMicrotask(() => tcpServer.emit("listening"));
+  });
   context.mock.method(Accessory.prototype, "unpublish", async () => {});
   const value = harness({publisher: hapPublisher({initialize: () => { initialized++; }, pincode: () => "192-83-746"} as unknown as PairingStore)});
   await value.manager.configure(page({total_pages: 2}));
