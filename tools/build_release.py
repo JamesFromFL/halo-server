@@ -24,6 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 from halo_server.release import (
     ENTRIES,
+    IMPORT_PROBE,
     READER_VERSION,
     canonical,
     host_qualification,
@@ -256,9 +257,7 @@ def install_python(wheel, wheelhouse, work):
             "-S",
             "-B",
             "-c",
-            "import sys;sys.path.insert(0,sys.argv[1]);"
-            "import av,pylibsrtp,numpy,aiortc,ring_doorbell,textual;"
-            'assert av.__version__=="17.1.0";',
+            IMPORT_PROBE,
             site,
         ],
         environment=clean_environment(),

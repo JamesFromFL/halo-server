@@ -3,10 +3,10 @@
 A managed release contains the Python application and its locked dependencies,
 the production JavaScript adapter and dependencies, and Node 26.12.1. Startup
 uses absolute verified paths. It does not run npm, pip, a compiler, or a download.
-The first qualified distribution is specific to its recorded Linux host ABI,
-Python interpreter, libc, and host shared-library hashes. It is not a portable
-Linux binary distribution. An OS update may require rebuilding and qualifying a
-new release.
+Each distribution requires its recorded Linux host ABI, Python interpreter
+path and compatible libraries. The [host checks](#before-changing-the-host)
+allow compatible in-place updates. A missing interpreter or changed Python
+ABI still requires a new build and host qualification.
 
 ## Trust and installation
 
@@ -71,8 +71,25 @@ makes verification fail.
 
 ## Upgrades, rollback, and removal
 
-Extract the new archive beside the old release. Then use the existing stable
-operator and the **current** selection revision:
+Extract the new archive beside the old release. **For the first upgrade from
+a strict host-hash launcher**, use the new verified distribution's installer
+or the new release's trusted source operator. The existing operator runs the
+old upgrade logic and leaves the old launcher in place. From the matching
+trusted checkout, with the recorded interpreter, run
+
+```sh
+/usr/bin/python3.14 -I -S -B tools/install_release.py \
+  --prefix '/absolute/halo prefix' --state-directory '/absolute/canonical/halo-state' \
+  activate --release-id NEW_RELEASE_ID --manifest-sha256 NEW_MANIFEST_SHA256 \
+  --expected-revision CURRENT_REVISION
+```
+
+Under the exclusive gate this operator verifies the exact known former launcher,
+then atomically exchanges its complete verifier directory using Linux
+`renameat2`. It preserves the entry scripts. It refuses unknown launcher bytes.
+
+For subsequent upgrades, use the installed operator and **current** selection
+revision.
 
 ```sh
 '/absolute/halo prefix/bin/halo-release' \
@@ -113,9 +130,20 @@ recovery choice. Check `minimum_reader`, `shared_host_files` and
 registries after owner reclamation. After advancement to 19, recovery also
 requires at least 19.
 
-Preflight measures the current host. An OS update can replace a shared
-interpreter or library and invalidate both installed releases. Rehearse the
-update on a disposable copy of the target OS first. Build the intended and
+Preflight measures the current host. Changed hashes of a safe host library or
+interpreter and a changed glibc version produce warnings on standard error.
+After verifying the entire release, Halo checks its installed dependencies,
+native audio and video codecs, and SRTP support in an isolated process. A
+failed probe blocks use of that release. This check also runs on managed
+startup and rollback when host files have changed.
+
+Older releases enforce the original host hashes a second time at startup.
+They can still be selected on their original host. After a host change,
+`legacy_host_file_mismatch` indicates that this older recovery choice would
+fail. Keep a second compatible build with the new verifier before updating
+the OS. A changed Python ABI, missing recorded host files or unsafe file
+ownership and permissions can still block startup. Rehearse the update on a
+disposable copy of the target OS first. Build the intended and
 recovery revisions there with the instructions below. Verify each launch and
 run preflight again with a disposable selection and state. Keep both sets of
 qualified artifacts until the transition succeeds. If the old launcher no
@@ -221,8 +249,8 @@ The archive normalizes ownership and timestamps; repeat builds from identical
 qualified inputs produce the same release ID, manifest, and archive bytes.
 Neither building nor staging changes the current selection or running service.
 
-Installed release verification checks a complete bounded manifest, exact host
-qualification, interpreter and external-library hashes, no-follow regular file
+Installed release verification checks a complete bounded manifest, host ABI,
+interpreter and external-library hashes, no-follow regular file
 ownership/modes, all file bytes, and a complete file census. Runtime worker
 admission uses the immutable startup-verified context and the inherited lifetime
 lock; it does not rehash the whole installation for every frame or request.

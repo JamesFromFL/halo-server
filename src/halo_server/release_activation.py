@@ -361,6 +361,7 @@ class ReleaseActivator:
         self.verify = verify or self._verify
         self.guard = guard or self._guard
         self.install = install or self._install
+        self.upgrade = self._upgrade if verify is None and install is None else None
         if type(prepare_unit) is not bool:
             raise ActivationError("Unit installation preference is invalid")
         self.prepare_unit = prepare_unit
@@ -382,6 +383,15 @@ class ReleaseActivator:
         from halo_server.release_launcher import install_launchers
 
         install_launchers(self.prefix, interpreter=verified.interpreter)
+
+    def _upgrade(self, verified):
+        from halo_server.release import ReleaseError
+        from halo_server.release_launcher import upgrade_launchers
+
+        try:
+            upgrade_launchers(self.prefix, interpreter=verified.interpreter)
+        except ReleaseError as error:
+            raise ActivationError(code=error.code) from error
 
     def _guard(self):
         from halo_server.release_guard import ReleaseGuard, ReleaseGuardError
@@ -549,6 +559,8 @@ class ReleaseActivator:
                 await owned_thread(mode_store.prepare, self.initial_mode)
                 if selected.active is None:
                     await owned_thread(self.install, verified)
+                elif self.upgrade is not None:
+                    await owned_thread(self.upgrade, verified)
                 before_select = getattr(self.service, "before_select", None)
                 if before_select is not None:
                     await before_select(verified)

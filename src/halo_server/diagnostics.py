@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from halo_server.media.manager import settle_owned
 from halo_server.paths import PathSecurityError, ServerPaths, open_private_directory
+from halo_server.release import NATIVE_PROBE
 from halo_server.release_execution import python_probe_command
 from halo_server.release_guard import inherited_guard_environment, inherited_guard_fds
 
@@ -29,18 +30,6 @@ QUALIFIED = {
 QUALIFIED_NODE = "v26.12.1"
 PROBE_OUTPUT_LIMIT = 4096
 PROBE_TIMEOUT = 8.0
-_NATIVE_PROBE = """
-import json, os, resource
-os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
-resource.setrlimit(resource.RLIMIT_AS, (768*1024*1024, 768*1024*1024))
-resource.setrlimit(resource.RLIMIT_CPU, (5,5))
-import av, pylibsrtp
-names = ('libx264','aac','libopus','mjpeg')
-codecs = {name: av.codec.Codec(name, 'w').is_encoder for name in names}
-assert all(codecs.values())
-assert pylibsrtp.Policy.SRTP_PROFILE_AES128_CM_SHA1_80
-print(json.dumps({'codecs': codecs}, separators=(',',':')))
-"""
 
 
 async def _probe(command: list[str]) -> bytes:
@@ -231,7 +220,7 @@ async def local_doctor(
             check("node-probe", "unverified", "unavailable")
         if supported:
             try:
-                body = json.loads(await _probe(python_probe_command(_NATIVE_PROBE)))
+                body = json.loads(await _probe(python_probe_command(NATIVE_PROBE)))
                 good = body == {
                     "codecs": dict.fromkeys(("libx264", "aac", "libopus", "mjpeg"), True)
                 }

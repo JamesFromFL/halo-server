@@ -1,17 +1,20 @@
 """Pure-stdlib installed release verification, before importing release code.
 
-This module is also copied into the stable launcher's libexec directory. It must
-not import Halo, a site package, or any code inside the selected release.
+This module is also copied into the stable launcher's libexec directory. It
+imports only the standard library. After full verification, a changed host
+requires an isolated subprocess to check the release's native dependencies.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
 import stat
+import subprocess
 import sys
 import sysconfig
 from dataclasses import dataclass
@@ -34,6 +37,38 @@ ENTRIES = {
 }
 ENVIRONMENT = ("HALO_RELEASE_ROOT", "HALO_RELEASE_MANIFEST_SHA256", "HALO_RELEASE_MINIMUM_READER")
 _CONTEXT = None
+
+# These release.py versions were copied into stable launcher directories.
+# Their packaged bootstraps verify the host a second time and reject drift.
+LEGACY_RUNTIME_DIGESTS = frozenset(
+    {
+        "64af574aec30a07a8ad927fee8f4e7a551f40d46565c85259ade11af15de469e",  # reader 14
+        "773b1b8652cdc1bf1473342801dede61e452a21b897cce132c564f2d5d8dd823",  # reader 15
+        "4609f7fc148d7aa713be62f67fbaaa291ad948daa5f79f32481ef997b6544f85",  # reader 16
+        "bee4b0ad832f773531f847616dcb8f6c8ac177c9708a369152eeb3f4823d3bf4",  # reader 17
+        "252207b0e9a6bc83a17ef45e82078404723d648ad220892ae5cdb74c0afd42a3",  # reader 19
+    }
+)
+
+# Shared with the offline builder and the local doctor's codec check.
+IMPORT_PROBE = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import av, pylibsrtp, numpy, aiortc, ring_doorbell, textual
+assert av.__version__ == "17.1.0"
+"""
+NATIVE_PROBE = """
+import json, os, resource
+os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+resource.setrlimit(resource.RLIMIT_AS, (768*1024*1024, 768*1024*1024))
+resource.setrlimit(resource.RLIMIT_CPU, (5,5))
+import av, pylibsrtp
+names = ('libx264','aac','libopus','mjpeg')
+codecs = {name: av.codec.Codec(name, 'w').is_encoder for name in names}
+assert all(codecs.values())
+assert pylibsrtp.Policy.SRTP_PROFILE_AES128_CM_SHA1_80
+print(json.dumps({'codecs': codecs}, separators=(',',':')))
+"""
 
 
 class ReleaseError(RuntimeError):
@@ -235,10 +270,61 @@ class VerifiedRelease:
         return self.root / ENTRIES["site_packages"]
 
 
+def _libc_changed(recorded):
+    current = host_qualification()
+    if recorded == current:
+        return False
+    # Keep machine, platform, Python ABI, cache tag and libc family strict.
+    # A patch to libc can change both its digest and reported version.
+    if isinstance(recorded, dict) and recorded | {"libc": current["libc"]} == current:
+        libc = recorded.get("libc")
+        if (
+            isinstance(libc, list)
+            and len(libc) == 2
+            and libc[0] == current["libc"][0] == "glibc"
+            and isinstance(libc[1], str)
+            and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", libc[1])
+        ):
+            return True
+    raise ReleaseError("host_mismatch")
+
+
+def _check_changed_host(release):
+    # No selected application entry point is called. Keep dependency imports
+    # isolated from both the verifier and the operator's Python environment.
+    if any(
+        item["path"] == ENTRIES["site_packages"] + "/halo_server/release.py"
+        and item["sha256"] in LEGACY_RUNTIME_DIGESTS
+        for item in release.payload["files"]
+    ):
+        raise ReleaseError("legacy_host_file_mismatch")
+    try:
+        subprocess.run(
+            [
+                str(release.interpreter),
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                IMPORT_PROBE + NATIVE_PROBE,
+                str(release.site_packages),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd="/",
+            env={"LANG": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
+            timeout=8,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ReleaseError("host_probe_failed") from error
+
+
 def verify_release(
     root: Path, expected_manifest_sha256: str, *, minimum_reader=0
 ) -> VerifiedRelease:
-    """Verify every byte and exact host qualification, never executing release code."""
+    """Verify all release bytes and host ABI before any isolated dependency probe."""
     try:
         return _verify_release(Path(root), expected_manifest_sha256, minimum_reader)
     except ReleaseError:
@@ -280,8 +366,7 @@ def _verify_release(root, expected, minimum_reader):
             raise ReleaseError("reader_too_old")
         if _number(payload["launcher_version"]) > LAUNCHER_VERSION:
             raise ReleaseError("launcher_too_old")
-        if payload["qualification"] != host_qualification():
-            raise ReleaseError("host_mismatch")
+        libc_changed = _libc_changed(payload["qualification"])
         if payload["entries"] != ENTRIES or not isinstance(payload["provenance"], dict):
             raise ReleaseError()
         files = payload["files"]
@@ -344,8 +429,8 @@ def _verify_release(root, expected, minimum_reader):
             raise ReleaseError()
         interpreter = payload["interpreter"]
         _keys(interpreter, {"path", "sha256"})
-        records = [interpreter, *external]
-        for record in records:
+        changed = []
+        for record in (interpreter, *external):
             _keys(record, {"path", "sha256"})
             path = Path(record["path"])
             parent = _open_directory(path.parent)
@@ -356,12 +441,20 @@ def _verify_release(root, expected, minimum_reader):
             finally:
                 os.close(parent)
             if digest != _hex(record["sha256"]):
-                raise ReleaseError("host_file_mismatch")
+                changed.append(path)
         if Path(os.path.realpath(sys.executable)) != Path(interpreter["path"]):
             raise ReleaseError("interpreter_mismatch")
-        return VerifiedRelease(
+        release = VerifiedRelease(
             root, identity, expected, payload["reader_version"], Path(interpreter["path"]), payload
         )
+        if libc_changed or changed:
+            log = logging.getLogger(__name__)
+            if libc_changed:
+                log.warning("Halo host libc version changed since packaging")
+            for path in changed:
+                log.warning("Halo host file changed since packaging: %s", path)
+            _check_changed_host(release)
+        return release
     finally:
         os.close(directory)
 

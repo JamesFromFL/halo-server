@@ -34,7 +34,33 @@ def writable_fixture_directories(tmp_path):
         children[:] = [name for name in children if not (path / name).is_symlink()]
 
 
-def make_release(prefix, *, reader=14, qualification=None, extra_files=None, external_files=()):
+def native_files():
+    return {
+        "python/site-packages/av.py": b"""
+__version__ = "17.1.0"
+class codec:
+    class Codec:
+        def __init__(self, name, mode):
+            assert name in ("mjpeg", "libopus", "aac", "libx264") and mode == "w"
+            self.is_encoder=True
+""",
+        "python/site-packages/pylibsrtp.py": b"class Policy: SRTP_PROFILE_AES128_CM_SHA1_80=1",
+        **{
+            f"python/site-packages/{name}.py": b"#fixture\n"
+            for name in ("numpy", "aiortc", "ring_doorbell", "textual")
+        },
+    }
+
+
+def make_release(
+    prefix,
+    *,
+    reader=14,
+    qualification=None,
+    extra_files=None,
+    external_files=(),
+    interpreter_sha256=None,
+):
     files = {
         "node/bin/node": b"not executed by verification",
         "adapter/dist/src/main.js": b"// adapter fixture",
@@ -53,7 +79,7 @@ def make_release(prefix, *, reader=14, qualification=None, extra_files=None, ext
         "qualification": qualification or host_qualification(),
         "interpreter": {
             "path": str(interpreter),
-            "sha256": hashlib.sha256(interpreter.read_bytes()).hexdigest(),
+            "sha256": interpreter_sha256 or hashlib.sha256(interpreter.read_bytes()).hexdigest(),
         },
         "external_files": [
             {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -240,9 +266,9 @@ def test_preflight_models_shared_host_update_and_rebuilt_recovery(tmp_path, caps
     external = tmp_path / "synthetic-host-library"
     external.write_bytes(b"first")
     external.chmod(0o600)
-    active = make_release(prefix, reader=18, external_files=(external,))
+    active = make_release(prefix, reader=18, external_files=(external,), extra_files=native_files())
     previous = make_release(
-        prefix, reader=18, external_files=(external,), extra_files={"old": b"a"}
+        prefix, reader=18, external_files=(external,), extra_files=native_files() | {"old": b"a"}
     )
     selection(prefix, *active, state, floor=18)
     _with_previous(prefix, previous)
@@ -250,10 +276,12 @@ def test_preflight_models_shared_host_update_and_rebuilt_recovery(tmp_path, caps
     assert str(external) in before["shared_host_files"]
     assert before["recovery"] == ["previous"]
     external.write_bytes(b"after")
-    candidate = make_release(prefix, reader=18, external_files=(external,))
-    changed = _preflight(prefix, state, capsys, candidate)
-    assert changed["active"]["code"] == changed["previous"]["code"] == "host_file_mismatch"
-    assert changed["candidate"]["compatible"] and changed["recovery"] == ["candidate"]
+    candidate = make_release(
+        prefix, reader=18, external_files=(external,), extra_files=native_files()
+    )
+    changed = _preflight(prefix, state, capsys, candidate, ready=True)
+    assert changed["active"]["compatible"] and changed["previous"]["compatible"]
+    assert changed["candidate"]["compatible"] and changed["recovery"] == ["previous", "candidate"]
     assert selected_reference(prefix) == active[0].name
 
 

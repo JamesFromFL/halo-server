@@ -174,7 +174,7 @@ async def _run(arguments, paths, *, factory=ReleaseActivator, service=None):
 
 
 def _preflight(arguments, paths):
-    """Check the host as it exists now. Never execute a staged release or change services."""
+    """Check verified dependencies without starting the application or changing services."""
     from halo_server.release import (
         ReleaseError,
         host_qualification,

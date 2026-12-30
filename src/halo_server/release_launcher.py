@@ -1,8 +1,8 @@
 """Install the small trusted launcher separately from replaceable release code.
 
-The activation owner must hold the canonical exclusive release gate. Existing
-launcher bytes are never silently replaced. This helper changes no selection,
-reader policy, Ring state, service or account.
+The activation owner must hold the canonical exclusive release gate. Only
+known, byte-verified previous launchers qualify for an atomic upgrade. This
+helper changes no selection, reader policy, Ring state, service or account.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import stat
 from pathlib import Path
 
 from halo_server.release import (
+    LEGACY_RUNTIME_DIGESTS,
     ReleaseError,
     _json,
     _open_directory,
@@ -165,13 +166,13 @@ def _install(directory, name, body, mode):
             os.unlink(temporary, dir_fd=directory)
 
 
-def install_launchers(prefix: Path, *, interpreter: Path) -> dict:
-    prefix = Path(os.path.abspath(prefix))
-    interpreter = Path(os.path.realpath(interpreter))
+def _launcher_files(prefix, interpreter, *, runtime=None):
     source = Path(__file__).parent
     script = prefix / "libexec/launcher.py"
     files = {
-        "halo_release_runtime.py": (source / "release.py").read_bytes(),
+        "halo_release_runtime.py": (source / "release.py").read_bytes()
+        if runtime is None
+        else runtime,
         "release_guard.py": (source / "release_guard.py").read_bytes(),
     }
     module_hashes = [
@@ -193,6 +194,13 @@ def install_launchers(prefix: Path, *, interpreter: Path) -> dict:
     files["launcher-manifest.json"] = canonical(
         {"version": 1, "interpreter": str(interpreter), "files": hashes}
     )
+    return files
+
+
+def install_launchers(prefix: Path, *, interpreter: Path) -> dict:
+    prefix = Path(os.path.abspath(prefix))
+    interpreter = Path(os.path.realpath(interpreter))
+    files = _launcher_files(prefix, interpreter)
     directory = _open_directory(prefix)
     descriptors = []
     try:
@@ -218,4 +226,86 @@ def install_launchers(prefix: Path, *, interpreter: Path) -> dict:
         for descriptor in descriptors:
             os.close(descriptor)
         os.close(directory)
-    return {"version": 1, "files": hashes, "interpreter": str(interpreter)}
+    return _json(files["launcher-manifest.json"])
+
+
+def _exchange_libexec(directory, staged):
+    """Swap complete verifier generations without a missing or mixed libexec."""
+    import ctypes
+
+    exchange = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if exchange is None:
+        raise ReleaseError("launcher_update_required")
+    rename_exchange = 2
+    if exchange(directory, os.fsencode(staged), directory, b"libexec", rename_exchange):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def upgrade_launchers(prefix: Path, *, interpreter: Path) -> None:
+    """Upgrade the strict host verifier once, leaving both entry scripts intact."""
+    prefix = Path(os.path.abspath(prefix))
+    interpreter = Path(os.path.realpath(interpreter))
+    directory = _open_directory(prefix)
+    try:
+        metadata = os.fstat(directory)
+        if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+            raise ReleaseError("unsafe_prefix")
+        current, _ = _read_relative(
+            directory, Path("libexec/halo_release_runtime.py"), limit=1024 * 1024, mode=0o444
+        )
+        replacement = _launcher_files(prefix, interpreter)
+        if current == replacement["halo_release_runtime.py"]:
+            verify_installed_launchers(prefix, interpreter=interpreter)
+            return
+        if hashlib.sha256(current).hexdigest() not in LEGACY_RUNTIME_DIGESTS:
+            raise ReleaseError("launcher_update_required")
+        expected = _launcher_files(prefix, interpreter, runtime=current)
+        for name, body in expected.items():
+            entry = name.startswith("bin/")
+            original, _ = _read_relative(
+                directory,
+                Path(name if entry else "libexec/" + name),
+                limit=len(body),
+                mode=0o555 if entry else 0o444,
+            )
+            if original != body:
+                raise ReleaseError("unsafe_launcher")
+        names = {name for name in expected if not name.startswith("bin/")}
+        if set(os.listdir(prefix / "libexec")) != names:
+            raise ReleaseError("unsafe_launcher")
+        staged = ".libexec-" + os.urandom(12).hex()
+        stage = _directory(directory, staged)
+        cleanup = True
+        try:
+            for name in names:
+                _install(stage, name, replacement[name], 0o444)
+            os.fchmod(stage, 0o555)
+            os.fsync(stage)
+            os.fsync(directory)
+            _exchange_libexec(directory, staged)
+            # Keep both complete generations if persistence is uncertain.
+            cleanup = False
+            os.fsync(directory)
+            cleanup = True
+        finally:
+            os.close(stage)
+            if cleanup:
+                _remove_staging(directory, staged, names)
+    finally:
+        os.close(directory)
+
+
+def _remove_staging(directory, staged, names):
+    # This is the candidate before the exchange or the verified old launcher
+    # after it. Never follow links, recursively remove or edit the active tree.
+    fd = os.open(staged, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        os.fchmod(fd, 0o700)
+        for name in names:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(staged, dir_fd=directory)
+    os.fsync(directory)
