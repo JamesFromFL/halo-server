@@ -936,17 +936,20 @@ async def test_camera_inventory_retries_inside_privacy_window(
     media.owns_source = lambda *_: True
     service._media_sessions["42"] = media
     start = client._camera_privacy_receipt.received_at
-    clock = [start]
-    service._camera_privacy._clock = lambda: clock[0]
+    # Keep exact retry durations independent of the host uptime. Subtracting
+    # two absolute readings across a power of two can lose fractional bits.
+    elapsed = 0.0
+    service._camera_privacy._clock = lambda: start + elapsed
     reads, waits = [], []
 
     def refresh():
-        reads.append(clock[0] - start)
-        clock[0] += 0.5
+        nonlocal elapsed
+        reads.append(elapsed)
+        elapsed += 0.5
         if len(reads) <= failures:
             raise TimeoutError
         device._attrs["settings"]["live_view_disabled"] = disabled
-        client._camera_privacy_receipt = ring_privacy_receipt(client.all_devices, clock[0])
+        client._camera_privacy_receipt = ring_privacy_receipt(client.all_devices, start + elapsed)
         return client.all_devices
 
     client.refresh_devices = refresh
@@ -956,19 +959,20 @@ async def test_camera_inventory_retries_inside_privacy_window(
     monkeypatch.setattr("halo_server.service.random.uniform", lambda low, high: high)
 
     async def advance(wait, timeout):
+        nonlocal elapsed
         if wait is not marker:
             return await real_wait(wait, timeout)
         waits.append(timeout)
         if len(reads) > failures or len(reads) >= 7:
             return
-        if failures == 100 and clock[0] < start + 120.01 <= clock[0] + timeout:
+        if failures == 100 and elapsed < 120.01 <= elapsed + timeout:
             assert not media.stop_reasons
-            clock[0] = start + 120.01
+            elapsed = 120.01
         else:
-            clock[0] += timeout
+            elapsed += timeout
         service._fence_camera_privacy_changes(service._camera_privacy.expire())
         await asyncio.gather(*service._media_tasks)
-        if clock[0] == start + 120.01:
+        if elapsed == 120.01:
             assert media.stop_reasons == ["camera_privacy_changed"]
         raise TimeoutError
 
