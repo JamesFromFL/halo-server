@@ -187,11 +187,16 @@ class RtspMediaGateway:
             if source is not None:
                 source.destroy()
         if loop is not None and thread is not None and thread.is_alive():
+            # Older PyGObject versions pass None even without explicit user data.
+            def quit_loop(_user_data=None) -> bool:
+                loop.quit()
+                return GLib.SOURCE_REMOVE
+
             # quit() before run() is a no-op. Post to the context so even
             # a just-started thread sees the stop on its first iteration.
             quit_source = GLib.idle_source_new()
             quit_source.set_priority(GLib.PRIORITY_HIGH)
-            quit_source.set_callback(loop.quit)
+            quit_source.set_callback(quit_loop)
             quit_source.attach(context)
         self._join_retiring()
         if thread is not None:

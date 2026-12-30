@@ -426,6 +426,36 @@ def test_rtsp_retries_timed_out_workers_before_reporting_shutdown(monkeypatch, o
     gateway.stop()
 
 
+@pytest.mark.parametrize("callback_args", [(), (None,)], ids=["no-data", "null-data"])
+def test_rtsp_stop_accepts_both_glib_idle_callback_signatures(monkeypatch, callback_args):
+    gateway = RtspMediaGateway(host="127.0.0.1", port=0, open_consumer=lambda _: None)
+    set_callback = rtsp.GLib.Source.set_callback
+    results = []
+
+    def register(source, callback):
+        # Keep native dispatch on the gateway thread, varying only the arguments
+        # that PyGObject supplies to the registered callback.
+        def dispatch(*_args):
+            result = callback(*callback_args)
+            results.append(result)
+            return result
+
+        set_callback(source, dispatch)
+
+    gateway.start()
+    thread = gateway._thread
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(rtsp.GLib.Source, "set_callback", register)
+            gateway.stop()
+        assert results == [rtsp.GLib.SOURCE_REMOVE]
+        assert not thread.is_alive()
+    finally:
+        if thread.is_alive():
+            gateway._loop.quit()
+            gateway.stop()
+
+
 def test_rtsp_stop_reaches_gateway_thread_even_before_loop_run(monkeypatch):
     entered, resume = Event(), Event()
     gateway = RtspMediaGateway(host="127.0.0.1", port=0, open_consumer=lambda _: None)
