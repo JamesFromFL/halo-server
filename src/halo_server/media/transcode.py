@@ -15,7 +15,7 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from halo_server.media.cadence import IDR_INTERVAL, SourceCadence
+from halo_server.media.cadence import PERIODIC_IDR_ENV, SOURCE_RATE, SourceCadence
 from halo_server.media.h264 import (
     MAX_ACCESS_UNIT_BYTES,
     MAX_OUTPUT_ACCESS_UNIT_BYTES,
@@ -37,6 +37,7 @@ from halo_server.release_guard import inherited_guard_fds
 MAX_ENCODERS = 4
 MAX_SOURCE_RECEIPTS = 64
 MAX_FORCE_INPUTS = 32
+FORCE_TIMEOUT_TICKS = 2 * SOURCE_RATE
 MAX_NATIVE_PENDING = 8
 START_SECONDS = 5.0
 FRAME_SECONDS = 2.0
@@ -141,6 +142,8 @@ class VideoWorker:
             if self._process is not None:
                 return
             environment = worker_environment()
+            if os.environ.get(PERIODIC_IDR_ENV) == "1":
+                environment[PERIODIC_IDR_ENV] = "1"
             if self.comparison is not None:
                 environment["HALO_VIDEO_COMPARISON"] = str(self.comparison)
             command = python_worker_command(Path(__file__).with_name("transcode_worker.py"))
@@ -374,7 +377,6 @@ class AccessUnitAdapter:
         self._adapt_requested = False
         self._last_raw = self._timestamp = None
         self._copy_cadence = SourceCadence(configuration.fps)
-        self._last_output_idr = None
         self._bucket_timestamp = None
         self._tokens = configuration.max_bit_rate * 1000
         self._configuration_generation = 1
@@ -484,7 +486,6 @@ class AccessUnitAdapter:
                 # pending force acknowledgements and original receipts. Only
                 # the output reference chain changes; require its own new IDR.
                 self._output = None
-                self._last_output_idr = None
                 self._force = True
                 self._force_revision += 1
                 return
@@ -519,7 +520,6 @@ class AccessUnitAdapter:
         self._output = None
         self._last_raw = self._timestamp = self._bucket_timestamp = None
         self._copy_cadence = SourceCadence(self.configuration.fps)
-        self._last_output_idr = None
         self._tokens = self.configuration.max_bit_rate * 1000
         if clear_parameters:
             self._sps = self._pps = self._source = None
@@ -655,6 +655,7 @@ class AccessUnitAdapter:
             self._mode = "adapt"
             self._current()
             if self._worker is None:
+                self._output = None
                 self._worker = VideoWorker(self.configuration)
                 if self.comparison is not None:
                     self._worker.comparison, self.comparison = self.comparison, None
@@ -706,6 +707,9 @@ class AccessUnitAdapter:
             ):
                 out_nals = split_annexb(output)
                 types = {nal[0] & 31 for nal in out_nals}
+                keyframe = 5 in types
+                if (self._output is None or token) and not keyframe:
+                    raise VideoTransformError("Actual encoder output missed required IDR")
                 output_pps = None
                 for nal in out_nals:
                     if nal[0] & 31 == 7:
@@ -714,22 +718,12 @@ class AccessUnitAdapter:
                         output_pps = nal
                 if self._output is None or not _actual_output(self._output, self.configuration):
                     raise VideoTransformError("Actual encoder output does not match selection")
-                keyframe = 5 in types
-                due = (
-                    token
-                    or self._last_output_idr is None
-                    or timestamp - self._last_output_idr >= IDR_INTERVAL
-                )
-                if due and not keyframe:
-                    raise VideoTransformError("Actual encoder output missed source-time IDR")
-                if keyframe:
-                    if (
-                        not {5, 7, 8} <= types
-                        or output_pps is None
-                        or pps_sequence_id(output_pps) != self._output.sequence_id
-                    ):
-                        raise VideoTransformError("Actual encoder IDR lacks current parameters")
-                    self._last_output_idr = timestamp
+                if keyframe and (
+                    not {7, 8} <= types
+                    or output_pps is None
+                    or pps_sequence_id(output_pps) != self._output.sequence_id
+                ):
+                    raise VideoTransformError("Actual encoder IDR lacks current parameters")
                 if token:
                     acknowledged.append(token)
                 result.append(
@@ -752,7 +746,7 @@ class AccessUnitAdapter:
                     self._force = False
             if len(self._pending_forces) > MAX_NATIVE_PENDING or any(
                 self._native_inputs - started >= MAX_FORCE_INPUTS
-                or self._timestamp - source > IDR_INTERVAL
+                or self._timestamp - source > FORCE_TIMEOUT_TICKS
                 for source, started in self._pending_forces.values()
             ):
                 raise VideoTransformError("Video output force request did not converge")

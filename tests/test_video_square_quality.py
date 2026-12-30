@@ -35,11 +35,17 @@ def textured_scene(side):
         yield frame.reformat(width=side, height=side, format="yuv420p", threads=1)
 
 
+@pytest.mark.parametrize("periodic_idr", [False, True])
 @pytest.mark.parametrize(
     ("side", "kbps", "max_dip", "minimum_db"), [(960, 299, 2.75, 28), (480, 132, 4, 30)]
 )
-def test_square_refresh_preserves_detail_at_home_bitrate(side, kbps, max_dip, minimum_db):
-    encoder = Encoder(asdict(VideoConfiguration(side, side, 30, "high", "4.0", kbps)))
+def test_square_refresh_preserves_detail_at_home_bitrate(
+    side, kbps, max_dip, minimum_db, periodic_idr
+):
+    encoder = Encoder(
+        asdict(VideoConfiguration(side, side, 30, "high", "4.0", kbps)),
+        periodic_idr=periodic_idr,
+    )
     decoder = av.CodecContext.create("h264", "r")
     decoder.thread_count = 1
     sizes, psnr, idrs = [], [], []
@@ -64,9 +70,12 @@ def test_square_refresh_preserves_detail_at_home_bitrate(side, kbps, max_dip, mi
         actual = decoded.to_ndarray(format="yuv420p")[:side]
         psnr.append(10 * np.log10(255**2 / np.mean((expected - actual) ** 2)))
 
-    # The first half-second calibrates the source rate. Judge subsequent
-    # two-second refreshes against the three pictures immediately before.
-    assert idrs == [0, 12, 60, 108]
-    dips = [np.mean(psnr[i - 3 : i]) - psnr[i] for i in idrs[2:]]
+    # Raw frames have no SPS hint. Only the compatibility mode should
+    # generate new full frames after the initial 30 to 24 fps calibration.
+    assert idrs == ([0, 12, 60, 108] if periodic_idr else [0, 12])
+    checkpoints = [60, 108]
+    dips = [np.mean(psnr[i - 3 : i]) - psnr[i] for i in checkpoints]
     assert max(dips) < max_dip
-    assert min(psnr[i] for i in idrs[2:]) > minimum_db
+    assert min(psnr[i] for i in checkpoints) > minimum_db
+    if not periodic_idr:
+        assert max(dips) < 0.5

@@ -79,7 +79,8 @@ def test_true_cadence_change_keeps_pictures_and_monitor_reports_actual_source_wi
     assert status["above_selected_windows"] == sum(bits > 132000 for bits in windows)
 
 
-def test_maximum_advertised_output_preserves_frozen_pre_reserve_native_bytes():
+@pytest.mark.parametrize("periodic_idr", [False, True])
+def test_maximum_advertised_output_preserves_pre_reserve_rate_and_preset(periodic_idr):
     # This compatibility oracle deliberately reproduces the pre-R7f public
     # encoder setup. Actual NAL-byte equality catches accidental preset/VBV
     # changes above 720p without a fragile wall-time assertion in unit tests.
@@ -88,7 +89,8 @@ def test_maximum_advertised_output_preserves_frozen_pre_reserve_native_bytes():
     reference.width, reference.height, reference.pix_fmt = 1920, 1080, "yuv420p"
     reference.time_base, reference.framerate = Fraction(1, 90000), Fraction(30)
     reference.bit_rate, reference.thread_count = 1_640_000, 1
-    reference.gop_size, reference.max_b_frames = 60, 0
+    keyint = 60 if periodic_idr else 1 << 30
+    reference.gop_size, reference.max_b_frames = keyint, 0
     reference.sample_aspect_ratio = Fraction(1)
     reference.options = {
         "preset": "veryfast",
@@ -96,11 +98,11 @@ def test_maximum_advertised_output_preserves_frozen_pre_reserve_native_bytes():
         "profile": "high",
         "level": "4.0",
         "forced-idr": "1",
-        "x264-params": "force-cfr=1:bframes=0:scenecut=0:repeat-headers=1:keyint=60:"
+        "x264-params": f"force-cfr=1:bframes=0:scenecut=0:repeat-headers=1:keyint={keyint}:"
         "vbv-maxrate=1640:vbv-bufsize=820",
     }
     reference.open()
-    actual = open_encoder(config, nominal_fps=30)
+    actual = open_encoder(config, nominal_fps=30, periodic_idr=periodic_idr)
     independent = av.CodecContext.create("h264", "r")
     independent.thread_count = 1
     for index in range(9):

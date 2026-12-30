@@ -79,11 +79,9 @@ the observed H.264 dimensions in `actual_source_format` and
 At 480 × 480 and 960 × 960 with a live limit of 299 kbps or less,
 Halo reserves about 30% of the one-second bitrate budget for bursts
 and gives full reference frames more bits relative to predicted frames.
-This reduces the periodic loss of detail seen in low-rate synthetic scenes.
-It leaves less sustained bitrate for complex motion. The two-second
-refresh interval and immediate output remain intact. The
-[picture quality tests](../tests/test_video_square_quality.py) measure
-decoded detail before and during each refresh, and the
+This leaves less sustained bitrate for complex motion. The
+[picture quality tests](../tests/test_video_square_quality.py) compare
+on-demand and periodic refreshes, and the
 [wire tests](../tests/test_video_wire_encoder.py) check timing and packet sizes.
 
 Snapshots follow the requested JPEG dimensions. Secure Video recording
@@ -370,8 +368,35 @@ Pinned native SRTP supplies AES128-CM/HMAC-SHA1-80 and replay protection. Litera
 unicast address/family/interface checks avoid arbitrary DNS or multicast output.
 HAP's sourceAddress is a local interface hint, not proof of the authenticated
 remote TCP peer; no peer-equality claim is made. RTCP is authenticated before
-receiver liveness, SR/RR, PLI, NACK or BYE handling. Sender reports have independent
+receiver liveness, SR/RR, PLI, FIR, NACK or BYE handling. Sender reports have independent
 timers and actual counters; bounded NACK history retransmits exact protected bytes.
+
+Live transcoding sends an independently decodable H.264 keyframe (IDR)
+on startup, a new source or output reference chain, and decoder recovery.
+Normal playback has no periodic output IDR timer. Compressed copy keeps
+the source keyframes. Secure Video recording has its own encoder and cadence.
+For a new live encoder, a source frame rate near the selected limit seeds rate
+control. Actual source timestamps still govern frame admission. A sustained
+rate change can restart the encoder, while a 25 fps declaration with 24 fps
+timestamps can run without a second startup keyframe.
+
+An authenticated picture loss indication (PLI), a new full intra request
+(FIR) for this stream, or an increase in reported packet loss requests a
+refresh. Requests share a 500 ms limit per viewer. Requests during the
+wait coalesce into one retry. If a receiver loses video and provides no
+usable feedback, it may remain frozen until another refresh or a reopen.
+Verify recovery through a home hub before relying on it remotely.
+
+For compatibility with a receiver that fails to recover, set
+`HALO_LIVE_PERIODIC_IDR=1` in the Halo daemon environment. Only the
+value `1` enables the previous two-second cadence and startup calibration.
+For a temporary managed-service trial, use
+`systemctl --user set-environment HALO_LIVE_PERIODIC_IDR=1` and restart
+`halo-server.service` when idle. This sets a user-manager environment
+variable for subsequently started services. To restore the default, use
+`systemctl --user unset-environment HALO_LIVE_PERIODIC_IDR` and restart
+the daemon again. Keep the installed units unchanged. Managed activation
+and rollback reject drop-ins. No pairing changes are needed.
 
 Limits include eight prepared/active video sessions, two per camera, four managed
 encoders, one access unit in flight per worker, finite source/output/receiver

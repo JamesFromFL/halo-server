@@ -613,9 +613,9 @@ async def test_actual_native_motion_through_sender_pacer_and_independent_srtp_de
             assert decoded_count == fps * 6
             assert worker.last_pending_frames == 0  # No live flush or missing final picture.
             metrics = session.metrics.snapshot()["counters"]
-            # Source15 has one bounded calibration IDR in addition to periodic
-            # output. Source30 already matches the selected provisional rate.
-            assert metrics["sent_keyframes"] == (4 if fps == 15 else 3)
+            # No output refresh on source GOP boundaries or arrival gaps.
+            # Only the 15 fps source needs a second IDR for rate calibration.
+            assert metrics["sent_keyframes"] == (2 if fps == 15 else 1)
             assert metrics["sent_access_units"] == len(source)
             assert metrics["partial_access_units"] == metrics["recovery_idr_rejected"] == 0
 

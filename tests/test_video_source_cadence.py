@@ -9,7 +9,7 @@ import pytest
 from test_media_h264 import encode_source
 
 from halo_server.media import transcode
-from halo_server.media.cadence import IDR_INTERVAL, SourceCadence
+from halo_server.media.cadence import LEGACY_IDR_INTERVAL, PERIODIC_IDR_ENV, SourceCadence
 from halo_server.media.h264 import VideoConfiguration, annexb, split_annexb
 from halo_server.media.transcode import AccessUnitAdapter, VideoTransformError
 from halo_server.media.transcode_worker import open_encoder
@@ -158,11 +158,16 @@ async def test_true_repeated_phase_fences_copy_chain_until_an_actual_source_idr(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source_fps,selected_fps", [(15, 15), (24, 24), (30, 30), (15, 30)])
-async def test_native_jitter_and_long_source_gop_keep_frames_and_force_source_time_idrs(
-    source_fps, selected_fps
+@pytest.mark.parametrize("periodic", [False, True])
+async def test_native_jitter_and_long_source_gop_keep_frames_and_selected_refresh_policy(
+    monkeypatch, source_fps, selected_fps, periodic
 ):
+    if periodic:
+        monkeypatch.setenv(PERIODIC_IDR_ENV, "1")
+    else:
+        monkeypatch.delenv(PERIODIC_IDR_ENV, raising=False)
     source = source_with_long_gop(source_fps, source_fps * 6 + 1)
-    # The source has only the initial IDR; the managed encoder must create its own.
+    # Neither source keyframes nor requests can hide an automatic output refresh.
     assert sum(any(nal[0] & 31 == 5 for nal in split_annexb(data)) for data in source) == 1
     adapter = AccessUnitAdapter(VideoConfiguration(320, 240, selected_fps, "main", "3.1", 1000))
     outputs = []
@@ -176,12 +181,17 @@ async def test_native_jitter_and_long_source_gop_keep_frames_and_force_source_ti
         assert adapter._worker.last_pending_frames == 0
         assert all(output.mode == "adapt" for output in outputs)
         idrs = [output for output in outputs if output.is_keyframe]
-        assert len(idrs) >= 3
-        # If no input is exactly on the deadline, the next available source frame wins.
-        assert all(
-            right.timestamp - left.timestamp <= IDR_INTERVAL + 90000 / source_fps + 1
-            for left, right in zip(idrs, idrs[1:], strict=False)
-        )
+        if periodic:
+            assert len(idrs) >= 3
+            # If no input is exactly on the deadline, the next available frame wins.
+            assert all(
+                right.timestamp - left.timestamp <= LEGACY_IDR_INTERVAL + 90000 / source_fps + 1
+                for left, right in zip(idrs, idrs[1:], strict=False)
+            )
+        else:
+            # 15 under a ceiling of 30 requires one early rate correction.
+            indexes = [0, 8] if source_fps != selected_fps else [0]
+            assert [output.timestamp for output in idrs] == [timestamps[i] for i in indexes]
         for output in idrs:
             assert {5, 7, 8} <= {nal[0] & 31 for nal in split_annexb(output.payload)}
             decoder = av.CodecContext.create("h264", "r")
@@ -246,7 +256,7 @@ def test_source_time_encoder_keeps_exact_pts_without_pending_or_live_flush():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["deadline", "not-idr", "missing-pps"])
+@pytest.mark.parametrize("failure", ["forced-p", "first-p", "missing-pps"])
 async def test_forced_worker_output_must_contain_actual_idr_and_matching_parameters(
     monkeypatch, failure
 ):
@@ -259,16 +269,15 @@ async def test_forced_worker_output_must_contain_actual_idr_and_matching_paramet
 
         async def feed(self, *_args, **_kwargs):
             self.calls += 1
-            if failure == "deadline":
+            if failure == "forced-p":
                 if self.calls == 1:
-                    self.token = _kwargs["force_request"]
-                    self.last_output_force_requests = ()
-                    return ()
-                self.last_output_force_requests = (self.token, 0)
-                return ((0, output[0][0]), (180000, output[1][0]))
-            self.last_output_force_requests = (_kwargs["force_request"],)
+                    self.last_output_force_requests = (_kwargs["force_request"],)
+                    return ((0, output[0][0]),)
+                self.last_output_force_requests = (_kwargs["force_request"],)
+                return ((6000, output[1][0]),)
+            self.last_output_force_requests = (0,)
             nals = split_annexb(output[0][0])
-            if failure == "not-idr":
+            if failure == "first-p":
                 return ((0, annexb([nal for nal in nals if nal[0] & 31 != 5]) + output[1][0]),)
             return ((0, annexb([nal for nal in nals if nal[0] & 31 != 8])),)
 
@@ -278,13 +287,33 @@ async def test_forced_worker_output_must_contain_actual_idr_and_matching_paramet
     monkeypatch.setattr(transcode, "VideoWorker", WrongWorker)
     adapter = AccessUnitAdapter(VideoConfiguration(320, 240, 15, "high", "3.1", 2000))
     try:
-        if failure == "deadline":
-            assert await adapter.feed(source[0][0], 0, capture_epoch=0) == ()
-        # A worker claiming a P frame at the source-time deadline must fail even
-        # when its initial output was a genuine independently decodable IDR.
-        with pytest.raises(VideoTransformError, match="source-time IDR|current parameters"):
-            await adapter.feed(
-                source[0][0], 180000 if failure == "deadline" else 0, capture_epoch=0
-            )
+        if failure == "forced-p":
+            assert (await adapter.feed(source[0][0], 0))[0].is_keyframe
+            adapter.request_keyframe()
+        with pytest.raises(VideoTransformError, match="required IDR|current parameters"):
+            await adapter.feed(source[0][0], 6000 if failure == "forced-p" else 0)
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_delayed_force_still_times_out_after_two_source_seconds(monkeypatch):
+    class EmptyWorker:
+        last_output_force_requests = ()
+
+        async def feed(self, *_args, **_kwargs):
+            return ()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(transcode, "VideoWorker", lambda _config: EmptyWorker())
+    source = encode_source(profile="high", level="5.0", frames=1)[0][0]
+    adapter = AccessUnitAdapter(VideoConfiguration(320, 240, 15, "high", "3.1", 2000))
+    try:
+        assert await adapter.feed(source, 0) == ()
+        assert await adapter.feed(source, 180000) == ()
+        with pytest.raises(VideoTransformError, match="did not converge"):
+            await adapter.feed(source, 180001)
     finally:
         await adapter.close()

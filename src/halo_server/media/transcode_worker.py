@@ -44,6 +44,9 @@ MAX_PENDING_FRAMES = 8
 MAX_INPUT_ORIGINS = 64
 MAX_FORCE_REQUESTS = 8
 MAX_CONFIG = 8192
+# x264's X264_KEYINT_MAX_INFINITE. Both the codec and its FFmpeg wrapper
+# must agree or the encoder may insert keyframes independently of feedback.
+INFINITE_GOP = 1 << 30
 CONFIG_FIELDS = frozenset(
     (
         "width",
@@ -185,7 +188,7 @@ def letterbox(frame, width, height, *, source_sar=None):
     return output
 
 
-def open_encoder(config, *, source=None, nominal_fps=None):
+def open_encoder(config, *, source=None, nominal_fps=None, periodic_idr=False):
     """Encode immediately; source PTS and the selected admission ceiling stay intact."""
     width, height, fps = config["width"], config["height"], config["fps"]
     nominal_fps = fps if nominal_fps is None else nominal_fps
@@ -208,9 +211,7 @@ def open_encoder(config, *, source=None, nominal_fps=None):
     # preset/VBV above that geometry; fast failed the 1080p30 CPU benchmark.
     # The separate monitor observes actual encoded windows and transport owns
     # its finite byte/burst budget.
-    # At Home's low square-stream rates the normal 18% buffer starves the
-    # two-second IDRs. Reserve 30% for bursts and favor intra frames without
-    # extending the GOP, adding lookahead or raising the one-second budget.
+    # Preserve the square stream's reserve for startup and recovery IDRs.
     square_refresh = width == height and width in (480, 960) and config["max_bit_rate"] <= 299
     target_percent = 70 if square_refresh else 82
     payload_rate = max(1, config["max_bit_rate"] * target_percent // 100)
@@ -221,7 +222,8 @@ def open_encoder(config, *, source=None, nominal_fps=None):
         else max(1, (payload_rate + 1) // 2)
     )
     encoder.bit_rate, encoder.thread_count = payload_rate * 1000, 1
-    encoder.gop_size, encoder.max_b_frames = fps * 2, 0
+    keyint = fps * 2 if periodic_idr else INFINITE_GOP
+    encoder.gop_size, encoder.max_b_frames = keyint, 0
     encoder.sample_aspect_ratio = Fraction(1)
     if source is not None:
         for name in ("colorspace", "color_primaries", "color_trc", "color_range"):
@@ -232,7 +234,7 @@ def open_encoder(config, *, source=None, nominal_fps=None):
         "profile": config["profile"],
         "level": config["level"],
         "forced-idr": "1",
-        "x264-params": f"force-cfr=1:bframes=0:scenecut=0:repeat-headers=1:keyint={fps * 2}:"
+        "x264-params": f"force-cfr=1:bframes=0:scenecut=0:repeat-headers=1:keyint={keyint}:"
         f"vbv-maxrate={payload_rate}:vbv-bufsize={vbv_size}"
         + (":ipratio=3.5" if square_refresh else ""),
     }
@@ -243,16 +245,27 @@ def open_encoder(config, *, source=None, nominal_fps=None):
 
 
 class RateCadence:
-    """Bounded media-clock estimate, never based on SPS or arrival batches."""
+    """Estimate cadence from admitted PTS with an optional startup hint."""
 
     def __init__(self, maximum):
         self.maximum = self.target = maximum
+        self.seeded = False
         self.samples = deque(maxlen=RATE_SAMPLES)
         self.calibrated = False
         self.changed_at = None
         self.vote = None
         self.votes = 0
         self.vote_since = None
+
+    def seed(self, declared):
+        # At fixed CFR, too low a nominal rate overfunds each picture. A
+        # false 15 fps declaration at 30 fps exceeds the one-second budget.
+        # Only seed within the tested upper fifth of the selected rate.
+        hint = math.ceil(declared) if declared is not None else 0
+        if self.maximum * 4 / 5 <= hint <= self.maximum:
+            self.target = hint
+            self.seeded = True
+        return self.target
 
     def observe(self, source):
         if self.samples and source <= self.samples[-1]:
@@ -276,8 +289,17 @@ class RateCadence:
         if intervals < RATE_INTERVALS or span < required_span:
             return self.target
         estimated = min(self.maximum, max(1, (intervals * 90000 + span // 2) // span))
+        # Ring can declare 25 fps for a steady 24 fps source. Allow one
+        # frame of startup jitter over the short first sample, then one
+        # fps of rounding. A real rate correction retires the hint.
+        if self.seeded and (
+            abs(estimated - self.target) <= 1
+            or (not self.calibrated and abs(intervals * 90000 - span * self.target) <= 90000)
+        ):
+            estimated = self.target
         if not self.calibrated:
             self.calibrated = True
+            self.seeded = self.seeded and estimated == self.target
             self.target = estimated
             self.changed_at = source
             return self.target
@@ -297,6 +319,7 @@ class RateCadence:
             and source - self.vote_since >= vote_span
             and source - self.changed_at >= RATE_COOLDOWN
         ):
+            self.seeded = False
             self.target = estimated
             self.changed_at = source
             self.vote = self.vote_since = None
@@ -366,8 +389,9 @@ class QualitySample:
 class Encoder:
     """Finite decoder/encoder provenance, including delayed native output."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, periodic_idr=False):
         self.config = validate_configuration(config)
+        self.periodic_idr = periodic_idr
         self.decoder = av.CodecContext.create("h264", "r")
         self.decoder.thread_count = 1
         self.encoder = None
@@ -410,7 +434,9 @@ class Encoder:
             rate = RateCadence(config["fps"])
             nominal_fps = config["fps"]
         replacement = (
-            open_encoder(config, source=self.encoder, nominal_fps=nominal_fps)
+            open_encoder(
+                config, source=self.encoder, nominal_fps=nominal_fps, periodic_idr=self.periodic_idr
+            )
             if self.encoder is not None
             else None
         )
@@ -457,6 +483,8 @@ class Encoder:
                 source_sar=self.decoder.sample_aspect_ratio,
             )
             source_key = frame.key_frame if self.sample is not None else False
+            if self.encoder is None and not self.periodic_idr:
+                self.nominal_fps = self.rate.seed(self.decoder.framerate)
             encoded = self.encode(output, source)
             if self.sample is not None:
                 try:
@@ -472,7 +500,12 @@ class Encoder:
     def encode(self, output, source):
         desired = self.rate.observe(source)
         if self.encoder is None:
-            self.encoder = open_encoder(self.config, source=output, nominal_fps=self.nominal_fps)
+            self.encoder = open_encoder(
+                self.config,
+                source=output,
+                nominal_fps=self.nominal_fps,
+                periodic_idr=self.periodic_idr,
+            )
         elif any(
             getattr(self.encoder, name) != getattr(output, name)
             for name in ("colorspace", "color_primaries", "color_trc", "color_range")
@@ -481,7 +514,9 @@ class Encoder:
         if desired != self.nominal_fps and not self.pending:
             # Earlier pictures in this decoder batch can have returned packets
             # still awaiting resolve(). Never erase their origin/force metadata.
-            replacement = open_encoder(self.config, source=output, nominal_fps=desired)
+            replacement = open_encoder(
+                self.config, source=output, nominal_fps=desired, periodic_idr=self.periodic_idr
+            )
             previous = self.encoder
             self.encoder, self.nominal_fps = replacement, desired
             self.last_idr_source = None
@@ -491,7 +526,7 @@ class Encoder:
         needs_idr = (
             token
             or self.last_idr_source is None
-            or source - self.last_idr_source >= _cadence.IDR_INTERVAL
+            or (self.periodic_idr and source - self.last_idr_source >= _cadence.LEGACY_IDR_INTERVAL)
         )
         output.pts, output.time_base = source, Fraction(1, 90000)
         output.pict_type = (
@@ -562,7 +597,7 @@ def main():
     if not 0 < size <= MAX_CONFIG:
         raise ValueError
     config = decode_configuration(read_exact(size))
-    worker = Encoder(config)
+    worker = Encoder(config, periodic_idr=os.environ.pop(_cadence.PERIODIC_IDR_ENV, None) == "1")
     endpoint = os.environ.pop("HALO_VIDEO_COMPARISON", None)
     if endpoint:
         with contextlib.suppress(Exception):

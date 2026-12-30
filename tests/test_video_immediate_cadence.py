@@ -131,7 +131,7 @@ def test_actual_native_cadence_change_keeps_decoder_warm_and_force_acknowledgmen
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("actual_fps", (15, 30))
-async def test_false_sps25_does_not_choose_nominal_and_every_real_picture_is_immediate(actual_fps):
+async def test_false_sps25_is_corrected_from_pts_and_every_real_picture_is_immediate(actual_fps):
     # Declare25fps in the real bitstream while supplying actual15/30 presentation PTS.
     source = encode_source(fps=25, frames=70, profile="high", level="5.0")
     worker = VideoWorker(CONFIG)
@@ -150,9 +150,8 @@ async def test_false_sps25_does_not_choose_nominal_and_every_real_picture_is_imm
                 rates.append(parse_sps(next(nal for nal in nals if nal[0] & 31 == 7)).frame_rate)
             frames = decoder.decode(av.Packet(result[0][1]))
             assert len(frames) == 1
-        assert rates[0] == 30 and rates[-1] == actual_fps
-        assert len(set(rates)) == (2 if actual_fps == 15 else 1)
-        assert len(idrs) == (4 if actual_fps == 15 else 2)
+        assert rates == [25, actual_fps]
+        assert idrs == [0, 48000 if actual_fps == 15 else 45000]
     finally:
         await worker.close()
     assert worker.pid is None

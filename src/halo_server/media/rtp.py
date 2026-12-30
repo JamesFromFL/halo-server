@@ -194,6 +194,7 @@ class Feedback:
     bye: bool = False
     reports: int = 0
     receiver_reports: tuple[ReceiverReport, ...] = ()
+    fir: tuple[tuple[int, int], ...] = ()  # (command sender, sequence) for this output
 
 
 class ReceiverReportStats:
@@ -310,6 +311,7 @@ def parse_feedback(payload: bytes, media_ssrc: int) -> Feedback:
     pli = bye = False
     reports = 0
     receiver_reports = []
+    fir = []
     nack = []
     for packet in packets:
         if isinstance(packet, (RtcpRrPacket, RtcpSrPacket)):
@@ -327,11 +329,20 @@ def parse_feedback(payload: bytes, media_ssrc: int) -> Feedback:
                                 report.dlsr,
                             )
                         )
-        elif isinstance(packet, RtcpPsfbPacket) and packet.media_ssrc == media_ssrc:
-            if packet.fmt == 1:
+        elif isinstance(packet, RtcpPsfbPacket):
+            if packet.fmt == 1 and packet.media_ssrc == media_ssrc:
                 if packet.fci:
                     raise RtpError("PLI feedback has invalid data")
                 pli = True
+            elif packet.fmt == 4:
+                # RFC 5104 §4.3.1 addresses FIR via the FCI, with a zero
+                # common media SSRC. Only one entry per target is permitted.
+                if not packet.fci or len(packet.fci) % 8:
+                    raise RtpError("FIR feedback has invalid data")
+                for target, command in struct.iter_unpack("!IB3x", packet.fci):
+                    if target == media_ssrc:
+                        fir.append((packet.ssrc, command))
+                        break  # At most MAX_RTCP_PACKETS matching commands.
         elif isinstance(packet, RtcpRtpfbPacket) and packet.media_ssrc == media_ssrc:
             if packet.fmt == 1:
                 # aiortc's parser expands BLP offsets beyond 65535. The wire
@@ -341,4 +352,6 @@ def parse_feedback(payload: bytes, media_ssrc: int) -> Feedback:
                     raise RtpError("NACK packet count exceeds its limit")
         elif isinstance(packet, RtcpByePacket):
             bye = True
-    return Feedback(pli, tuple(dict.fromkeys(nack)), bye, reports, tuple(receiver_reports))
+    return Feedback(
+        pli, tuple(dict.fromkeys(nack)), bye, reports, tuple(receiver_reports), tuple(fir)
+    )

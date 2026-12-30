@@ -1,7 +1,8 @@
 """Integer source-time phase selection without accumulating rounding error."""
 
 SOURCE_RATE = 90000
-IDR_INTERVAL = 2 * SOURCE_RATE
+PERIODIC_IDR_ENV = "HALO_LIVE_PERIODIC_IDR"
+LEGACY_IDR_INTERVAL = 2 * SOURCE_RATE
 
 
 class SourceCadence:

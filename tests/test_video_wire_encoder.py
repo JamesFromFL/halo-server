@@ -106,7 +106,9 @@ async def test_native_moving_video_has_small_decodable_idrs_and_bounded_protecte
                 idrs.append((timestamp, protected_bytes))
         assert decoded_count == len(source) == fps * 6
         assert worker.last_pending_frames == 0
-        expected_idrs = [0, 48000, 228000, 408000] if fps == 15 else [0, 180000, 360000]
+        # Every source GOP starts with an IDR. The output only needs the
+        # initial picture and a rate correction for the 15 fps input.
+        expected_idrs = [0, 48000] if fps == 15 else [0]
         assert [timestamp for timestamp, _count in idrs] == expected_idrs
         # Startup partial windows can already establish an overshoot. Include
         # them as well as all covered one-second windows over original PTS.

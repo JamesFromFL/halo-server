@@ -123,6 +123,30 @@ Where practical, repeat a live view across a real day/night IR
 transition and a source reconnect. Record changed source format, buffering, stalls
 and recovery; do not infer actual Ring epoch behavior from synthetic media tests.
 
+### Live keyframes and recovery
+
+Run `.venv/bin/python tools/validate_live_video.py` from the checkout
+for a camera-free control. It processes 120 seconds each of static, night,
+motion and landscape scenes. Check the JSON results for a single startup
+IDR, contrast dips, PSNR, peak rolling bytes and processing time. The
+source refreshes every 50 frames. This is a synthetic workload.
+
+With approval for real-device tests, compare the same stationary detail
+in the Ring app and Home at the same zoom for 30 seconds each. Log both
+the smaller two-second pulse and any deeper four-to-five-second changes.
+Try the iPhone on home Wi-Fi, cellular through a home hub, and VPN.
+Repeat on Apple TV and Watch. Record which paths actually use the hub.
+Test a second camera model, two viewers, 30 rapid reopens and a ten-minute
+view. Check startup, audio sync, picture shape and recovery after an
+interruption. Verify an authorized HKSV clip separately.
+
+Correlate the observed time with requested and encoded dimensions,
+`sent_keyframes`, `pli_applied`, `fir_applied`, `loss_refreshes` and
+receiver loss. A compound report can contribute multiple reasons to one
+refresh. If video stalls on a path without feedback, compare the
+[periodic fallback](direct-homekit-status.md#s08-direct-video-and-managed-compatibility)
+on the same path. Keep an untested device or path marked pending.
+
 ### Optional live picture comparison
 
 With the camera owner's permission, run the following from a matching

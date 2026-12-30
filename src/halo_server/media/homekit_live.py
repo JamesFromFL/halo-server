@@ -25,7 +25,10 @@ from halo_server.media.live_timeline import LiveTimeline
 from halo_server.media.manager import settle_owned
 from halo_server.media.rtp import (
     MAX_ACCESS_UNIT_BYTES,
+    MAX_RTCP_PACKETS,
+    Feedback,
     H264Packetizer,
+    ReceiverReport,
     ReceiverReportStats,
     RtpError,
     annexb_nalus,
@@ -53,6 +56,7 @@ MAX_FRAME_AGE = LIVE_VIDEO_MAX_AGE
 MAX_ACCESS_UNIT_SECONDS = 1.0
 RECOVERY_SECONDS = 6.0
 MAX_RECOVERY_IDRS = 3
+KEYFRAME_REQUEST_INTERVAL = 0.5
 _log = logging.getLogger(__name__)
 _TRACE_STAGES = frozenset(
     {
@@ -203,6 +207,9 @@ def _video_metrics():
             "repair_send_rate_limited",
             "pli_requests",
             "pli_applied",
+            "fir_requests",
+            "fir_applied",
+            "loss_refreshes",
             "sender_reports",
             "source_keyframe_requests",
             "source_keyframe_attempted",
@@ -365,7 +372,6 @@ class _Session:
     repair_queue: RepairQueue = field(default_factory=RepairQueue)
     repair_requests: RepairRate = field(default_factory=RepairRate)
     repair_sends: RepairRate = field(default_factory=RepairRate)
-    last_pli: float = 0
     upstream_keyframe_pending: bool = False
     source_rejoin_pending: bool = False
     last_upstream_keyframe: float = 0
@@ -388,6 +394,59 @@ class _Session:
     diagnostic_stream_id: int = 0
     reconfiguration_revision: int = 0
     pending_reconfiguration: tuple[int, int] | None = None
+
+
+class _KeyframeFeedback:
+    """One coalesced request and one shared rate limit per video receiver."""
+
+    def __init__(self):
+        self._last_fir: OrderedDict[int, int] = OrderedDict()
+        self._last_report: ReceiverReport | None = None
+        self.pending: set[str] = set()
+        self._ready_at = 0.0
+
+    def observe(self, feedback: Feedback):
+        if feedback.pli:
+            self.pending.add("pli_applied")
+        for sender, sequence in feedback.fir:
+            # Each command sender has an independent modulo-256 sequence.
+            previous = self._last_fir.get(sender)
+            if previous is not None:
+                advance = (sequence - previous) & 0xFF
+                if not 0 < advance < 128:
+                    continue
+            self._last_fir[sender] = sequence
+            self._last_fir.move_to_end(sender)
+            if len(self._last_fir) > MAX_RTCP_PACKETS:
+                self._last_fir.popitem(last=False)
+            self.pending.add("fir_applied")
+        for report in feedback.receiver_reports:
+            # Cumulative loss is signed and can fall after a late repair.
+            # Update the baseline even in compounds containing a PLI or FIR.
+            previous = self._last_report
+            if previous is not None:
+                advance = (report.highest_sequence - previous.highest_sequence) & 0xFFFFFFFF
+                if advance >= 0x80000000 or (
+                    not advance and report.packets_lost >= previous.packets_lost
+                ):
+                    continue
+            self._last_report = report
+            if report.packets_lost > (previous.packets_lost if previous else 0):
+                self.pending.add("loss_refreshes")
+
+    def dispatch(self, session: _Session, now: float) -> float | None:
+        if not self.pending:
+            return None
+        if now < self._ready_at:
+            return self._ready_at - now
+        session.adapter.request_keyframe()
+        if getattr(session.adapter, "mode", None) in {"copy", "waiting"}:
+            session.upstream_keyframe_pending = True
+        for reason in self.pending:
+            _measure(session, "count", reason)
+        self.pending.clear()
+        self._ready_at = now + KEYFRAME_REQUEST_INTERVAL
+        return None
 
 
 def _uuid(value):
@@ -1125,7 +1184,7 @@ class HomeKitLiveManager:
         ):
             return
         now = self._clock()
-        if now - session.last_upstream_keyframe < 0.5:
+        if now - session.last_upstream_keyframe < KEYFRAME_REQUEST_INTERVAL:
             return
         self._current(session)
         epoch = session.handle.capture_epoch
@@ -1739,8 +1798,23 @@ class HomeKitLiveManager:
         try:
             loop = asyncio.get_running_loop()
             window, received = self._clock(), 0
+            refresh = _KeyframeFeedback()
             while not session.retired:
-                protected = await loop.sock_recv(session.socket, 16 * 1024 + 65)
+                # A second PLI can mean the replacement IDR was lost too.
+                # Wake at the earliest allowed retry even if feedback stops.
+                # The owning receiver task fences retries on BYE or retirement.
+                delay = None
+                if refresh.pending:
+                    self._current(session)
+                    delay = refresh.dispatch(session, self._clock())
+                deadline = asyncio.timeout(delay)
+                try:
+                    async with deadline:
+                        protected = await loop.sock_recv(session.socket, 16 * 1024 + 65)
+                except TimeoutError:
+                    if not deadline.expired():
+                        raise
+                    continue
                 self._current(session)
                 _measure(session, "count", "feedback_datagrams")
                 if self._clock() - window >= 1:
@@ -1775,17 +1849,13 @@ class HomeKitLiveManager:
                 _measure(session, "count", "receiver_reports", feedback.reports)
                 _measure(session, "count", "nack_requests", len(feedback.nack))
                 _measure(session, "count", "pli_requests", int(feedback.pli))
+                _measure(session, "count", "fir_requests", len(feedback.fir))
                 with contextlib.suppress(Exception):
                     session.receiver_stats.observe(feedback.receiver_reports, now)
                 if feedback.bye:
                     self._end(session, "receiver_closed", stage="video_feedback")
                     return
-                if feedback.pli and now - session.last_pli >= 0.5:
-                    _measure(session, "count", "pli_applied")
-                    session.last_pli = now
-                    session.adapter.request_keyframe()
-                    if getattr(session.adapter, "mode", None) in {"copy", "waiting"}:
-                        session.upstream_keyframe_pending = True
+                refresh.observe(feedback)
                 if now - session.last_nack_window >= 1:
                     session.last_nack_window, session.nack_count = now, 0
                 self._prune_retransmit(session)
