@@ -1215,7 +1215,21 @@ class AudioTrack:
                 ):
                     self._clear_retained_start()
                     nominal_at = now
-            if self._retained_start:
+            playout = getattr(self._timeline, "playout", None)
+            due = None
+            if playout is not None and playout.delay:
+                presentation = self._timeline.presentation(
+                    "audio", capture_epoch=item.epoch, source_pts=output.timestamp
+                )
+                due = await playout.align(item.epoch, presentation, received_at, now)
+                now = self._clock()
+            if due is not None:
+                # This deadline already accounts for the incoming prefetch.
+                # Catch up only when behind the shared playout clock.
+                self._clear_retained_start()
+                nominal_at = due
+                catchup = now - due > output.duration / 48000
+            elif self._retained_start:
                 # The initial source prefetch is intentional and already
                 # incurred. Do not consume it merely because packets are old
                 # or queued; recover only lateness against this same clock.

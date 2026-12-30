@@ -151,7 +151,9 @@ async def test_live_srtcp_report_is_evidence_only_after_authentication_and_match
 async def test_finished_view_compares_arrival_and_first_packet_gaps(monkeypatch, enabled):
     async with controlled(monkeypatch) as (manager, _, session, clock, sink):
         # Drive the packetizer independently of how the source queue picks its delay.
-        session.timeline.playout = object() if enabled else None
+        from halo_server.media.live_playout import LivePlayout
+
+        session.timeline.playout = LivePlayout() if enabled else None
         arrivals = (0, 0.300, 0.340, 0.420)
         delays = (0, 0.200, 0.220, 0.190) if enabled else (0,) * 4
         sent = []

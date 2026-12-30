@@ -1535,44 +1535,117 @@ class HomeKitLiveManager:
             receipts.append(receipt)
         return tuple(receipts)
 
+    async def _read_video(self, session, timeout=0.25):
+        read_started = self._clock()
+        batch = await session.handle.read(
+            timeout=min(timeout, self._source_time_remaining(session))
+        )
+        now = self._clock()
+        _measure(session, "observe", "source_read", max(0, now - read_started))
+        _measure(session, "maximum", "batch_packets", len(batch.packets))
+        if now - session.last_renewal >= 5:
+            if not await session.handle.renew():
+                raise HomeKitOperationError("authority_changed")
+            session.last_renewal = now
+        self._source_time_remaining(session)
+        if session.capture_epoch != batch.capture_epoch:
+            if session.capture_epoch is not None:
+                _measure(session, "count", "epoch_changes")
+            session.diagnostic_source_pts = session.diagnostic_output_pts = None
+            session.diagnostic_keyframe_pts = None
+            self._reset_video_recovery(session)
+            session.capture_epoch = batch.capture_epoch
+        elif batch.resynchronized:
+            self._rejoin_source(session)
+        self._check_recovery(session)
+        return batch
+
+    async def _next_picture(self, session, playout, pending):
+        # Hold references to one bounded native read plus at most two earlier
+        # pictures. The native history absorbs the rest. No payload copies,
+        # worker, new source lease or free-running timer.
+        due = None
+        while True:
+            timeout = 0.25
+            if pending:
+                head, fresh = pending[0]
+                if session.handle.capture_epoch != head.capture_epoch:
+                    pending.clear()
+                    due = None
+                elif not fresh:
+                    # The ordinary stale-input path must rejoin without any
+                    # credit for a read or renewal that already ran too long.
+                    return pending.popleft()[0]
+                else:
+                    if due is None:
+                        due = playout.video(
+                            head.capture_epoch,
+                            head.rtp_timestamp,
+                            head.received_at,
+                            playing=session.trace_first_frame,
+                        )
+                    remaining = due - self._clock()
+                    if remaining <= 0:
+                        self._source_time_remaining(session)
+                        playout.released(head.rtp_timestamp, head.received_at, due)
+                        session.playout_delay = playout.delay
+                        return pending.popleft()[0]
+                    timeout = min(timeout, remaining)
+                    if len(pending) > 2:
+                        # No encoder or sender lock across a wait. A new
+                        # configuration applies to this very next picture.
+                        await asyncio.sleep(timeout)
+                        self._current(session)
+                        continue
+            previous = session.capture_epoch
+            batch = await self._read_video(session, timeout)
+            if previous != batch.capture_epoch or batch.resynchronized:
+                pending.clear()
+                due = None
+            admitted = self._clock()
+            for packet in batch.packets:
+                if packet.stream is MediaStreamKind.VIDEO:
+                    if not math.isfinite(packet.received_at) or packet.received_at > admitted:
+                        raise HomeKitOperationError("media_failed")
+                    self._observe_source(session, packet)
+                    session.last_source = max(session.last_source, packet.received_at)
+                    pending.append((packet, admitted - packet.received_at <= MAX_FRAME_AGE))
+            if not pending:
+                self._current(session)
+                await self._request_upstream_keyframe(session)
+
+    @staticmethod
+    def _video_age_limit(session, timestamp, receipt):
+        playout = getattr(session.timeline, "playout", None)
+        return MAX_FRAME_AGE + (playout.hold(timestamp, receipt) if playout else 0)
+
     async def _send_video(self, session):
         try:
+            playout = getattr(session.timeline, "playout", None)
+            pending = deque() if playout else None
             while not session.retired:
                 self._current(session)
                 self._check_recovery(session)
                 await self._request_upstream_keyframe(session)
-                read_started = self._clock()
-                batch = await session.handle.read(
-                    timeout=min(0.25, self._source_time_remaining(session))
-                )
-                now = self._clock()
-                _measure(session, "observe", "source_read", max(0, now - read_started))
-                _measure(session, "maximum", "batch_packets", len(batch.packets))
-                if now - session.last_renewal >= 5:
-                    if not await session.handle.renew():
-                        raise HomeKitOperationError("authority_changed")
-                    session.last_renewal = now
-                self._source_time_remaining(session)
-                if session.capture_epoch != batch.capture_epoch:
-                    if session.capture_epoch is not None:
-                        _measure(session, "count", "epoch_changes")
-                    session.diagnostic_source_pts = session.diagnostic_output_pts = None
-                    session.diagnostic_keyframe_pts = None
-                    self._reset_video_recovery(session)
-                    session.capture_epoch = batch.capture_epoch
-                elif batch.resynchronized:
-                    self._rejoin_source(session)
-                self._check_recovery(session)
-                for packet in batch.packets:
+                if playout:
+                    packets = (await self._next_picture(session, playout, pending),)
+                else:
+                    packets = (await self._read_video(session)).packets
+                for packet in packets:
                     if packet.stream is not MediaStreamKind.VIDEO:
                         continue
-                    self._observe_source(session, packet)
-                    session.last_source = max(session.last_source, packet.received_at)
+                    if not playout:
+                        self._observe_source(session, packet)
+                        session.last_source = max(session.last_source, packet.received_at)
                     async with session.adapter_lock:
                         self._current(session)
                         if session.handle.capture_epoch != packet.capture_epoch:
                             break
-                        if self._clock() - packet.received_at > MAX_FRAME_AGE:
+                        if self._clock() - packet.received_at > self._video_age_limit(
+                            session, packet.rtp_timestamp, packet.received_at
+                        ):
+                            if pending is not None:
+                                pending.clear()
                             # A warm shared source may retain twelve seconds. Never
                             # spend codec time catching up with expired live input.
                             _measure(session, "count", "stale_input_batches")
@@ -1592,6 +1665,14 @@ class HomeKitLiveManager:
                             received_at=packet.received_at,
                             source_clocks=tuple(getattr(session.handle, "source_clocks", ())),
                         )
+                        if playout and playout.delay:
+                            playout.synchronize(
+                                session.timeline.presentation(
+                                    "video",
+                                    capture_epoch=packet.capture_epoch,
+                                    source_pts=packet.rtp_timestamp,
+                                ),
+                            )
                         generation = self._configuration_generation(session)
                         feed_started = self._clock()
                         _measure(session, "count", "adapter_feeds")
@@ -1641,7 +1722,9 @@ class HomeKitLiveManager:
                                 "source_age",
                                 max(0, self._clock() - receipt),
                             )
-                            if self._clock() - receipt > MAX_FRAME_AGE:
+                            if self._clock() - receipt > self._video_age_limit(
+                                session, output.timestamp, receipt
+                            ):
                                 _measure(session, "count", "stale_output_units")
                                 self._stale_access_unit(session, output)
                                 continue
@@ -1722,7 +1805,10 @@ class HomeKitLiveManager:
         if len(output.payload) > MAX_ACCESS_UNIT_BYTES:
             raise HomeKitOperationError("media_saturated")
         receipt = send_started if received_at is None else received_at
-        deadline = min(receipt + MAX_FRAME_AGE, send_started + MAX_ACCESS_UNIT_SECONDS)
+        deadline = min(
+            receipt + self._video_age_limit(session, output.timestamp, receipt),
+            send_started + MAX_ACCESS_UNIT_SECONDS,
+        )
         if self._clock() > deadline:
             _measure(session, "count", "access_unit_deadline_rejected")
             self._stale_access_unit(session, output)

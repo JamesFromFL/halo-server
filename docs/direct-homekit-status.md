@@ -398,6 +398,27 @@ variable for subsequently started services. To restore the default, use
 the daemon again. Keep the installed units unchanged. Managed activation
 and rollback reject drop-ins. No pairing changes are needed.
 
+### Optional live smoothing
+
+Live smoothing is off by default. Only `HALO_LIVE_SMOOTHING=1` in the
+daemon environment enables it. For an idle managed server, set the variable
+with `systemctl --user set-environment HALO_LIVE_SMOOTHING=1` and restart
+`halo-server.service`. To restore normal timing, run
+`systemctl --user unset-environment HALO_LIVE_SMOOTHING` and restart the
+daemon again. Both changes interrupt Halo briefly. This is a temporary
+user-manager setting that can disappear when the user manager restarts.
+
+The first picture goes straight to the encoder. Each view learns from its
+own delivery pauses and gradually adds up to 500 ms of live playout delay.
+Steady delivery lets the delay fall back to zero. Incoming sound follows
+the same presentation clock. Talkback, recording, snapshots and events
+bypass the hold. Longer pauses can still be visible.
+
+Compare `video.timings.source_receipt_step` and `video.timings.sent_frame_gap`
+in each recent live view. The second histogram counts the first packet of
+each completed picture. The `playout` fields report the switch and the
+current and peak delay in microseconds.
+
 Limits include eight prepared/active video sessions, two per camera, four managed
 encoders, one access unit in flight per worker, finite source/output/receiver
 watchdogs,8MiB source AUs and2MiB output AUs. Workers use one codec thread and a
