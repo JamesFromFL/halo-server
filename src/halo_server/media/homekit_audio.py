@@ -360,6 +360,7 @@ class AudioTrack:
         adapter_factory=None,
         decoder_factory=None,
         diagnostic_failure=None,
+        receiver_refused=None,
     ):
         self.request = request
         self._check, self._epoch, self._failure = check, epoch, failure
@@ -370,6 +371,7 @@ class AudioTrack:
         self._touch_feedback, self._last_seen = touch_feedback, last_feedback
         self._adapter_factory, self._decoder_factory = adapter_factory, decoder_factory
         self._diagnostic_failure = diagnostic_failure
+        self._receiver_refused = receiver_refused
         self._diagnostic_trace = None
         self._diagnostic_stream_id = 0
         self._controller, self._boot, self._scope = controller, boot, scope
@@ -665,6 +667,7 @@ class AudioTrack:
         self, packet, *, permission=None, epoch=None, fresh_until=None, generation=None
     ):
         deadline = self._clock() + SEND_SECONDS
+        retried = False
         while True:
             if self._retired:
                 raise HomeKitOperationError("authority_changed")
@@ -679,6 +682,14 @@ class AudioTrack:
                 if self.socket.send(packet) != len(packet):
                     raise HomeKitOperationError("media_failed")
                 return True
+            except ConnectionRefusedError:
+                if self._receiver_refused is None:
+                    raise
+                self._receiver_refused("audio_send")
+                if self._retired or retried:
+                    return False
+                retried = True
+                await asyncio.sleep(0.002)
             except BlockingIOError:
                 if self._clock() >= deadline:
                     raise HomeKitOperationError("media_saturated") from None
@@ -1330,7 +1341,14 @@ class AudioTrack:
             loop = asyncio.get_running_loop()
             window, count = self._clock(), 0
             while not self._retired:
-                protected = await loop.sock_recv(self.socket, 4096)
+                try:
+                    protected = await loop.sock_recv(self.socket, 4096)
+                except ConnectionRefusedError:
+                    if self._receiver_refused is None:
+                        raise
+                    self._receiver_refused("audio_feedback")
+                    await asyncio.sleep(0.01)
+                    continue
                 self._checked(None)
                 now = self._clock()
                 if now - window >= 1:

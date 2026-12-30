@@ -43,6 +43,7 @@ from halo_server.media.video_repair import RepairQueue, RepairRate
 PREPARE_SECONDS = 15.0
 SOURCE_SECONDS = 25.0
 RECEIVER_SECONDS = 60.0
+REFUSAL_SECONDS = 1.0
 CLEANUP_SECONDS = 7.0  # Outside the controller's six-second retirement.
 REOPEN_SECONDS = 2.25
 SEND_SECONDS = 0.25
@@ -199,6 +200,7 @@ def _video_metrics():
             "feedback_rejected",
             "feedback_rate_limited",
             "receiver_reports",
+            "receiver_refusals",
             "nack_requests",
             "nack_cache_misses",
             "nack_rate_limited",
@@ -301,6 +303,10 @@ class _VideoDeadline(RuntimeError):
     """A datagram cannot be admitted within its original source deadline."""
 
 
+class _DatagramRefused(RuntimeError):
+    """A protected datagram was never sent, even on the bounded retry."""
+
+
 class _RepairRateLimited(RuntimeError):
     """The independent rolling repair send budget is exhausted."""
 
@@ -353,6 +359,8 @@ class _Session:
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_source: float = 0
     last_feedback: float = 0
+    refusal_since: float | None = None
+    last_refusal: float | None = None
     last_renewal: float = 0
     output_base: int = field(default_factory=lambda: secrets.randbits(32))
     last_timestamp: int | None = None
@@ -742,6 +750,18 @@ class HomeKitLiveManager:
             raise HomeKitOperationError("session_conflict")
         return session
 
+    async def _join_retiring(self, scope):
+        closing = [
+            item.cleanup
+            for item in self._sessions.values()
+            if item.retired
+            and item.cleanup is not None
+            and not item.cleanup.done()
+            and (item.scope.profile_id, item.scope.camera_id) == (scope.profile_id, scope.camera_id)
+        ]
+        if closing:
+            await asyncio.wait(closing, timeout=REOPEN_SECONDS)
+
     async def prepare(
         self,
         boot,
@@ -763,17 +783,8 @@ class HomeKitLiveManager:
         # A HAP END releases its slot immediately. Do not overlap Ring owners
         # or keep the source warm. Join only already retiring sessions from
         # this camera, then check grants, tombstones and capacity afresh.
-        closing = [
-            item.cleanup
-            for item in self._sessions.values()
-            if item.retired
-            and item.cleanup is not None
-            and not item.cleanup.done()
-            and (item.scope.profile_id, item.scope.camera_id) == (scope.profile_id, scope.camera_id)
-        ]
-        if closing:
-            await asyncio.wait(closing, timeout=REOPEN_SECONDS)
-            self._authorized(boot, scope)
+        await self._join_retiring(scope)
+        self._authorized(boot, scope)
         self._prune_stopped()
         if (boot, session_id) in self._stopped:
             raise HomeKitOperationError("session_conflict")
@@ -877,9 +888,8 @@ class HomeKitLiveManager:
                     diagnostic_failure=lambda stage, code, error: self._trace_terminal(
                         session, stage, code, error
                     ),
-                    touch_feedback=lambda received_at: setattr(
-                        session, "last_feedback", received_at
-                    ),
+                    touch_feedback=lambda at: self._touch_feedback(session, at),
+                    receiver_refused=lambda stage: self._receiver_refused(session, stage),
                     last_feedback=lambda: session.last_feedback,
                     clock=self._clock,
                     adapter_factory=self._audio_adapter_factory,
@@ -978,6 +988,10 @@ class HomeKitLiveManager:
         from halo_server.media.transcode import AccessUnitAdapter, requested_comparison
 
         try:
+            self._current(session)
+            # The previous receiver can finish its refusal grace after
+            # PREPARE and before this START. Never wait on an active viewer.
+            await self._join_retiring(session.scope)
             self._current(session)
             authorized_at = self._clock()
             session.handle = await self.controller.open_live(
@@ -1154,7 +1168,26 @@ class HomeKitLiveManager:
             await self._settle_retirement(session)
             raise
 
+    @staticmethod
+    def _touch_feedback(session, at):
+        session.last_feedback = at
+        session.refusal_since = session.last_refusal = None
+
+    def _receiver_refused(self, session, stage):
+        if session.retired:
+            return
+        _measure(session, "count", "receiver_refusals")
+        now = self._clock()
+        # Connected UDP may report a previous datagram's ICMP error on
+        # either send or receive. Require fresh evidence over the full grace.
+        if session.last_refusal is None or now - session.last_refusal > REFUSAL_SECONDS:
+            session.refusal_since = now
+        session.last_refusal = now
+        if now - session.refusal_since >= REFUSAL_SECONDS:
+            self._end(session, "receiver_closed", stage=stage)
+
     async def _send(self, session, packet, *, epoch=None, deadline=None, repair=None):
+        retried = False
         retry_deadline = self._clock() + SEND_SECONDS
         if deadline is not None:
             retry_deadline = min(retry_deadline, deadline)
@@ -1174,6 +1207,12 @@ class HomeKitLiveManager:
                 if repair is not None:
                     session.repair_sends.record(self._clock(), len(packet))
                 return
+            except ConnectionRefusedError:
+                self._receiver_refused(session, "video_send")
+                if session.retired or retried:
+                    raise _DatagramRefused from None
+                retried = True
+                await asyncio.sleep(0.002)
             except BlockingIOError:
                 if self._clock() >= retry_deadline:
                     if deadline is not None and self._clock() >= deadline:
@@ -1610,6 +1649,11 @@ class HomeKitLiveManager:
                                                 packet.capture_epoch,
                                                 received_at=unit_receipt,
                                             )
+                            except _DatagramRefused:
+                                if not session.retired:
+                                    session.idr_requested = False
+                                    self._need_idr(session, bounded=session.trace_first_frame)
+                                break
                             except _SourceChanged:
                                 break
         except asyncio.CancelledError:
@@ -1870,6 +1914,10 @@ class HomeKitLiveManager:
                 try:
                     async with deadline:
                         protected = await loop.sock_recv(session.socket, 16 * 1024 + 65)
+                except ConnectionRefusedError:
+                    self._receiver_refused(session, "video_feedback")
+                    await asyncio.sleep(0.01)
+                    continue
                 except TimeoutError:
                     if not deadline.expired():
                         raise
@@ -1891,7 +1939,7 @@ class HomeKitLiveManager:
                     _measure(session, "count", "feedback_rejected")
                     continue
                 now = self._clock()
-                session.last_feedback = now
+                self._touch_feedback(session, now)
                 if session.diagnostic_trace is not None:
                     for report in feedback.receiver_reports:
                         _diagnostic(
@@ -1967,6 +2015,8 @@ class HomeKitLiveManager:
                     _measure(session, "count", "retransmit_packets")
                     _measure(session, "count", "retransmit_payload_bytes", cached[2])
                     _measure(session, "count", "retransmit_protected_bytes", len(cached[1]))
+                except _DatagramRefused:
+                    continue
                 except (_SourceChanged, _VideoDeadline, TimeoutError):
                     _measure(session, "count", "repair_deadline_rejected")
                 except _RepairRateLimited:
@@ -2012,7 +2062,10 @@ class HomeKitLiveManager:
                         now=pair.wall_time,
                         cname=session.timeline.cname,
                     )
-                    await self._send(session, session.secure.protect_rtcp(report))
+                    try:
+                        await self._send(session, session.secure.protect_rtcp(report))
+                    except _DatagramRefused:
+                        continue
                     if session.diagnostic_trace is not None:
                         _diagnostic(
                             session,
