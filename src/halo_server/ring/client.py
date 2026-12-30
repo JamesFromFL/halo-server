@@ -13,6 +13,7 @@ from typing import Any
 from halo_server.account_scope import AccountScope, new_profile_id
 from halo_server.camera_lighting import camera_lighting_receipt
 from halo_server.camera_privacy import ring_privacy_receipt
+from halo_server.media.formats import SNAPSHOT_FRESH_SECONDS, SnapshotSource
 from halo_server.ring.auth_refresh import RingSignInRequired
 from halo_server.ring.credentials import CredentialStore, CredentialStoreError
 from halo_server.ring.inventory import indexed_device, update_inventory
@@ -143,11 +144,14 @@ class RingClient:
         *,
         fresh: bool = False,
         admission: Callable[[], bool] | None = None,
+        homekit: bool = False,
     ) -> concurrent.futures.Future:
         """Submit one snapshot request to the client-owned Ring event loop."""
         if self._ring is None:
             raise RuntimeError("Not signed in to Ring")
-        return self.submit(self._async_snapshot_bytes(device, fresh=fresh, admission=admission))
+        return self.submit(
+            self._async_snapshot_bytes(device, fresh=fresh, admission=admission, homekit=homekit)
+        )
 
     def submit(self, coro) -> concurrent.futures.Future:
         """Submit work to the Ring event loop without blocking the caller."""
@@ -408,12 +412,19 @@ class RingClient:
         *,
         fresh: bool = False,
         admission: Callable[[], bool] | None = None,
-    ) -> bytes | None:
+        homekit: bool = False,
+    ) -> bytes | SnapshotSource | None:
         if self._ring is None or (admission is not None and not admission()):
             return None
         if self._snapshot_reader is None:
             self._snapshot_reader = SnapshotReader(self._ring)
-        return await self._snapshot_reader.fetch(device, fresh=fresh, admission=admission)
+        return await self._snapshot_reader.fetch(
+            device,
+            fresh=fresh,
+            admission=admission,
+            homekit=homekit,
+            fresh_attempts=SNAPSHOT_FRESH_SECONDS if homekit else 2,
+        )
 
     async def _async_close(self) -> None:
         ring = self._detach_session()

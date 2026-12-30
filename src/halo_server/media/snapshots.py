@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from halo_server.homekit.models import HomeKitOperationError, MediaScope
+from halo_server.media.formats import SnapshotSource
 from halo_server.media.manager import settle_owned
 
 MAX_JOBS = 2
@@ -21,7 +23,9 @@ CACHE_ENTRIES = 16
 IMAGE_SECONDS = 12.0
 CLIENT_SECONDS = 14.0
 RETIRE_SECONDS = 3.0
-CACHE_TTL = {"periodic": 5.0, "unknown": 2.0, "event": 1.0, "explicit": 0.0}
+# A later event must not reuse an earlier event's image.
+CACHE_TTL = {"periodic": 5.0, "unknown": 2.0, "event": 0.0, "explicit": 0.0}
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,9 @@ class SnapshotImage:
     # The SDK may fall back to its cached image even when fresh=True. Retrieval
     # time is deliberately not represented as a camera capture timestamp.
     capture_time: float | None = None
+    source: str = "unknown"
+    received_at: float | None = None
+    age_basis: str = "unknown"
 
 
 @dataclass
@@ -71,7 +78,44 @@ class HomeKitSnapshots:
         self._history: OrderedDict[tuple, float] = OrderedDict()
         self._cache: OrderedDict[tuple, SnapshotImage] = OrderedDict()
         self._cache_bytes = 0
+        self._last_image = self._last_event = None
+        self._old_events = 0
         self._closed = False
+
+    def diagnostics(self):
+        # Retain age at delivery, never the image or an identifying scope.
+        return {
+            "last_image": self._last_image,
+            "last_event": self._last_event,
+            "old_events": self._old_events,
+        }
+
+    def _delivered(self, image, requested):
+        captured = image.capture_time
+        age = None if captured is None else round(max(0.0, time.time() - captured), 3)
+        old = image.source == "ring_cached" or captured is None or captured < requested
+        self._last_image = {
+            "reason": image.reason,
+            "source": image.source,
+            "age_seconds": age,
+            "age_basis": image.age_basis,
+            "received_age_seconds": (
+                None
+                if image.received_at is None
+                else round(max(0.0, time.monotonic() - image.received_at), 3)
+            ),
+            "old": old,
+        }
+        if image.reason == "event":
+            self._last_event = self._last_image
+            if old:
+                self._old_events += 1
+                _LOGGER.warning(
+                    "HomeKit old event snapshot or unverified age: source=%s age_seconds=%s",
+                    image.source,
+                    age if age is not None else "unknown",
+                )
+        return image
 
     @property
     def pending_resources(self):
@@ -134,6 +178,7 @@ class HomeKitSnapshots:
     async def get(self, boot, scope, job_id, width, height, reason):
         from halo_server.media.jpeg import SnapshotConfiguration
 
+        requested = time.time()
         try:
             configuration = SnapshotConfiguration(width, height)
         except ValueError:
@@ -155,7 +200,7 @@ class HomeKitSnapshots:
         if image is not None:
             self._authorize(boot, scope)
             self._cache.move_to_end(key)
-            return image
+            return self._delivered(image, requested)
         job = self._jobs.get(key)
         if job is None:
             if len(self._jobs) >= MAX_JOBS:
@@ -185,7 +230,7 @@ class HomeKitSnapshots:
                 raise HomeKitOperationError("cancelled")
             image = job.task.result()
             self._authorize(boot, scope)
-            return image
+            return self._delivered(image, requested)
         finally:
             self._clients.pop(identity, None)
             job.clients -= 1
@@ -208,9 +253,14 @@ class HomeKitSnapshots:
                 self._authorize(boot, scope)
                 if job.retired:
                     raise HomeKitOperationError("cancelled")
+                if not isinstance(raw, SnapshotSource):
+                    raw = SnapshotSource(raw, "unknown")
                 job.worker = (self._worker_factory or SnapshotWorker)()
                 try:
-                    data = await job.worker.convert(raw, configuration)
+                    if raw.source == "live_keyframe":
+                        data = await job.worker.convert(raw.data, configuration, h264=True)
+                    else:
+                        data = await job.worker.convert(raw.data, configuration)
                 finally:
                     await self._close_worker(job)
                 self._authorize(boot, scope)
@@ -223,6 +273,10 @@ class HomeKitSnapshots:
                     self._clock(),
                     reason,
                     reason in {"event", "explicit"},
+                    raw.capture_time,
+                    raw.source,
+                    raw.received_at,
+                    raw.age_basis,
                 )
                 self._cache_image(job.key, image)
                 return image

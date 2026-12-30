@@ -10,7 +10,13 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from halo_server.media.jpeg import MAX_JPEG_BYTES, JpegError, SnapshotConfiguration, inspect_jpeg
+from halo_server.media.jpeg import (
+    H264_INPUT,
+    MAX_JPEG_BYTES,
+    JpegError,
+    SnapshotConfiguration,
+    inspect_jpeg,
+)
 from halo_server.media.manager import settle_owned
 from halo_server.media.worker_limits import worker_environment
 from halo_server.release_execution import python_worker_command
@@ -90,10 +96,13 @@ class SnapshotWorker:
         if self._closed:
             raise SnapshotCodecError("cleanup_pending")
 
-    async def convert(self, jpeg: bytes, configuration: SnapshotConfiguration) -> bytes:
+    async def convert(
+        self, data: bytes, configuration: SnapshotConfiguration, *, h264: bool = False
+    ) -> bytes:
         if (
-            not isinstance(jpeg, bytes)
-            or not 4 <= len(jpeg) <= MAX_JPEG_BYTES
+            not isinstance(data, bytes)
+            or not 4 <= len(data) <= MAX_JPEG_BYTES
+            or type(h264) is not bool
             or not isinstance(configuration, SnapshotConfiguration)
         ):
             raise SnapshotCodecError("invalid_image")
@@ -105,13 +114,18 @@ class SnapshotWorker:
                 await self._start()
                 process = self._process
                 process.stdin.write(
-                    struct.pack("!III", configuration.width, configuration.height, len(jpeg))
+                    struct.pack(
+                        "!III",
+                        configuration.width,
+                        configuration.height,
+                        len(data) | (H264_INPUT if h264 else 0),
+                    )
                 )
                 await process.stdin.drain()
-                for offset in range(0, len(jpeg), 65536):
+                for offset in range(0, len(data), 65536):
                     if self._closed:
                         raise SnapshotCodecError("cleanup_pending")
-                    process.stdin.write(jpeg[offset : offset + 65536])
+                    process.stdin.write(data[offset : offset + 65536])
                     await process.stdin.drain()
                 count = struct.unpack("!I", await process.stdout.readexactly(4))[0]
                 if not 1 <= count <= MAX_JPEG_BYTES + 1:

@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 
 MAX_JPEG_BYTES = 8 * 1024 * 1024
+H264_INPUT = 1 << 31  # Private worker length tag. Output is always JPEG.
 MAX_SOURCE_PIXELS = 8 * 1024 * 1024
 MAX_OUTPUT_PIXELS = 8_000_000
 MAX_SOURCE_SIDE = 8192

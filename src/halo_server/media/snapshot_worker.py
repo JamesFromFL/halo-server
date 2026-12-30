@@ -45,11 +45,11 @@ def write(body):
     sys.stdout.buffer.flush()
 
 
-def convert(data, configuration):
-    header = wire.inspect_jpeg(data)
+def convert(data, configuration, *, h264=False):
+    header = None if h264 else wire.inspect_jpeg(data)
     import av
 
-    decoder = av.CodecContext.create("mjpeg", "r")
+    decoder = av.CodecContext.create("h264" if h264 else "mjpeg", "r")
     decoder.thread_count = 1
     decoder.options = {"max_pixels": str(wire.MAX_SOURCE_PIXELS), "err_detect": "explode"}
     decoder.open()
@@ -59,14 +59,16 @@ def convert(data, configuration):
     if (
         len(frames) != 1
         or frames[0].is_corrupt
-        or (frames[0].width, frames[0].height) != (header.width, header.height)
+        or max(frames[0].width, frames[0].height) > wire.MAX_SOURCE_SIDE
+        or (h264 and not frames[0].key_frame)
+        or (header and (frames[0].width, frames[0].height) != (header.width, header.height))
     ):
         raise wire.JpegError()
     frame = frames[0]
     width, height = configuration.width, configuration.height
     # The native admission above proves the entire entropy payload before the
     # original baseline JPEG can cross this process boundary unchanged.
-    if header.baseline and (header.width, header.height) == (width, height):
+    if header and header.baseline and (header.width, header.height) == (width, height):
         return data
     scale = min(width / frame.width, height / frame.height)
     scaled_width = max(1, min(width, math.floor(frame.width * scale)))
@@ -125,10 +127,12 @@ def main():
     resource.setrlimit(resource.RLIMIT_CPU, (4, 4))
     resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
     width, height, length = struct.unpack("!III", read_exact(12))
+    h264 = bool(length & wire.H264_INPUT)
+    length &= ~wire.H264_INPUT
     configuration = wire.SnapshotConfiguration(width, height)
     if not 4 <= length <= wire.MAX_JPEG_BYTES:
         raise wire.JpegError()
-    write(b"J" + convert(read_exact(length), configuration))
+    write(b"J" + convert(read_exact(length), configuration, h264=h264))
 
 
 if __name__ == "__main__":

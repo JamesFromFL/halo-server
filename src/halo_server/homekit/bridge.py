@@ -1330,6 +1330,7 @@ class HomeKitBridge:
                 self._snapshots.cleanup_failures + self._broker.snapshot_cleanup_failures
             ),
             "snapshot_cache_bytes": self._snapshots.cache_bytes,
+            "snapshot_diagnostics": safe_diagnostics(self._snapshots),
             "bulk_resources": bulk.pending_resources if bulk is not None else 0,
             "bulk_cleanup_pending": bulk.cleanup_pending if bulk is not None else 0,
             "audio_settings_revision": self._audio_settings.revision,

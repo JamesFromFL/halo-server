@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import logging
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -23,7 +24,12 @@ from halo_server.homekit.models import (
     NativeInventory,
 )
 from halo_server.media.buffer import BufferRead, MediaStreamKind
-from halo_server.media.formats import MAX_SNAPSHOT_BYTES, MAX_TALKBACK_PCM_FRAME_BYTES
+from halo_server.media.formats import (
+    MAX_SNAPSHOT_BYTES,
+    MAX_TALKBACK_PCM_FRAME_BYTES,
+    SNAPSHOT_FRESH_SECONDS,
+    SnapshotSource,
+)
 from halo_server.media.manager import owned_thread, settle_owned
 
 MAX_LIVE_PER_CAMERA = 2
@@ -56,7 +62,7 @@ class HomeKitBackend(Protocol):
     ): ...
     async def snapshot(
         self, scope: MediaScope, fresh: bool, *, admission: Callable[[], bool]
-    ) -> bytes: ...
+    ) -> bytes | SnapshotSource: ...
     async def open_speaker(self, scope: MediaScope, *, admission: Callable[[], bool]): ...
     async def set_control(
         self, scope: MediaScope, control: str, on: bool, *, admission: Callable[[], bool]
@@ -578,16 +584,76 @@ class HomeKitController:
                 raise HomeKitOperationError("timeout") from None
             raise HomeKitOperationError("backend_failed") from None
 
-    async def snapshot(self, boot_id: str, scope: MediaScope, fresh: bool = False) -> bytes:
+    async def snapshot(
+        self, boot_id: str, scope: MediaScope, fresh: bool = False
+    ) -> bytes | SnapshotSource:
         if type(fresh) is not bool or not self._camera(scope).capabilities.snapshot:
             raise HomeKitOperationError("capability_unsupported")
         claim, _ = self._reserve(boot_id, scope, "snapshot", None, SNAPSHOT_SECONDS)
-        return await self._once(
-            claim,
-            lambda: self._backend.snapshot(
-                scope, fresh=fresh, admission=lambda: self._admission(claim)
-            ),
-        )
+
+        async def capture():
+            refresh = fresh
+            if fresh:
+                with self._lock:
+                    view = next(
+                        (
+                            c.handle
+                            for c in self._claims.values()
+                            if c.kind == "live"
+                            and c.scope == scope
+                            and c.handle is not None
+                            and self._valid(c)
+                        ),
+                        None,
+                    )
+                if view is not None:
+                    frame = await self._live_snapshot(claim, view)
+                    if frame is not None:
+                        return frame
+                    # Never start a second freshness window or wake the camera
+                    # after the viewer has closed. Allow a marked cached result.
+                    refresh = False
+            if not self._admission(claim):
+                raise HomeKitOperationError("authority_changed")
+            return await self._backend.snapshot(
+                scope, fresh=refresh, admission=lambda: self._admission(claim)
+            )
+
+        return await self._once(claim, capture)
+
+    async def _live_snapshot(self, claim, view):
+        # HomeKit supplies a reason but no event timestamp. Join at the next
+        # decodable boundary after authorization, never replay pre-policy history.
+        # Reading the buffer independently neither advances nor renews the view.
+        floor = time.monotonic()
+        requested = time.time()
+        deadline = floor + SNAPSHOT_FRESH_SECONDS
+        while time.monotonic() < deadline and view.is_current():
+            if not self._admission(claim):
+                raise HomeKitOperationError("authority_changed")
+            batch = await owned_thread(
+                view._claim.resource.buffer.read,
+                after_sequence=None,
+                timeout=0,
+                maximum_age=max(0.001, time.monotonic() - floor),
+            )
+            if batch.packets and batch.packets[0].received_at >= floor:
+                if not view.is_current() or view.capture_epoch != batch.capture_epoch:
+                    break
+                packet = batch.packets[0]
+                captured = _keyframe_time(packet, view.source_clocks)
+                if captured is None or captured >= requested:
+                    return SnapshotSource(
+                        packet.payload,
+                        "live_keyframe",
+                        captured,
+                        packet.received_at,
+                        "sender_report" if captured is not None else "unknown",
+                    )
+                # This IDR was still in flight at request time.
+                floor = packet.received_at + 1e-6
+            await asyncio.sleep(0.05)
+        return None
 
     async def set_control(self, boot_id: str, scope: MediaScope, control: str, on: bool) -> None:
         if (
@@ -620,10 +686,10 @@ class HomeKitController:
                     raise HomeKitOperationError(
                         "authority_changed", possibly_sent=claim.possibly_sent
                     )
-                if claim.kind == "snapshot" and (
-                    not isinstance(result, bytes) or not 0 < len(result) <= MAX_SNAPSHOT_BYTES
-                ):
-                    raise HomeKitOperationError("invalid_snapshot")
+                if claim.kind == "snapshot":
+                    image = result.data if isinstance(result, SnapshotSource) else result
+                    if not isinstance(image, bytes) or not 0 < len(image) <= MAX_SNAPSHOT_BYTES:
+                        raise HomeKitOperationError("invalid_snapshot")
                 return result
             except asyncio.CancelledError:
                 raise
@@ -790,6 +856,24 @@ class HomeKitController:
         with self._lock:
             self._closed = True
         await self.detach()
+
+
+def _keyframe_time(packet, clocks):
+    """Map the actual frame to a recent video sender report in the same epoch."""
+    now = time.time()
+    for clock in clocks:
+        if clock.kind != "video" or clock.capture_epoch != packet.capture_epoch:
+            continue
+        delta = (packet.rtp_timestamp - clock.rtp_timestamp) / 90000
+        if abs(delta) > 30 or abs(packet.received_at - clock.received_at - delta) > 1:
+            continue
+        captured = clock.sender_ntp / 2**32 - 2_208_988_800 + delta
+        # Resolve the NTP era only for plausible wall clocks. Ring may instead
+        # supply a relative time, which is not evidence of a capture date.
+        captured += round((now - captured) / 2**32) * 2**32
+        if 0 <= now - captured <= 30:
+            return captured
+    return None
 
 
 class NativeLiveHandle:

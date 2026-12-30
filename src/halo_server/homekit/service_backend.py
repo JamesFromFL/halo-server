@@ -18,7 +18,7 @@ from halo_server.homekit.models import (
     safe_display_text,
 )
 from halo_server.media.consumers import BufferedMediaConsumer
-from halo_server.media.formats import MAX_NATIVE_CAMERAS
+from halo_server.media.formats import MAX_NATIVE_CAMERAS, SnapshotSource
 from halo_server.media.leases import LeasePurpose
 from halo_server.media.ring_speaker import (
     VALIDATED_INTERCOM_VIDEO_KINDS,
@@ -383,7 +383,7 @@ class ServiceHomeKitBackend:
 
     async def snapshot(
         self, scope: MediaScope, fresh: bool, *, admission: Callable[[], bool]
-    ) -> bytes:
+    ) -> bytes | SnapshotSource:
         if type(fresh) is not bool:
             raise HomeKitOperationError("invalid_request")
         guard = self._guard(scope, admission, "snapshots")

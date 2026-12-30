@@ -65,6 +65,7 @@ from halo_server.incidents.coordinator import (
 )
 from halo_server.media.consumers import BufferedMediaConsumer
 from halo_server.media.expiry import ExpiryWorkers
+from halo_server.media.formats import SnapshotSource
 from halo_server.media.leases import LeasePurpose, maximum_session_seconds
 from halo_server.media.manager import CaptureRegistry, acquire_owned, owned_thread
 from halo_server.media.ring_media import validate_media_compatibility
@@ -3052,7 +3053,7 @@ class HaloService:
         *,
         admission: Callable[[], bool] | None = None,
         homekit: bool = False,
-    ) -> bytes:
+    ) -> bytes | SnapshotSource:
         admission = self._camera_privacy_admission(camera_id, "snapshot", homekit, admission)
         async with self._session_change_lock:
             client, device = self._active_ring_camera(camera_id)
@@ -3073,6 +3074,8 @@ class HaloService:
             _require_plugin_admission(admission)
             options = {"fresh": fresh}
             if getattr(client, "supports_snapshot_admission", False):
+                if homekit:
+                    options["homekit"] = True
                 options["admission"] = lambda: (
                     epoch == self._media_epoch
                     and self._media_client is client
@@ -3119,6 +3122,8 @@ class HaloService:
                 "Ring did not return a snapshot image",
                 status=502,
             )
+        if homekit and isinstance(snapshot, SnapshotSource):
+            return snapshot
         return bytes(snapshot)
 
     def _active_ring_camera(self, camera_id: str):

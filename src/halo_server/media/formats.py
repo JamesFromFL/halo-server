@@ -7,10 +7,11 @@ HomeKit output. No codec, dimensions or rate is inferred from a product name.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 MAX_CONTROL_BYTES = 64 * 1024
 MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
+SNAPSHOT_FRESH_SECONDS = 6
 MAX_INIT_BYTES = 1024 * 1024
 MAX_FRAGMENT_BYTES = 8 * 1024 * 1024
 MAX_STAGED_FRAGMENTS = 2
@@ -18,6 +19,26 @@ MAX_RECORDING_INTERLEAVE_SECONDS = 1
 MAX_TALKBACK_PCM_FRAME_BYTES = 1920
 MAX_VIDEO_DIMENSION = 8192
 MAX_NATIVE_CAMERAS = 256
+
+
+@dataclass(frozen=True)
+class SnapshotSource:
+    """One internal image and its provenance, never persisted or sent as metadata."""
+
+    data: bytes = field(repr=False)
+    source: str
+    capture_time: float | None = None  # Unix time from source, never retrieval time.
+    received_at: float | None = None  # Monotonic, for live frames without a camera clock.
+    age_basis: str = "unknown"
+
+    def __post_init__(self):
+        if self.source not in {"live_keyframe", "ring_fresh", "ring_cached", "unknown"}:
+            raise ValueError("invalid snapshot source")
+        if self.age_basis not in {"unknown", "ring_timestamp", "last_modified", "sender_report"}:
+            raise ValueError("invalid snapshot age basis")
+        for stamp in (self.capture_time, self.received_at):
+            if stamp is not None and (type(stamp) not in (float, int) or not math.isfinite(stamp)):
+                raise ValueError("invalid snapshot time")
 
 
 def _optional_integer(value, maximum: int, name: str) -> None:

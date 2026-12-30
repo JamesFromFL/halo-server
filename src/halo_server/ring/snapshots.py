@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from importlib.metadata import version
 from typing import Any
 from urllib.parse import urlsplit
@@ -25,6 +26,7 @@ import aiohttp
 from ring_doorbell.const import OAuth
 from ring_doorbell.exceptions import RingError
 
+from halo_server.media.formats import SNAPSHOT_FRESH_SECONDS, SnapshotSource
 from halo_server.ring.auth_refresh import check_refresh_response
 from halo_server.ring.power import MAINS_ONLY_KINDS
 
@@ -112,6 +114,23 @@ class _SnapshotScope:
     reason: str | None = None
     error_class: str = "none"
     success: bool = False
+    homekit: bool = False
+    timestamp: float | None = None
+    last_modified: float | None = None
+
+    def result(self, image):
+        if image is None or not self.homekit:
+            return image
+        # The SDK's timestamp poll has millisecond resolution. A contradictory
+        # image header is stronger evidence that a cache served an old JPEG.
+        captured = self.timestamp
+        basis = "ring_timestamp" if captured is not None else "unknown"
+        if self.last_modified is not None and (
+            captured is None or self.last_modified + 1 < captured
+        ):
+            captured = self.last_modified
+            basis = "last_modified"
+        return SnapshotSource(image, "ring_" + self.phase, captured, age_basis=basis)
 
 
 _snapshot_scope: ContextVar[_SnapshotScope | None] = ContextVar("halo_snapshot_scope", default=None)
@@ -291,7 +310,33 @@ class _SnapshotResponse:
                     self._response.close()
                     raise SnapshotError("Snapshot response exceeds size limit", reason="size_limit")
             self._body = bytes(result)
+            if (
+                self._budget is not None
+                and self._budget.homekit
+                and self._budget.http_status == 200
+            ):
+                self._observe_capture_time()
         return self._body
+
+    def _observe_capture_time(self):
+        # Auth discards response headers. Observe the existing bounded reads
+        # here, never POST a timestamp request merely to date a cached tile.
+        if self._stage == "timestamps":
+            self._budget.timestamp = None
+            with contextlib.suppress(
+                ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError
+            ):
+                rows = json.loads(self._body)["timestamps"]
+                if isinstance(rows, list) and len(rows) == 1:
+                    stamp = rows[0]["timestamp"]
+                    if type(stamp) in (int, float) and 0 < stamp <= time.time() * 1000:
+                        self._budget.timestamp = stamp / 1000
+        elif self._stage == "image":
+            self._budget.last_modified = None
+            with contextlib.suppress(ValueError, TypeError, KeyError, OverflowError, OSError):
+                modified = parsedate_to_datetime(self._response.headers["Last-Modified"])
+                if modified.tzinfo is not None and 0 < modified.timestamp() <= time.time():
+                    self._budget.last_modified = modified.timestamp()
 
     async def text(self, encoding="utf-8", **_kwargs) -> str:
         return (await self.read()).decode(encoding)
@@ -480,9 +525,13 @@ class SnapshotReader:
         *,
         fresh: bool = False,
         admission: Callable[[], bool] | None = None,
-    ) -> bytes | None:
+        homekit: bool = False,
+        fresh_attempts: int = SNAPSHOT_FRESH_SECONDS,
+    ) -> bytes | SnapshotSource | None:
         began = time.monotonic()
-        scope = _SnapshotScope(MAX_SNAPSHOT_BYTES, 4 * MAX_TIMESTAMP_BYTES, admission)
+        scope = _SnapshotScope(
+            MAX_SNAPSHOT_BYTES, 4 * MAX_TIMESTAMP_BYTES, admission, homekit=homekit
+        )
         scope.phase = "fresh" if fresh else "cached"
         if admission is not None and not admission():
             scope.reason = "authority_retired"
@@ -510,14 +559,28 @@ class SnapshotReader:
                     return None
                 if fresh:
                     try:
-                        image = await device.async_get_snapshot(retries=2, delay=1)
+                        # Reserve the remaining two seconds for a cached GET.
+                        async with asyncio.timeout(SNAPSHOT_FRESH_SECONDS):
+                            image = await device.async_get_snapshot(retries=fresh_attempts, delay=1)
                         if validated_snapshot_bytes(image) is not None:
                             scope.success = True
-                            return image
-                    except (RingError, SnapshotError, IndexError, KeyError, ValueError):
+                            return scope.result(image)
+                    except (
+                        RingError,
+                        SnapshotError,
+                        IndexError,
+                        KeyError,
+                        ValueError,
+                        TimeoutError,
+                    ):
                         # Malformed/empty SDK timestamp responses can still
                         # use the cache, within the same time/byte budget.
                         pass
+                    except (TypeError, OverflowError, RecursionError):
+                        # The SDK also divides timestamp fields directly, so
+                        # null or non-numeric values raise outside json.loads.
+                        if scope.stage != "timestamps":
+                            raise
                 from ring_doorbell.const import SNAPSHOT_ENDPOINT
 
                 if admission is not None and not admission():
@@ -531,6 +594,7 @@ class SnapshotReader:
                     _exception_reason(scope, exc)
                     if (
                         not fresh
+                        and not homekit
                         and scope.phase == "cached"
                         and scope.stage == "image"
                         and scope.http_status == 404
@@ -551,7 +615,7 @@ class SnapshotReader:
                     scope.success = image is not None
                     if image is None:
                         scope.reason = "invalid_jpeg"
-                    return image
+                    return scope.result(image)
                 scope.reason = _http_reason(scope)
         except asyncio.CancelledError as exc:
             _exception_reason(scope, exc)
