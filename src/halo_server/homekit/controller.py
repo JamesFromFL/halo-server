@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -43,6 +44,7 @@ MAX_READ_SECONDS = 1.0
 LIVE_VIDEO_MAX_AGE = 0.5
 MAX_HANDLE_WORK = 2
 _UNKNOWN_PRIVACY = object()
+_LOGGER = logging.getLogger(__name__)
 
 
 class HomeKitBackend(Protocol):
@@ -68,6 +70,7 @@ class _Camera:
     recording_floor: float = float("inf")
     recording_audio_floor: float = float("inf")
     upstream_privacy: object = None
+    snapshot_denial: str | None = None
 
 
 @dataclass(eq=False)
@@ -167,13 +170,38 @@ class HomeKitController:
             return _UNKNOWN_PRIVACY
 
     def _permits(self, entry, permission):
-        if not entry.policy.permits(permission):
-            return False
-        callback = getattr(self._backend, "permission_allowed", None)
-        try:
-            return callback is None or callback(entry.scope, permission) is True
-        except Exception:
-            return False
+        allowed = entry.policy.permits(permission)
+        if allowed:
+            callback = getattr(self._backend, "permission_allowed", None)
+            try:
+                allowed = callback is None or callback(entry.scope, permission) is True
+            except Exception:
+                allowed = False
+        if permission == "snapshots":
+            reason = None if allowed else self._snapshot_denial_reason(entry)
+            if reason is not None and entry.snapshot_denial != reason:
+                _LOGGER.warning("HomeKit snapshot denied by policy: %s", reason)
+            entry.snapshot_denial = reason
+        return allowed
+
+    def _snapshot_denial_reason(self, entry):
+        if not entry.policy.synchronized:
+            return "homekit_unsynchronized"
+        if not entry.policy.snapshots:
+            return "homekit_snapshots_disabled"
+        # Never interpolate arbitrary backend, camera or peer data into a log.
+        with contextlib.suppress(Exception):
+            reason = self._backend.snapshot_denial_reason(entry.scope)
+            if reason in {
+                "account_unavailable",
+                "ring_live_disabled",
+                "ring_motion_disabled",
+                "source_unknown",
+                "source_stale",
+                "privacy_pending",
+            }:
+                return reason
+        return "source_unknown"
 
     async def attach(self, boot_id: str, selected_scopes=()) -> NativeInventory:
         self._owner()
@@ -268,6 +296,8 @@ class HomeKitController:
             if entry.policy == policy:
                 return entry.scope
             entry.scope = replace(scope, privacy_generation=self._next_privacy())
+            if entry.policy.permits("snapshots") != policy.permits("snapshots"):
+                entry.snapshot_denial = None
             entry.policy = policy
             # Shared live/legacy history is not authority to replay footage
             # captured before this recording policy epoch was admitted.
@@ -296,6 +326,7 @@ class HomeKitController:
                 privacy = self._upstream_privacy(entry.scope)
                 if privacy != entry.upstream_privacy:
                     entry.upstream_privacy = privacy
+                    entry.snapshot_denial = None
                     entry.scope = replace(entry.scope, privacy_generation=self._next_privacy())
                     entry.policy = CameraPolicy()
                     entry.recording_floor = entry.recording_audio_floor = float("inf")

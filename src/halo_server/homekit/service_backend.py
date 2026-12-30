@@ -274,6 +274,22 @@ class ServiceHomeKitBackend:
             return False
         return self._service._camera_privacy_allowed(scope.camera_id, purpose, homekit=True)
 
+    def snapshot_denial_reason(self, scope: MediaScope) -> str:
+        service = self._service
+        client = service._media_client
+        if (
+            client is None
+            or not service._account_authority_current()
+            or not service._account_integrations_ready
+            or not client.is_authenticated
+        ):
+            return "account_unavailable"
+        privacy = service._camera_privacy.view(scope.camera_id)
+        if privacy["ring_snapshot_allowed"] is True:
+            return "privacy_pending"
+        # Audio is independent of still-image permission.
+        return privacy["reason"] or "source_unknown"
+
     def _guard(
         self, scope: MediaScope, admission: Callable[[], bool], permission: str | None = None
     ) -> Callable[[], bool]:

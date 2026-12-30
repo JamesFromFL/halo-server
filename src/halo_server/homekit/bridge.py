@@ -735,6 +735,10 @@ class HomeKitBridge:
             data = message["payload"]
             stage = data["code"].removeprefix("interop-")
             code = data["message"]
+            if stage == "snapshot" and code == "snapshot-policy-denied":
+                # The controller already reports this transition per camera,
+                # where the actual authority and reason are known.
+                return
             if (
                 self._broker.boot_id is not None
                 and message["boot_id"] == self._broker.boot_id
