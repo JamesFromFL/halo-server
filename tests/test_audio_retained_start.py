@@ -131,6 +131,11 @@ async def test_contiguous_startup_burst_resumes_pacing_after_retained_anchor_exp
             packet = source(i + 4, receipt)
             await track._audio_batch(NS(packets=(packet,), capture_epoch=1, resynchronized=False))
             await drain(track)
+            if i == 10:
+                # Source time is already 500 ms ahead of arrivals, beyond
+                # the 240 ms prefetch. Begin catchup before nearing expiry.
+                assert not track._retained_start
+                assert track.diagnostics()["metrics"]["counters"]["catchup_packets"] > 0
 
         counts = track.diagnostics()["metrics"]["counters"]
         assert counts["output_budget_rejected_packets"] == 0
@@ -140,6 +145,41 @@ async def test_contiguous_startup_burst_resumes_pacing_after_retained_anchor_exp
         assert max(b - a for a, b in zip(times, times[1:], strict=False)) <= 0.08
         rtp = [struct.unpack("!I", data[4:8])[0] for _, data in context.sent]
         assert [(ts - rtp[0]) % 2**32 for ts in rtp] == [i * 480 for i in range(65 * 3)]
+    finally:
+        await track.close()
+
+
+@pytest.mark.asyncio
+async def test_rapid_reopen_does_not_keep_starting_cold_converters_on_expiring_audio(monkeypatch):
+    context = setup(monkeypatch, cold=0.122)
+    track = context.track
+    track._view_started_at = 100
+    context.now[0] = 100.24
+    try:
+        await track._audio_batch(retained_batch())
+        await drain(track)
+        # 2.4 s of contiguous audio arrives in 200 ms, then returns to normal.
+        # A 122 ms cold converter costs more than two 60 ms source intervals.
+        # Preserve original receipts even while conversion and pacing run late.
+        for i in range(101):
+            receipt = 100.24 + min(i, 40) * 0.005 + max(i - 40, 0) * 0.06
+            # The next read has 50 ms of freshness left. Its predecessor's
+            # retained converter tail is already 10 ms beyond the limit.
+            available = receipt + 1.15 if i == 41 else receipt
+            context.now[0] = max(context.now[0], available)
+            packet = source(i + 4, receipt)
+            await track._audio_batch(NS(packets=(packet,), capture_epoch=1, resynchronized=False))
+            await drain(track)
+
+        counts = track.diagnostics()["metrics"]["counters"]
+        assert counts["adapter_recreates"] == 1
+        assert counts["source_prefix_discarded_packets"] == 3
+        # The extreme burst can force losses. The final two seconds must
+        # recover on the original clock, without hiding the missing samples.
+        rtp = [struct.unpack("!I", data[4:8])[0] for _, data in context.sent]
+        assert [(ts - rtp[0]) % 2**32 for ts in rtp[-100:]] == [
+            i * 480 for i in range(105 * 3 - 100, 105 * 3)
+        ]
     finally:
         await track.close()
 

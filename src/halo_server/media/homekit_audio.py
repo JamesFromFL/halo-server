@@ -45,6 +45,9 @@ MAX_CATCHUP_DATAGRAM_RATE = 100
 MAX_PACING_PACKET_CREDIT = 3
 CATCHUP_QUEUE_SAMPLES = 5760  # One maximum120ms Opus packet, in the48kHz clock.
 CATCHUP_AGE = 0.1
+# Restarting the native converter took up to 141 ms on a rapid reopen.
+# Keep enough of the original 1.2 s lifetime for startup and the first send.
+RESTART_HEADROOM = 0.2
 _LOGGER = logging.getLogger(__name__)
 _COUNTER_MAX = 2**31 - 1
 _SAMPLE_BINS = (120, 240, 480, 960, 1440, 1920, 2880, 5760)
@@ -410,6 +413,7 @@ class AudioTrack:
         self._capture_epoch = None
         self._input_spans = deque()
         self._input_end = None
+        self._restarting_after_expiry = False
         self._live_edge_pending = True
         self._submitted_any = False
         self._view_started_at = self._clock()
@@ -689,11 +693,13 @@ class AudioTrack:
         self._next_packet_at = 0
         self._input_spans.clear()
         self._input_end = None
+        self._restarting_after_expiry = False
         self._live_edge_pending = True
         self._clear_retained_start()
 
     def _clear_retained_start(self):
         self._retained_start = False
+        self._retained_prefetch = 0
         self._retained_anchor = None
         self._retained_expected_pts = None
 
@@ -720,6 +726,8 @@ class AudioTrack:
             self._metric("count", "adapter_recreates")
             self._input_spans.clear()
             self._input_end = None
+            self._restarting_after_expiry = True
+            self._clear_retained_start()
             return True
         return False
 
@@ -812,6 +820,7 @@ class AudioTrack:
                 self._adapter = None
                 self._input_spans.clear()
                 self._input_end = None
+                self._restarting_after_expiry = False
                 self._live_edge_pending = True
             if not self._may("live_audio"):
                 return False
@@ -885,6 +894,7 @@ class AudioTrack:
                 )
                 if retained_start:
                     self._retained_start = True
+                    self._retained_prefetch = startup_samples / 48000
             if self._live_edge_pending and packets and not retained_start:
                 self._clear_retained_start()
                 self._trace("count", "live_edge_skipped", len(packets) - 1)
@@ -935,6 +945,13 @@ class AudioTrack:
                     if self._clock() - packet.received_at > MAX_AUDIO_AGE:
                         ledger.record(input_index, "source_stale_discarded")
                         continue
+                if self._restarting_after_expiry:
+                    # A cold feed on the nearly expired tail can leave another
+                    # stale prefix and repeat the same restart on every read.
+                    if self._clock() - packet.received_at > MAX_AUDIO_AGE - RESTART_HEADROOM:
+                        ledger.record(input_index, "source_prefix_discarded")
+                        continue
+                    self._restarting_after_expiry = False
                 if self._input_end is not None and packet.rtp_timestamp != self._input_end:
                     self._input_spans.clear()
                 self._input_end = packet.rtp_timestamp + parse_opus(packet.payload).duration_samples
@@ -1162,15 +1179,18 @@ class AudioTrack:
             nominal_at = now
             if self._retained_start:
                 if self._retained_anchor is None or output.timestamp != self._retained_expected_pts:
-                    self._retained_anchor = output.timestamp, now
+                    self._retained_anchor = output.timestamp, now, received_at
                 self._retained_expected_pts = output.timestamp + output.duration
-                origin_pts, origin_at = self._retained_anchor
-                nominal_at = origin_at + (output.timestamp - origin_pts) / 48000
-                if nominal_at + CATCHUP_AGE >= received_at + MAX_AUDIO_AGE:
-                    # A burst can advance contiguous PTS faster than receipts.
-                    # Leave a catchup window before this schedule pushes even
-                    # fresh packets past their deadlines. Keep the original
-                    # receipts, RTP clock and pacing credit.
+                origin_pts, origin_at, origin_receipt = self._retained_anchor
+                elapsed = (output.timestamp - origin_pts) / 48000
+                nominal_at = origin_at + elapsed
+                # A burst can advance contiguous PTS faster than receipts.
+                # Preserve the original prefetch and ordinary arrival jitter,
+                # then let the bounded pacer catch up before packets expire.
+                if (
+                    elapsed - (received_at - origin_receipt) > self._retained_prefetch + CATCHUP_AGE
+                    or nominal_at + CATCHUP_AGE >= received_at + MAX_AUDIO_AGE
+                ):
                     self._clear_retained_start()
                     nominal_at = now
             if self._retained_start:
