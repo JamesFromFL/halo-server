@@ -204,7 +204,13 @@ class ChimeCommands:
 
     def _reason(self, key, *, acknowledging=False):
         state = self._states.get(key)
-        if not self.provider._active() or not self.provider._rest_valid or not self._valid:
+        if not self.provider._active():
+            return "source-unavailable"
+        # Keep the explicit retry reason when full discovery ages out before
+        # this Chime's own server-imposed deadline.
+        if not acknowledging and self.provider._monotonic() < self._retry_at.get(key, 0):
+            return "rate-limited"
+        if not self.provider._rest_valid or not self._valid:
             return "source-unavailable"
         if state is None:
             return "chime-unavailable"
@@ -214,8 +220,6 @@ class ChimeCommands:
             return "authorization-unknown"
         if acknowledging:
             return None if key in self._sound_active else "sound-not-active"
-        if self.provider._monotonic() < self._retry_at.get(key, 0):
-            return "rate-limited"
         if self._received is None or not 0 <= self.provider._monotonic() - self._received <= 30:
             return "chime-stale"
         if state.online is not True:

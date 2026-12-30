@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 from uuid import UUID
 
 import pytest
@@ -212,6 +213,175 @@ async def test_owner_TUI_selection_warm_controls_settings_and_literal_rows():
         control = next(call for call in client.calls if call[0] == "control")
         assert control[1:5] == (PROFILE, 2, "42", 7) and control[-2:] == ("light", True)
         assert "unknown" in str(app.query_one("#message", Static).render())
+
+
+@pytest.mark.parametrize("change", ["none", "light", "pairing"])
+async def test_siren_stop_reaches_client_while_on_pending_across_timer_refresh(monkeypatch, change):
+    from halo_server.tui import app as tui
+
+    monkeypatch.setattr(tui, "REFRESH_SECONDS", 0.25)
+    client = OwnerClient()
+    client.controls["cameras"][0]["has_siren"] = True
+    started, stopped, refreshed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release_on, release_stop = asyncio.Event(), asyncio.Event()
+    controls = client.camera_controls
+
+    async def refresh():
+        if started.is_set():
+            if change == "light":
+                client.controls["cameras"][0]["has_light"] = False
+            elif change == "pairing":
+                client.pairing["registry_revision"] = 15
+            refreshed.set()
+        return await controls()
+
+    async def hold(*args):
+        client.calls.append(args)
+        if args[-1]:
+            started.set()
+            await release_on.wait()
+            return {"status": "accepted", "code": "ok"}
+        stopped.set()
+        await release_stop.wait()
+        return {"status": "unknown", "code": "control_timeout"}
+
+    client.camera_control = hold
+    client.camera_controls = refresh
+    app = HaloTui(client)
+    async with app.run_test(size=(160, 60)) as pilot:
+        panel = app.query_one(HomeKitPanel)
+        selector = panel.query_one("#control-camera", Select)
+        selector.value = "42"
+        await pilot.pause()
+        on, stop = panel.query_one("#siren-on", Button), panel.query_one("#siren-off", Button)
+        on.press()
+        await asyncio.wait_for(started.wait(), 2)
+        assert not stop.disabled and on.disabled
+        await asyncio.wait_for(refreshed.wait(), 2)
+        assert selector.value == "42" and not stop.disabled
+        if change == "pairing":
+            assert panel.pairing is None and panel.view is None
+        stop.press()
+        await asyncio.wait_for(stopped.wait(), 2)
+        assert stop.disabled
+        stop.press()
+        release_stop.set()
+        await pilot.pause()
+        assert not stop.disabled
+        release_on.set()
+        await pilot.pause()
+        assert not panel._control_pending
+        assert [args[-1] for args in client.calls] == [True, False]
+        assert all(args[:4] == (PROFILE, 2, "42", 7) for args in client.calls)
+        assert all(args[-2] == "siren" for args in client.calls)
+        assert len({UUID(args[4]) for args in client.calls}) == 2
+        assert "accepted" not in str(app.query_one("#message", Static).render())
+
+
+@pytest.mark.parametrize("change", ["remove", "generation", "permission", "account", "profile"])
+async def test_control_refresh_never_retargets_a_siren_stop(change):
+    client = OwnerClient()
+    row = client.controls["cameras"][0]
+    row["has_siren"] = True
+    client.controls["cameras"].append(row | {"camera_id": "43"})
+    app = HaloTui(client)
+    async with app.run_test(size=(160, 60)) as pilot:
+        panel = app.query_one(HomeKitPanel)
+        selector = panel.query_one("#control-camera", Select)
+        selector.value = "42"
+        await pilot.pause()
+        row["name"] = "Updated"
+        client.controls["cameras"].reverse()
+        await app.action_refresh()
+        stop = panel.query_one("#siren-off", Button)
+        assert selector.value == "42" and not stop.disabled
+        if change == "remove":
+            client.controls["cameras"].remove(row)
+        elif change == "generation":
+            row["device_generation"] += 1
+        elif change == "permission":
+            row["has_siren"] = False
+        elif change == "account":
+            client.controls["account_generation"] += 1
+        elif change == "profile":
+            client.controls["profile_id"] = BOOT
+        await app.action_refresh()
+        assert selector.value is Select.NULL and stop.disabled
+        await panel.on_button_pressed(Button.Pressed(stop))
+        await pilot.pause()
+        assert not client.calls
+
+
+async def test_stop_during_admin_connection_fences_unsent_siren_start(tmp_path, monkeypatch):
+    from halo_server import owner_client
+
+    # Use the production client and its final check before the socket write.
+    app = HaloTui(tmp_path / "unused.sock")
+    client = OwnerClient()
+    client.controls["cameras"][0]["has_siren"] = True
+    for method in (
+        "status",
+        "configuration_get",
+        "camera_controls",
+        "homekit_cameras",
+        "homekit_recording_cameras",
+        "homekit_pairing_list",
+    ):
+        monkeypatch.setattr(app._client, method, getattr(client, method))
+    connecting, release, sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    connections, writes = [], []
+
+    class Pipe:
+        def write(self, data):
+            self.request = json.loads(data)
+            writes.append(self.request["params"])
+            sent.set()
+
+        async def drain(self):
+            pass
+
+        async def readline(self):
+            return (
+                json.dumps(
+                    {
+                        "version": owner_client.ADMIN_PROTOCOL_VERSION,
+                        "ok": True,
+                        "id": self.request["id"],
+                        "result": {"status": "accepted", "code": "ok"},
+                    }
+                ).encode()
+                + b"\n"
+            )
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    async def connect(*args, **kwargs):
+        pipe = Pipe()
+        connections.append(pipe)
+        if len(connections) == 1:
+            connecting.set()
+            await release.wait()
+        return pipe, pipe
+
+    monkeypatch.setattr(asyncio, "open_unix_connection", connect)
+    async with app.run_test(size=(160, 60)) as pilot:
+        panel = app.query_one(HomeKitPanel)
+        panel.query_one("#control-camera", Select).value = "42"
+        await pilot.pause()
+        panel.query_one("#siren-on", Button).press()
+        await asyncio.wait_for(connecting.wait(), 2)
+        panel.query_one("#siren-off", Button).press()
+        await asyncio.wait_for(sent.wait(), 2)
+        release.set()
+        await pilot.pause()
+        assert not panel._control_pending and not panel._stop_pending
+        assert "accepted" in str(app.query_one("#message", Static).render())
+        assert len(connections) == 2 and len(writes) == 1
+        assert writes[0]["camera_id"] == "42" and writes[0]["enabled"] is False
 
 
 @pytest.mark.asyncio

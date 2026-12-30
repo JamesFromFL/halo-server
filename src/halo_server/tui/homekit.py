@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -17,6 +18,28 @@ from halo_server.tui.client import AdminClient, AdminClientError
 from halo_server.tui.support import write_support_report
 
 PAIRING_REVEAL_SECONDS = 60.0
+CONTROL_ACTIONS = {"light-on", "light-off", "siren-on", "siren-off"}
+
+
+@dataclass(frozen=True)
+class _ControlTarget:
+    profile_id: str
+    account_generation: int
+    camera_id: str
+    device_generation: int
+    has_light: bool
+    has_siren: bool
+
+    def supports(self, control):
+        return self.has_light if control == "light" else self.has_siren
+
+    def retains_selection(self, previous):
+        if previous is None:
+            return False
+        # A change to light support must not take away a valid siren Stop.
+        if self.has_siren:
+            previous = replace(previous, has_light=self.has_light)
+        return self == previous
 
 
 class HomeKitPanel(Vertical):
@@ -39,6 +62,9 @@ class HomeKitPanel(Vertical):
         self.controls: dict[str, Any] | None = None
         self.configuration: dict[str, Any] | None = None
         self._busy = False
+        self._control_pending = False
+        self._stop_pending = False
+        self._latest_control = None
         self._status_identity = None
         self._camera_id = None
         self._secret_identity = None
@@ -135,6 +161,8 @@ class HomeKitPanel(Vertical):
         )
         if identity != self._status_identity:
             self.clear_secret()
+        if self._status_identity is not None and self._status_identity[:2] != identity[:2]:
+            self._set_controls(None)
         self._status_identity = identity
         self.query_one("#homekit-summary", Static).update(
             Text(
@@ -149,13 +177,7 @@ class HomeKitPanel(Vertical):
         if self.configuration is None or not self._draft_changed():
             self.configuration = configuration
             self._render_configuration()
-        self.controls = await self.client.camera_controls()
-        self.query_one("#control-camera", Select).set_options(
-            [
-                (Text(str(row.get("name") or row["camera_id"])), row["camera_id"])
-                for row in self.controls["cameras"]
-            ]
-        )
+        self._set_controls(await self.client.camera_controls())
         try:
             view = await self.client.homekit_cameras()
             recording = await self.client.homekit_recording_cameras()
@@ -173,10 +195,22 @@ class HomeKitPanel(Vertical):
             != (pairing["profile_id"], pairing["account_generation"])
             or (view["profile_id"], view["account_generation"])
             != (recording["profile_id"], recording["account_generation"])
-            or view["revision"] != pairing["registry_revision"]
+            or self.controls is None
+            or (view["profile_id"], view["account_generation"])
+            != (self.controls["profile_id"], self.controls["account_generation"])
         ):
             self.clear_secret()
+            self._set_controls(None)
             raise AdminClientError("configuration_conflict", "Camera view changed; refresh")
+        if view["revision"] != pairing["registry_revision"]:
+            # Inconsistent pairing pages invalidate setup, not the independently
+            # refreshed list of owner controls for this same account.
+            self.clear_secret()
+            self.view = self.recording = self.pairing = None
+            self.query_one("#homekit-cameras", DataTable).clear()
+            self._buttons()
+            self.app._message("Camera view changed; refresh", error=True)
+            return
         secret_identity = self._current_secret_identity(view, pairing)
         if secret_identity != self._current_secret_identity():
             self.clear_secret()
@@ -186,11 +220,33 @@ class HomeKitPanel(Vertical):
 
     def unavailable(self):
         self.clear_secret()
-        self.view = self.recording = self.pairing = self.controls = self.configuration = None
+        self.view = self.recording = self.pairing = self.configuration = None
         self.query_one("#homekit-cameras", DataTable).clear()
-        self.query_one("#control-camera", Select).set_options([])
+        self._set_controls(None)
         self.query_one("#mode-summary", Static).update(Text("Saved/applied settings: unavailable"))
         self._buttons()
+
+    def _set_controls(self, controls):
+        selector = self.query_one("#control-camera", Select)
+        selected = selector.value
+        previous = _control_target(self.controls, selected)
+        self.controls = controls
+        current = _control_target(controls, selected)
+        selector.set_options(
+            [
+                (Text(str(row.get("name") or row["camera_id"])), row["camera_id"])
+                for row in (controls or {}).get("cameras", [])
+            ]
+        )
+        if current is not None and current.retains_selection(previous):
+            selector.value = selected
+        else:
+            self._latest_control = None
+        self._buttons()
+
+    def siren_start_current(self, operation):
+        # The socket may still be connecting when Stop or a scope change lands.
+        return self._latest_control == operation and self._control_pending
 
     def _current_secret_identity(self, view=None, pairing=None):
         view, pairing = view or self.view, pairing or self.pairing
@@ -277,10 +333,7 @@ class HomeKitPanel(Vertical):
             "homekit-reveal",
             "homekit-hide",
             "homekit-reset",
-            "light-on",
-            "light-off",
-            "siren-on",
-            "siren-off",
+            *CONTROL_ACTIONS,
             "owner-doctor",
             "owner-support",
         }:
@@ -289,10 +342,21 @@ class HomeKitPanel(Vertical):
         if action == "homekit-hide":
             self.clear_secret()
             return
-        if self._busy or getattr(self.app, "_busy", False):
+        if action in CONTROL_ACTIONS:
+            self._start_control(action)
+            return
+        if (
+            self._busy
+            or self._control_pending
+            or self._stop_pending
+            or getattr(self.app, "_busy", False)
+        ):
             return
         self._busy = True
         self._buttons()
+        self.run_worker(self._run_action(action))
+
+    async def _run_action(self, action):
         try:
             await self._action(action)
         except (AdminClientError, OSError, ValueError) as error:
@@ -300,6 +364,52 @@ class HomeKitPanel(Vertical):
             self.app._message(str(error), error=True)
         finally:
             self._busy = False
+            self._buttons()
+
+    def _start_control(self, action):
+        if self.query_one("#" + action, Button).disabled:
+            return
+        target = _control_target(self.controls, self.query_one("#control-camera", Select).value)
+        if target is None:
+            return
+        operation = str(uuid4())
+        self._latest_control = operation
+        if action == "siren-off":
+            self._stop_pending = True
+        else:
+            self._control_pending = True
+        self._buttons()
+        # Awaiting the RPC in Textual's message handler would queue Stop behind On.
+        return self.run_worker(self._send_control(action, target, operation))
+
+    async def _send_control(self, action, target, operation):
+        control, value = action.split("-")
+        try:
+            if self._latest_control != operation or not target.supports(control):
+                return
+            result = await self.client.camera_control(
+                target.profile_id,
+                target.account_generation,
+                target.camera_id,
+                target.device_generation,
+                operation,
+                control,
+                value == "on",
+            )
+            if self._latest_control == operation:
+                self.app._message(
+                    f"Control result: {result['status']} ({result.get('code', '')}). "
+                    "Unknown results are not retried.",
+                    error=result["status"] != "accepted",
+                )
+        except (AdminClientError, OSError, ValueError) as error:
+            if self._latest_control == operation:
+                self.app._message(str(error), error=True)
+        finally:
+            if action == "siren-off":
+                self._stop_pending = False
+            else:
+                self._control_pending = False
             self._buttons()
 
     async def _action(self, action):
@@ -331,23 +441,10 @@ class HomeKitPanel(Vertical):
             write_support_report(Path(output).expanduser(), await self.client.support_report())
             self.app._message("Sanitized support report saved in a private new file")
             return
-        if action in {"light-on", "light-off", "siren-on", "siren-off"}:
-            camera_id = self.query_one("#control-camera", Select).value
-            row = _row(self.controls, camera_id)
-            result = await self.client.camera_control(
-                self.controls["profile_id"],
-                self.controls["account_generation"],
-                row["camera_id"],
-                row["device_generation"],
-                str(uuid4()),
-                action.split("-")[0],
-                action.endswith("-on"),
-            )
-            self.app._message(
-                f"Control result: {result['status']} ({result.get('code', '')}). "
-                "Unknown results are not retried.",
-                error=result["status"] != "accepted",
-            )
+        if action in CONTROL_ACTIONS:
+            worker = self._start_control(action)
+            if worker is not None:
+                await worker.wait()
             return
         row = _row(self.view, self._camera_id)
         if action in {"homekit-select", "homekit-deselect"}:
@@ -445,9 +542,15 @@ class HomeKitPanel(Vertical):
     def _buttons(self):
         if not self.is_mounted:
             return
-        busy = self._busy or getattr(self.app, "_busy", False)
+        busy = (
+            self._busy
+            or self._control_pending
+            or self._stop_pending
+            or getattr(self.app, "_busy", False)
+        )
         for button in self.query(Button):
-            button.disabled = busy
+            if button.id not in CONTROL_ACTIONS:
+                button.disabled = busy
         self.query_one("#save-configuration", Button).disabled = busy or self.configuration is None
         for suffix in ("select", "deselect", "warm-on", "warm-off", "reveal", "reset"):
             self.query_one("#homekit-" + suffix, Button).disabled = (
@@ -498,19 +601,36 @@ class HomeKitPanel(Vertical):
         self.query_one("#homekit-reset", Button).label = (
             "Resume reset" if paired.get("pending_reset") else "Reset pairing"
         )
+        selector = self.query_one("#control-camera", Select)
+        selector.disabled = self._control_pending or self._stop_pending
+        target = _control_target(self.controls, selector.value)
         for control in ("light", "siren"):
-            value = self.query_one("#control-camera", Select).value
-            row = next(
-                (r for r in (self.controls or {}).get("cameras", []) if r["camera_id"] == value), {}
-            )
             for suffix in ("on", "off"):
-                self.query_one(f"#{control}-{suffix}", Button).disabled = (
-                    busy or row.get("has_" + control) is not True
+                action = f"{control}-{suffix}"
+                self.query_one("#" + action, Button).disabled = (
+                    (self._stop_pending if action == "siren-off" else busy)
+                    or target is None
+                    or not target.supports(control)
                 )
 
     def on_select_changed(self, event: Select.Changed):
         if event.select.id == "control-camera":
             self._buttons()
+
+
+def _control_target(page, camera_id):
+    if page is not None:
+        for row in page["cameras"]:
+            if row["camera_id"] == camera_id:
+                return _ControlTarget(
+                    page["profile_id"],
+                    page["account_generation"],
+                    camera_id,
+                    row["device_generation"],
+                    row.get("has_light") is True,
+                    row.get("has_siren") is True,
+                )
+    return None
 
 
 def _row(page, camera_id):

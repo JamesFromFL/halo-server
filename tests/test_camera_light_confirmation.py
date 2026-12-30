@@ -14,6 +14,8 @@ from test_homekit_broker import request
 from test_homekit_selection import selected_bridge
 from test_native_service import Camera, service_fixture
 
+from halo_server.api.plugin import PluginCameraOperationError
+from halo_server.camera_lighting import camera_lighting_view
 from halo_server.homekit.models import HomeKitOperationError
 from halo_server.ring.client import RingClient
 from halo_server.ring.lighting import client_lighting
@@ -185,7 +187,7 @@ async def test_get_begun_during_write_cannot_confirm_when_post_ack_get_fails(
         else:
             finish_get.set()
             await normal_refresh
-            assert service._observed_camera_controls("42", camera)[0] is True
+            assert service._observed_camera_controls("42", camera)[0] is None
             acknowledge.set()
         await command
         assert reads == [1, 2]
@@ -197,6 +199,87 @@ async def test_get_begun_during_write_cannot_confirm_when_post_ack_get_fails(
         acknowledge.set()
         finish_get.set()
         await asyncio.gather(normal_refresh, command, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["lost", "rejected", "cancelled"])
+@pytest.mark.parametrize("read_before_send", [False, True])
+async def test_crossed_get_cannot_restore_light_after_unacknowledged_write(
+    tmp_path, outcome, read_before_send
+):
+    camera, other = Camera(), Camera("43")
+    service, client, _ = service_fixture(tmp_path, cameras=[camera, other])
+    camera.lights = other.lights = "off"
+    sent, complete, sampled, publish, retired = (asyncio.Event() for _ in range(5))
+    actual = False
+    reads = []
+
+    async def write(value):
+        nonlocal actual
+        camera.light_values.append(value)
+        sent.set()
+        try:
+            await complete.wait()
+            if outcome == "rejected":
+                raise RuntimeError("synthetic device rejection")
+            actual = value
+            raise TimeoutError("synthetic lost response")
+        except asyncio.CancelledError:
+            actual = value
+            raise
+        finally:
+            retired.set()
+
+    async def update():
+        reads.append(actual)
+        sampled.set()
+        await publish.wait()
+        camera.lights = camera._attrs["led_status"] = "on" if reads[-1] else "off"
+
+    async def old_get():
+        if not read_before_send:
+            await sent.wait()
+        await client._async_refresh_devices(None, -1)
+
+    camera.async_set_light = write
+    install_inventory(service, client, update)
+    older = asyncio.create_task(old_get())
+    if read_before_send:
+        await sampled.wait()
+    command = asyncio.create_task(service._set_camera_control("42", "light", True))
+    try:
+        await sent.wait()
+        await sampled.wait()
+        if outcome == "cancelled":
+            command.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await command
+        else:
+            complete.set()
+            with pytest.raises(PluginCameraOperationError) as error:
+                await command
+            assert error.value.code == (
+                "control_failed" if outcome == "rejected" else "control_timeout"
+            )
+        await retired.wait()
+        publish.set()
+        await older
+        service._remember_control_observations(client)
+        assert reads == [False]
+        assert service._observed_camera_controls("42", camera)[0] is None
+        assert camera_lighting_view(service, "42", camera)["light"] is None
+        assert service._observed_camera_controls("43", other)[0] is False
+
+        await client._async_refresh_devices(None, -1)
+        service._remember_control_observations(client)
+        assert actual is (outcome != "rejected")
+        assert reads == [False, actual] and camera.light_values == [True]
+        assert service._observed_camera_controls("42", camera)[0] is actual
+        assert camera_lighting_view(service, "42", camera)["light"] is actual
+    finally:
+        complete.set()
+        publish.set()
+        await asyncio.gather(older, command, return_exceptions=True)
 
 
 @pytest.mark.asyncio

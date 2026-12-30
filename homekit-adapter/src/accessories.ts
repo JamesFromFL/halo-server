@@ -3,7 +3,7 @@ import { CameraAccessory, type AccessoryIdentity, type MotionState } from "./cam
 import { ProtocolError, type AccountScope, type AccessoryPublicationStatus, type JsonObject, type MediaScope, type PairingIdentity, type PairingStatus, type PairingReveal, type PairingReset } from "./protocol.js";
 import { pairingSnapshot } from "./pairing.js";
 import { pairingRevision } from "./storage.js";
-import { PolicyUnavailableError, type AdapterSession } from "./session.js";
+import { PolicyUnavailableError, REQUEST_TIMEOUT_MS, type AdapterSession } from "./session.js";
 import type { PairingStore } from "./storage.js";
 
 export interface AccessoryConfigurationPage {
@@ -35,9 +35,10 @@ interface Managed { camera: CameraAccessory; published: boolean; listening: bool
 interface EventState extends MotionState { scope: MediaScope; epoch: string; sequence: number; ttl_ms: number; expires_at_ms: number }
 interface ReceivedEventState extends EventState { expiresAt: number }
 interface CameraEvent { scope: MediaScope; epoch: string; sequence: number; event_id: string; type: "doorbell"; ttl_ms: number; expires_at_ms: number }
+const MAX_PENDING_PRESSES = 16;
 interface EventSync { scope: AccountScope | null; epoch: string; sequence: number; accepted: boolean; code: string }
 export interface AccessoryManagerOptions {
-  session: Pick<AdapterSession, "cameras" | "inventoryComplete" | "accountScope"> & Partial<Pick<AdapterSession, "camera" | "quiesce">>;
+  session: Pick<AdapterSession, "cameras" | "inventoryComplete" | "accountScope"> & Partial<Pick<AdapterSession, "camera" | "quiesce" | "isClosed">>;
   store?: PairingStore;
   publisher?: AccessoryPublisher;
   syncEvents: (scope: AccountScope | null, epoch: string | null, sequence: number) => Promise<JsonObject>;
@@ -61,6 +62,8 @@ export class AccessoryManager {
   private readonly states = new Map<string, ReceivedEventState>();
   private readonly lastPress = new Map<string, number>();
   private readonly pressIds = new Set<string>();
+  private pendingPresses: CameraEvent[] = [];
+  private refreshTimer: NodeJS.Timeout | null = null;
   private configuration: Configuration | null = null;
   private pending: PendingConfiguration | null = null;
   private configurationTimer: NodeJS.Timeout | null = null;
@@ -251,11 +254,37 @@ export class AccessoryManager {
   /** Fence events synchronously before any queued graph mutation or IPC await. */
   invalidate(): void {
     this.publicationFenced = true; this.notifyStatus();
-    this.eventToken++; this.eventSynchronized = false; this.states.clear(); this.lastPress.clear();
-    for (const managed of this.managed.values()) {
-      if (managed.stateTimer) clearTimeout(managed.stateTimer);
-      managed.stateTimer = null; managed.camera.applyState(unknownState);
+    const session = this.options.session;
+    if (!this.closed && !this.failed && !this.pending && !session.isClosed && !session.inventoryComplete &&
+        this.configuration?.scope && sameAccount(this.configuration.scope, session.accountScope)) {
+      this.pauseEvents();
+    } else {
+      this.eventToken++; this.clearEvents();
     }
+  }
+
+  /** A metadata refresh alone is not a motion-off edge. Keep the original
+   * per-camera expiry running, without letting repeated resets extend it. */
+  private pauseEvents(): void {
+    this.eventToken++;
+    if (this.eventSynchronized && !this.refreshTimer)
+      this.refreshTimer = setTimeout(() => this.clearEvents(), REQUEST_TIMEOUT_MS);
+    this.eventSynchronized = false;
+  }
+  private forgetEvents(id: string): void {
+    this.states.delete(id); this.lastPress.delete(id);
+    this.pendingPresses = this.pendingPresses.filter(press => press.scope.camera_id !== id);
+    const managed = this.managed.get(id);
+    if (!managed) return;
+    if (managed.stateTimer) clearTimeout(managed.stateTimer);
+    managed.stateTimer = null;
+    managed.camera.applyState(unknownState);
+  }
+  private clearEvents(): void {
+    this.eventSynchronized = false;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null; this.pendingPresses = [];
+    for (const id of this.managed.keys()) this.forgetEvents(id);
   }
 
   reconcile(): Promise<void> {
@@ -303,7 +332,7 @@ export class AccessoryManager {
         if (!camera || !sameAccount(camera.scope, config.scope)) continue;
       }
       if (managed && key(managed.camera.scope) !== key(camera.scope)) {
-        this.invalidate();
+        this.pauseEvents(); this.forgetEvents(identity.camera_id);
         managed.camera.update(camera);
       }
       if (!managed) {
@@ -326,13 +355,18 @@ export class AccessoryManager {
         // A reset may land after the inventory snapshot or a preceding camera's
         // await. Leave only this camera unavailable until the next inventory
         // callback; do not retire the entire accessory manager.
-        managed.camera.applyState(unknownState);
+        this.forgetEvents(identity.camera_id);
         continue;
       }
       if (this.closed || config !== this.configuration || config.generation !== this.generation) return;
       const refreshed = this.options.session.cameras().find(value => value.scope.camera_id === identity.camera_id);
       if (refreshed && refreshed.scope.device_generation === managed.camera.scope.device_generation &&
-          sameAccount(refreshed.scope, managed.camera.scope)) managed.camera.update(refreshed);
+          sameAccount(refreshed.scope, managed.camera.scope)) {
+        if (key(refreshed.scope) !== key(managed.camera.scope)) {
+          this.pauseEvents(); this.forgetEvents(identity.camera_id);
+        }
+        managed.camera.update(refreshed);
+      }
       if (!managed.published && config.media_ready && this.options.publisher?.mediaReady) {
         const generation = this.generation;
         // Retain the claim even when an asynchronous publish partially fails.
@@ -353,16 +387,15 @@ export class AccessoryManager {
   }
   private async retire(id: string, managed: Managed): Promise<void> {
     managed.camera.retire();
+    this.forgetEvents(id);
     managed.listening = false; managed.advertised = false; this.notifyStatus();
     await managed.camera.closeStreams();
-    if (managed.stateTimer) clearTimeout(managed.stateTimer);
-    managed.stateTimer = null;
     if (managed.published) {
       if (!this.options.publisher) throw new ProtocolError("accessory-cleanup-pending");
       await this.options.publisher.unpublish(managed.camera);
       managed.published = false;
     }
-    this.managed.delete(id); this.states.delete(id); this.lastPress.delete(id);
+    this.managed.delete(id);
   }
   private async retireAll(): Promise<void> {
     for (const [id, managed] of this.managed) await this.retire(id, managed);
@@ -381,11 +414,29 @@ export class AccessoryManager {
         const reply = await this.options.syncEvents(config.scope, this.eventEpoch, this.eventBaseline) as unknown as EventSync;
         if (this.closed || token !== this.eventToken || config !== this.configuration) { this.syncAgain = true; continue; }
         if (!reply.accepted || reply.code !== "ok" || !sameAccount(reply.scope, config.scope)) throw new ProtocolError("event-sync-rejected");
+        const session = this.options.session;
+        if (!session.inventoryComplete || !sameAccount(config.scope, session.accountScope)) { this.clearEvents(); return; }
+        const current = new Map(session.cameras().map(camera => [camera.scope.camera_id, key(camera.scope)]));
+        if (this.refreshTimer) clearTimeout(this.refreshTimer);
+        this.refreshTimer = null;
+        // A new epoch's snapshot may already have replaced the old state.
+        // Sequence numbers restart independently of that snapshot's arrival.
+        if (reply.epoch !== this.eventEpoch) this.lastPress.clear();
         this.eventEpoch = reply.epoch; this.eventBaseline = reply.sequence; this.eventSynchronized = true;
-        for (const [id, state] of this.states) if (state.epoch === this.eventEpoch) this.applyState(id, state);
+        for (const [id, state] of this.states) {
+          if (state.epoch !== this.eventEpoch || current.get(id) !== key(state.scope)) this.forgetEvents(id);
+          else this.applyState(id, state);
+        }
+        // The ACK cursor can include a press already received during pagination.
+        // Only those live IDs may cross it, after full scope and TTL revalidation.
+        for (const press of this.pendingPresses.splice(0)) {
+          if (press.expires_at_ms > this.now() && press.epoch === this.eventEpoch && this.eventSynchronized &&
+              current.get(press.scope.camera_id) === key(press.scope))
+            this.doorbell(press)?.ring();
+        }
       }
-    })().catch(error => { this.eventSynchronized = false;
-      for (const managed of this.managed.values()) managed.camera.applyState(unknownState);
+    })().catch(error => {
+      this.clearEvents();
       throw error;
     }).finally(() => { this.syncing = null; });
     return this.syncing;
@@ -402,7 +453,7 @@ export class AccessoryManager {
     const state: ReceivedEventState = {...structuredClone(value), expiresAt: Math.min(value.expires_at_ms, this.now() + value.ttl_ms)};
     this.states.set(value.scope.camera_id, state);
     if (!state.synchronized) {
-      this.eventSynchronized = false; managed.camera.applyState(unknownState);
+      this.clearEvents();
       void this.synchronizeEvents().catch(() => {});
     } else if (this.eventSynchronized && state.epoch === this.eventEpoch) this.applyState(value.scope.camera_id, state);
   }
@@ -418,20 +469,32 @@ export class AccessoryManager {
     if (state.motion === true) {
       if (remaining > 0) managed.stateTimer = setTimeout(() => {
         managed.stateTimer = null;
-        if (this.states.get(id) === state && this.eventSynchronized) managed.camera.applyState({...state, motion: false});
+        // Pending snapshots may replace the map entry before the ACK. Only
+        // applying a replacement or forgetting this scope cancels this timer.
+        managed.camera.applyState({...state, motion: false});
       }, remaining);
     }
   }
-  cameraEvent(value: CameraEvent): void {
-    if (this.closed || this.failed || !this.eventSynchronized || value.epoch !== this.eventEpoch ||
-        value.sequence <= this.eventBaseline || value.ttl_ms < 1 || value.ttl_ms > 2000 ||
-        value.expires_at_ms <= this.now() || this.pressIds.has(value.event_id)) return;
+  private doorbell(value: CameraEvent): CameraAccessory | undefined {
     const managed = this.managed.get(value.scope.camera_id), state = this.states.get(value.scope.camera_id);
-    if (!managed || !managed.camera.identity.doorbell || key(managed.camera.scope) !== key(value.scope) ||
-        !state?.synchronized || state.epoch !== this.eventEpoch || value.sequence <= (this.lastPress.get(value.scope.camera_id) ?? this.eventBaseline)) return;
+    if (!managed || managed.camera.isRetired || !managed.camera.identity.doorbell || key(managed.camera.scope) !== key(value.scope) ||
+        !state?.synchronized || state.epoch !== value.epoch || key(state.scope) !== key(value.scope)) return;
+    return managed.camera;
+  }
+  cameraEvent(value: CameraEvent): void {
+    const now = this.now();
+    if (this.closed || this.failed || (!this.eventSynchronized && !this.refreshTimer) || value.epoch !== this.eventEpoch ||
+        value.sequence <= this.eventBaseline || value.ttl_ms < 1 || value.ttl_ms > 2000 ||
+        value.expires_at_ms <= now || this.pressIds.has(value.event_id)) return;
+    const camera = this.doorbell(value);
+    if (!camera || value.sequence <= (this.lastPress.get(value.scope.camera_id) ?? this.eventBaseline)) return;
     this.lastPress.set(value.scope.camera_id, value.sequence); this.pressIds.add(value.event_id);
     if (this.pressIds.size > 512) this.pressIds.delete(this.pressIds.values().next().value!);
-    managed.camera.ring();
+    if (this.eventSynchronized) camera.ring();
+    else {
+      if (this.pendingPresses.length === MAX_PENDING_PRESSES) this.pendingPresses.shift();
+      this.pendingPresses.push({...structuredClone(value), expires_at_ms: Math.min(value.expires_at_ms, now + value.ttl_ms)});
+    }
   }
 
   close(preserveStore = false): Promise<void> {

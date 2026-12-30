@@ -61,6 +61,9 @@ _HUB_FAMILIES = frozenset({"base_stations", "beams_bridges"})
 _MAX_RECORDS = 1024
 _MAX_LOCATIONS = 128
 _CHIME_INTERVAL = 20.0
+# Allow a normal five-minute discovery to complete, but never keep ownership
+# beyond two discovery cycles, even if a server retry window lasts an hour.
+_DISCOVERY_MAX_AGE = 600.0
 _ALLOWED_ERRORS = frozenset(
     {
         "authentication-required",
@@ -176,7 +179,7 @@ class NoncameraProvider:
         self._retired_records: dict[str, DeviceRecord] = {}
         self._observation_times: dict[tuple[str, str, str], dict[str, float]] = {}
         self._revision = 0
-        self._rest_valid = False
+        self._discovery_observed_at: float | None = None
         self._closed = False
         self._stop = asyncio.Event()
         self._refresh_lock = asyncio.Lock()
@@ -385,6 +388,14 @@ class NoncameraProvider:
     def _active(self):
         return not self._closed and self._admission() is True
 
+    @property
+    def _rest_valid(self):
+        """Recheck full discovery at projection and at the final write guard."""
+        return (
+            self._discovery_observed_at is not None
+            and 0 <= self._monotonic() - self._discovery_observed_at < _DISCOVERY_MAX_AGE
+        )
+
     async def set_light(
         self,
         device_id,
@@ -435,16 +446,31 @@ class NoncameraProvider:
             wake = next_inventory
             if any(record.family == "chimes" for record in self._rest_records):
                 wake = min(wake, now + _CHIME_INTERVAL)
-            delay = max(0.1, max(wake, self._discovery_retry_at) - self._monotonic())
+            wake = max(wake, self._discovery_retry_at)
+            if self._discovery_observed_at is not None:
+                # Publish the loss of authority even if no hub sends a packet.
+                wake = min(wake, self._discovery_observed_at + _DISCOVERY_MAX_AGE)
+            delay = max(0.1, wake - self._monotonic())
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=delay)
 
     def _discovery_backoff(self, exc):
         retry = getattr(exc, "retry_after", None)
         if type(retry) in (int, float) and math.isfinite(retry) and retry > 0:
-            self._discovery_retry_at = self._monotonic() + min(3600, retry)
+            delay = min(3600, retry)
         elif getattr(exc, "code", None) == "rate-limited":
-            self._discovery_retry_at = self._monotonic() + 60
+            delay = 60
+        else:
+            return
+        self._discovery_retry_at = max(self._discovery_retry_at, self._monotonic() + delay)
+
+    async def _invalidate_discovery(self, reason):
+        self._discovery_observed_at = None
+        self._chime_commands.invalidate()
+        self._update_group_context()
+        self._error = reason
+        self._rest_records = tuple(_stale(record, reason) for record in self._rest_records)
+        await self._publish()
 
     async def _refresh_chimes(self):
         """Refresh Chime settings and ownership without another locations request.
@@ -503,6 +529,8 @@ class NoncameraProvider:
             if not self._active():
                 return
             if self._monotonic() < self._discovery_retry_at:
+                if self._discovery_observed_at is not None and not self._rest_valid:
+                    await self._invalidate_discovery("rate-limited")
                 return
             started = self._monotonic()
             self._discovery_sequence += 1
@@ -522,20 +550,13 @@ class NoncameraProvider:
             except Exception as exc:
                 if not self._active():
                     return
-                self._rest_valid = False
-                self._chime_commands.invalidate()
-                self._update_group_context()
                 self._discovery_backoff(exc)
-                self._error = _error_code(exc)
-                self._rest_records = tuple(
-                    _stale(record, self._error) for record in self._rest_records
-                )
-                await self._publish()
+                await self._invalidate_discovery(_error_code(exc))
                 return
             if not self._active():
                 return
             self._error = None
-            self._rest_valid = True
+            self._discovery_observed_at = started
             self._chime_locations = {
                 "user_locations": [
                     {"location_id": key, "name": name} for key, name in names.items()
@@ -544,7 +565,8 @@ class NoncameraProvider:
             self._rest_records = rows
             self._beams_owners = beams_owners
             self._update_group_context(devices, locations)
-            self._discovery_retry_at = 0.0
+            # A concurrent Chime write may have received Retry-After while
+            # this discovery was in flight. Its deadline expires on its own.
             self._chime_commands.observe(devices, started=started, sequence=sequence)
             current = {seed.location_id: seed for seed in seeds}
             rest_keys = {record.key for record in rows}
@@ -565,35 +587,19 @@ class NoncameraProvider:
                         _stale(record, "source-removed" if hub_removed else "device-removed"),
                         source_health="unavailable",
                     )
+            # Apply all removals and owner changes before the first socket
+            # cleanup yields. A new discovery must never briefly reauthorize
+            # an expired station while a different location is retiring.
+            retiring = []
             for location_id, runtime in tuple(self._runtimes.items()):
-                if location_id not in current:
-                    # Retire the projection before awaiting socket cleanup so
-                    # another location's callback cannot revive this source.
+                seed = current.get(location_id)
+                if seed is None:
                     self._runtimes.pop(location_id, None)
                     self._store.remove_location(location_id)
                     self._alarm_commands.invalidate(location_id)
                     self._light_commands.invalidate(location_id)
                     self._keypad_commands.invalidate(location_id)
-                    await self._stop_runtime(runtime)
-                    self._observation_times = {
-                        key: value
-                        for key, value in self._observation_times.items()
-                        if key[0] != location_id
-                    }
-            for seed in seeds:
-                runtime = self._runtimes.get(seed.location_id)
-                if runtime is None:
-                    self._store.register_location(
-                        seed.location_id, seed.name, write_authorization=seed.write_authorization
-                    )
-                    runtime = _LocationRuntime(seed, self._transport_factory(self._gateway, seed))
-                    self._runtimes[seed.location_id] = runtime
-                    runtime.task = asyncio.create_task(
-                        self._supervise(runtime), name="ring-device-location"
-                    )
-                    runtime.maintenance = asyncio.create_task(
-                        self._maintain(runtime), name="ring-device-health"
-                    )
+                    retiring.append(runtime)
                 else:
                     runtime.seed = seed
                     location = self._store.snapshot.find_location(seed.location_id)
@@ -604,6 +610,28 @@ class NoncameraProvider:
                         if location
                         else (),
                         write_authorization=seed.write_authorization,
+                    )
+            if retiring:
+                self._observation_times = {
+                    key: value
+                    for key, value in self._observation_times.items()
+                    if key[0] in current
+                }
+                await asyncio.gather(*(self._stop_runtime(runtime) for runtime in retiring))
+                if not self._active():
+                    return
+            for seed in seeds:
+                if seed.location_id not in self._runtimes:
+                    self._store.register_location(
+                        seed.location_id, seed.name, write_authorization=seed.write_authorization
+                    )
+                    runtime = _LocationRuntime(seed, self._transport_factory(self._gateway, seed))
+                    self._runtimes[seed.location_id] = runtime
+                    runtime.task = asyncio.create_task(
+                        self._supervise(runtime), name="ring-device-location"
+                    )
+                    runtime.maintenance = asyncio.create_task(
+                        self._maintain(runtime), name="ring-device-health"
                     )
             await self._publish()
 

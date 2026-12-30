@@ -148,6 +148,35 @@ async def command(instance, target="away", *, location="home", before=None, admi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("removed", [True, False])
+async def test_expired_station_authority_never_reappears_during_other_hub_cleanup(removed):
+    now = [100.0]
+    instance = await setup(locations=("home", "other"), monotonic_clock=lambda: now[0])
+    stop = instance._stop_runtime
+    during_cleanup = []
+
+    async def observe_retirement(runtime):
+        during_cleanup.extend(instance._alarm_commands.snapshots())
+        await stop(runtime)
+
+    try:
+        now[0] += 600
+        for runtime in instance._runtimes.values():
+            await runtime.transport.message(DeviceInfoDocList("asset", (panel(),)))
+        assert not snapshot(instance)["allowed_targets"]
+        instance._gateway.devices["base_stations"] = (
+            [] if removed else [{"id": 2, "location_id": "other", "owned": False}]
+        )
+        instance._stop_runtime = observe_retirement
+        await instance.refresh()
+        assert not any(row["allowed_targets"] for row in during_cleanup)
+        assert set(instance._runtimes) == (set() if removed else {"other"})
+        assert not any(row["allowed_targets"] for row in instance._alarm_commands.snapshots())
+    finally:
+        await instance.close()
+
+
+@pytest.mark.asyncio
 async def test_owner_observation_and_explicit_admission_confirm_normal_mode():
     instance = await setup()
     try:

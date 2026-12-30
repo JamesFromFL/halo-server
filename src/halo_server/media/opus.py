@@ -15,6 +15,7 @@ MAX_OPUS_PACKET = 65535
 MAX_OPUS_FRAME = 1275
 MAX_OPUS_FRAMES = 48
 MAX_OPUS_SAMPLES = 5760
+ORIGINAL_OPUS_SECONDS = 2
 MAX_AUDIO_PAYLOAD = 1178  # 1200 UDP cap less RTP and SRTP authentication.
 # Private codec pipe. Each input carries its own gain, independent of worker startup.
 AUDIO_WORKER_REQUEST = struct.Struct("!cqIB")
@@ -260,7 +261,9 @@ class OriginalOpusBuffer:
     def _expire(self, now):
         # RTP reordering can put an older receipt behind a newer one. Expire
         # every old packet, not just a prefix assumed to be arrival ordered.
-        retained = deque(packet for packet in self._packets if now - packet.received_at <= 2)
+        retained = deque(
+            packet for packet in self._packets if now - packet.received_at <= ORIGINAL_OPUS_SECONDS
+        )
         if len(retained) != len(self._packets):
             self._packets = retained
             self._bytes = sum(len(packet.payload) for packet in retained)

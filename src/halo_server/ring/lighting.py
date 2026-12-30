@@ -148,6 +148,14 @@ class LightingReservation:
     def current(self, revision, scope):
         """Validate a GET or socket receipt against mutations of its targets."""
         with self._lock:
+            # A camera setter can still be running on Ring's loop after the
+            # caller timed out. Hide reads of that light until it retires.
+            # Camera writes serialize globally, but observations do not.
+            if scope.camera and any(
+                token.sent and token.acknowledged_revision is None and active == scope
+                for token, active in self._active.items()
+            ):
+                return False
             return (
                 not self._retired
                 and type(revision) is int
@@ -239,6 +247,17 @@ class LightingReservation:
             if token not in self._active:
                 return
             scope = self._active.pop(token)
+            # The SDK can apply a camera write and lose the response. Fence
+            # overlapping GETs on every exit, without manufacturing an ACK
+            # or triggering the success-only confirmation path.
+            if (
+                scope is not None
+                and scope.camera
+                and token.sent
+                and token.acknowledged_revision is None
+                and not self._retired
+            ):
+                self._mutated_locked(scope)
             waiters = tuple(self._waiters)
             observers = tuple(self._observers) if token.sent and not self._retired else ()
         self._wake(waiters)

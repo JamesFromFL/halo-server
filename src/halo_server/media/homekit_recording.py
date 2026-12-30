@@ -44,7 +44,7 @@ class _Job:
     opened_at: float
     allow_reduced: bool
     capture: Any = None
-    waiting_for_keyframe: bool = False
+    source_timeout_code: str = "source_timeout"
     worker: Any = None
     history: Any = None
     initial: deque = field(default_factory=deque)
@@ -255,9 +255,7 @@ class HomeKitRecordingManager:
         try:
             done, _ = await asyncio.wait({job.acquiring}, timeout=SOURCE_SECONDS)
             if not done:
-                raise HomeKitOperationError(
-                    "no_keyframe" if job.waiting_for_keyframe else "source_timeout"
-                )
+                raise HomeKitOperationError(job.source_timeout_code)
             await job.acquiring
             self._current(job)
             return RecordingStream(self, job)
@@ -277,22 +275,32 @@ class HomeKitRecordingManager:
         # seconds after the event cannot manufacture pre-event footage.
         if not history.ready and not job.allow_reduced:
             raise HomeKitOperationError("prebuffer_unavailable")
-        # A cold history can contain audio and parameter sets before the
-        # first decodable video access unit. The snapshot starts video at IDR.
-        while (
-            not history.video_sps
-            or not history.video_pps
-            or not any(sample.kind == "video" for sample in history.samples)
-        ):
+        # Do not freeze an old video prefix while the first requested audio
+        # or the next aligned IDR is still pending. Keep the original deadline.
+        while True:
+            kinds = {sample.kind for sample in history.samples}
+            if (
+                history.video_sps
+                and history.video_pps
+                and "video" in kinds
+                and (job.configuration.audio is None or "audio" in kinds)
+            ):
+                break
             self._current(job)
-            job.waiting_for_keyframe = getattr(history, "has_video_input", False)
+            if job.configuration.audio is not None and (
+                history.reduced_reason == "audio_history_short"
+                or "video" in kinds
+                and "audio" not in kinds
+            ):
+                job.source_timeout_code = "audio_alignment"
+            elif getattr(history, "has_video_input", False):
+                job.source_timeout_code = "no_keyframe"
+            else:
+                job.source_timeout_code = "source_timeout"
             if self._clock() - job.opened_at >= SOURCE_SECONDS:
-                raise HomeKitOperationError(
-                    "no_keyframe" if job.waiting_for_keyframe else "source_timeout"
-                )
+                raise HomeKitOperationError(job.source_timeout_code)
             await job.capture.read_since(history.cursor, timeout=0.25)
             history = job.capture.snapshot(event_at=job.event_at)
-        job.waiting_for_keyframe = False
         job.history = history
         self._admit_samples(job, history.samples)
         job.cursor = history.cursor

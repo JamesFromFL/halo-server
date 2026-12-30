@@ -537,14 +537,21 @@ async def test_requalification_reserves_probe_before_admitting_new_recordings(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("input_seen", [True, False])
-async def test_cold_acquisition_reports_precise_deadline_and_releases(input_seen):
-    manager, controller, boot, (scope,), captures, workers = await setup()
+@pytest.mark.parametrize(
+    "input_seen, audio, expected",
+    [
+        (True, False, "no_keyframe"),
+        (False, False, "source_timeout"),
+        (True, True, "audio_alignment"),
+    ],
+)
+async def test_cold_acquisition_reports_precise_deadline_and_releases(input_seen, audio, expected):
+    manager, controller, boot, (scope,), captures, workers = await setup(audio=audio)
     history = captures.capture.snapshot_state
     history.ready = False
     history.samples = ()
     history.has_video_input = input_seen
-    history.reduced_reason = "missing_keyframe"
+    history.reduced_reason = "audio_history_short" if audio else "missing_keyframe"
 
     async def deadline(*args, **kwargs):
         manager._clock = lambda: 100.0 + module.SOURCE_SECONDS
@@ -552,8 +559,10 @@ async def test_cold_acquisition_reports_precise_deadline_and_releases(input_seen
     captures.capture.read_since = deadline
     try:
         with pytest.raises(HomeKitOperationError) as error:
-            await manager.open(boot, scope, str(uuid4()), configuration(), allow_reduced=True)
-        assert error.value.code == ("no_keyframe" if input_seen else "source_timeout")
+            await manager.open(
+                boot, scope, str(uuid4()), configuration(audio=audio), allow_reduced=True
+            )
+        assert error.value.code == expected
         assert captures.capture.closed and not workers and not manager.pending_resources
     finally:
         await manager.close()
@@ -561,12 +570,13 @@ async def test_cold_acquisition_reports_precise_deadline_and_releases(input_seen
 
 
 @pytest.mark.asyncio
-async def test_cold_audio_and_parameter_sets_must_wait_for_first_decodable_picture():
+@pytest.mark.parametrize("first_kind", ["video", "audio"])
+async def test_cold_acquisition_waits_for_both_requested_tracks(first_kind):
     manager, controller, boot, (scope,), captures, workers = await setup(audio=True)
     history = captures.capture.snapshot_state
     history.ready = False
-    history.reduced_reason = "missing_keyframe"
-    history.samples = (SimpleNamespace(kind="audio"),)
+    history.reduced_reason = "missing_keyframe" if first_kind == "audio" else "audio_history_short"
+    history.samples = (SimpleNamespace(kind=first_kind),)
     try:
         opening = asyncio.create_task(
             manager.open(boot, scope, str(uuid4()), configuration(audio=True), allow_reduced=True)
@@ -575,7 +585,7 @@ async def test_cold_audio_and_parameter_sets_must_wait_for_first_decodable_pictu
             while not captures.capture.reads:
                 await asyncio.sleep(0.001)
         assert not workers and not opening.done()
-        history.samples = (SimpleNamespace(kind="video"),)
+        history.samples = (SimpleNamespace(kind="video"), SimpleNamespace(kind="audio"))
         history.reduced_reason = "cold_reduced_history"
         stream = await opening
         assert not stream.history_ready and len(workers) == 1

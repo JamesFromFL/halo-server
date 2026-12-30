@@ -208,9 +208,12 @@ export class CameraAccessory {
     const active = !this.retired && this.homeKitActive() && state.synchronized && state.source_state === "connected" && state.motion !== null;
     const sensor = this.controller.motionService!;
     const asserted = active && state.motion === true;
-    sensor.updateCharacteristic(Characteristic.MotionDetected, asserted);
-    // Timestamp the local HAP write. This cannot establish receipt on a hub.
-    this.motionAppliedAtMs = asserted ? Number(process.hrtime.bigint() / 1_000_000n) : null;
+    // A refreshed snapshot or deadline extension is still the same assertion.
+    // Preserve the timestamp of the actual HAP transition for recording timing.
+    if (sensor.getCharacteristic(Characteristic.MotionDetected).value !== asserted) {
+      sensor.updateCharacteristic(Characteristic.MotionDetected, asserted);
+      this.motionAppliedAtMs = asserted ? Number(process.hrtime.bigint() / 1_000_000n) : null;
+    }
     sensor.updateCharacteristic(Characteristic.StatusActive, active);
     sensor.updateCharacteristic(Characteristic.StatusFault,
       active ? Characteristic.StatusFault.NO_FAULT : Characteristic.StatusFault.GENERAL_FAULT);

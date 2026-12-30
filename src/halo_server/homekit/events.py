@@ -147,7 +147,7 @@ class EventPump:
         self._wake.set()
 
     async def sync(self, boot_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Start at current state/cursor, even if a peer requests an older cursor.
+        """Start at current state, preserving only live, unexpired notifications.
 
         No await follows this state commit: the request owner can queue its ACK
         before the newly awakened sender queues snapshots or live notifications.
@@ -159,18 +159,39 @@ class EventPump:
         epoch, sequence = self._journal.epoch, self._journal.latest_sequence
         requested = payload["scope"]
         accepted = requested == account and inventory.complete
+        scopes = tuple(camera.scope for camera in inventory.cameras[:MAX_STATES])
+        if (
+            accepted
+            and self._synchronized
+            and account == self._account
+            and payload["epoch"] == self._epoch == epoch
+        ):
+            # An inventory refresh can cross live notifications awaiting a write.
+            # Keep their original IDs and deadlines, never rebuild from history.
+            now = self._clock()
+            self._presses = deque(
+                (
+                    press
+                    for press in self._presses
+                    if press.deadline > now and press.scope in scopes
+                ),
+                maxlen=MAX_PRESSES,
+            )
+        else:
+            self._presses.clear()
         self._synchronized = accepted
         self._account, self._epoch = account, epoch
         self._cursor = self._baseline = self._last_press = sequence
-        self._scopes = tuple(camera.scope for camera in inventory.cameras[:MAX_STATES])
-        self._presses.clear()
+        self._scopes = scopes
         self._sent.clear()
         self.state, self.reason = ("synchronized", None) if accepted else ("waiting_for_sync", None)
         self._wake.set()
         return {
             "scope": requested,
             "epoch": epoch,
-            "sequence": sequence,
+            # The journal cursor above still starts at the head. Don't tell the
+            # adapter to discard a live edge the sender hasn't written yet.
+            "sequence": self._presses[0].sequence - 1 if self._presses else sequence,
             "accepted": accepted,
             "code": "ok" if accepted else "stale-scope" if requested != account else "not-ready",
         }
@@ -250,11 +271,19 @@ class EventPump:
                 if (
                     self._journal.epoch != self._epoch
                     or _account(inventory) != self._account
-                    or scopes != self._scopes
-                    or not inventory.complete
-                    and self._synchronized
+                    or (not inventory.complete and self._synchronized)
                 ):
                     self._invalidate(inventory)
+                elif scopes != self._scopes:
+                    # A sibling's replacement must not desynchronize a current
+                    # camera. Only a new sync may admit the replacement itself.
+                    previous = set(self._scopes)
+                    retained = tuple(scope for scope in scopes if scope in previous)
+                    if not self._synchronized or not retained:
+                        self._invalidate(inventory)
+                    elif retained != self._scopes:
+                        self._scopes = retained
+                        self._sent = {s: self._sent[s] for s in retained if s in self._sent}
                 if self._synchronized:
                     try:
                         replay = self._journal.replay(

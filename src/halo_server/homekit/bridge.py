@@ -27,7 +27,7 @@ from halo_server.homekit.recording_settings import (
     privacy_signature,
 )
 from halo_server.homekit.registry import CameraRegistry, RegistryError, RegistryStore
-from halo_server.homekit.runtime import HomeKitRuntime
+from halo_server.homekit.runtime import HomeKitRuntime, HomeKitTransportError
 from halo_server.homekit.settings import (
     AudioPreferences,
     AudioSettings,
@@ -492,6 +492,12 @@ class HomeKitBridge:
         )
 
     async def _ready(self, boot):
+        # A replacement must not race the previous boot's final refresh or
+        # lose an inventory notification while its first config is in flight.
+        async with self._inventory_apply_lock:
+            await self._initialize_boot(boot)
+
+    async def _initialize_boot(self, boot):
         await self._load_registry()
         if self._events is not None:
             self._events.start(boot)
@@ -1331,17 +1337,38 @@ class HomeKitBridge:
                     return
                 async with self._inventory_apply_lock:
                     if self._runtime.state == "ready":
+                        boot = self._broker.boot_id
+                        if boot is None:
+                            continue
                         stage = "registry_refresh"
                         await self._load_registry()
                         stage = "media_refresh"
                         await self._live.refresh()
                         self._snapshots.refresh()
                         await self._recording.refresh()
-                        await self._broker.refresh()
-                        stage = "recording_policy_refresh"
-                        await self._recording_policy.refresh(self._broker.boot_id)
-                        stage = "accessory_configuration"
-                        await self._configure()
+                        if self._broker.boot_id != boot:
+                            continue
+                        try:
+                            stage = "inventory_reset"
+                            await self._broker.refresh()
+                            if self._broker.boot_id != boot:
+                                continue
+                            stage = "recording_policy_refresh"
+                            await self._recording_policy.refresh(boot)
+                            stage = "accessory_configuration"
+                            await self._configure()
+                        except (ConnectionError, HomeKitTransportError):
+                            # Both a broken reset write and a failed pending
+                            # acknowledgement belong to this child, not to
+                            # resource discovery or configuration validation.
+                            if self._broker.controller.boot_id == boot:
+                                self._broker.controller.fence()
+                            await self._runtime.retire_transport(boot)
+                            continue
+                        except HomeKitOperationError as exc:
+                            if exc.code != "boot_changed" or self._broker.boot_id == boot:
+                                raise
+                            continue
                         self.notify_event()
         except asyncio.CancelledError:
             raise

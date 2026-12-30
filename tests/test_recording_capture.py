@@ -22,6 +22,7 @@ from halo_server.media.recording_capture import (
     RecordingHistory,
     RecordingSourceBuffer,
 )
+from halo_server.media.ring_media import SourceClockObservation
 from halo_server.media.session import CameraMediaSession
 
 # Minimal Annex-B metadata fixtures. Worker/composed tests independently verify
@@ -248,20 +249,83 @@ def test_history_true_media_gap_still_clears_both_lanes_with_fresh_receipts(kind
     assert lost.value.code == "history_lost"
 
 
-@pytest.mark.parametrize("kind", ["video", "audio"])
-def test_history_backwards_receipt_still_clears_both_lanes_despite_continuous_rtp(kind):
+@pytest.mark.parametrize(
+    "kind, sequence, receipt",
+    [
+        ("video", 54, 5.19),
+        ("audio", 1000, 5.19),  # Nonadjacent release.
+        ("audio", 262, 3.19),  # Outside the original packet retention window.
+    ],
+)
+def test_unexplained_backwards_receipt_clears_both_lanes(kind, sequence, receipt):
     now = [0.0]
     history = RecordingHistory(audio=True, clock=lambda: now[0])
     fill(history, now)
     before = history.snapshot(event_at=now[0])
     now[0] = 5.3
     stamp = 5_300 * 90 if kind == "video" else 5_220 * 48
-    history.append(packet(kind, 1000, stamp, 5.19, key=kind == "video"))
+    history.append(packet(kind, sequence, stamp, receipt, key=kind == "video"))
     after = history.snapshot(event_at=now[0])
     assert not after.ready and history.reason == "source_discontinuity"
     assert after.config_epoch > before.config_epoch
     assert len(history._video) + len(history._audio) == 1
     assert not (history._audio if kind == "video" else history._video)
+
+
+def test_reordered_audio_uses_original_receipts_for_expiry_and_duplicates_never_refresh_it():
+    now = [1.04]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    history.configure((1, 1, SPS, PPS))
+    history.append(packet("audio", 1, 0, 1.02))
+    history.append(packet("audio", 2, 960, 1.00))
+    history.append(packet("audio", 2, 960, 1.04))
+    history.append(packet("audio", 3, 1920, 1.04))
+    seeded = RecordingHistory(audio=True, clock=lambda: now[0])
+    seeded.seed(history)
+    for reader in (history, seeded):
+        assert [s.received_at for s in reader.raw_since(0)] == [1.02, 1.00, 1.04]
+        assert reader.config_epoch == 1 and reader._last_audio_loss is None
+    now[0] = 9.01
+    for reader in (history, seeded):
+        # The second receipt has aged out. Only the continuous suffix may remain.
+        assert [s.rtp_timestamp for s in reader.raw_since(2)] == [1920]
+        assert reader._audio_bytes == len(OPUS)
+        assert len(reader._audio) == 1
+        with pytest.raises(HomeKitOperationError) as lost:
+            reader.raw_since(1)
+        assert lost.value.code == "history_lost"
+        reader.clear()
+        assert not reader._audio_minima
+
+
+def test_reordered_audio_cannot_cross_configuration_or_keyframe_floor():
+    history = RecordingHistory(audio=True, clock=lambda: 3.10)
+    history.configure((1, 1, SPS, PPS, 3.0))
+    history.append(packet("audio", 1, 0, 2.99))
+    history.append(packet("video", 1, 0, 3.04, key=True))
+    for sequence, receipt in enumerate([3.05, 3.03, 3.07, 3.06], 2):
+        history.append(packet("audio", sequence, sequence * 960, receipt))
+    history.append(packet("audio", 6, 5760, 3.09, epoch=2))
+    assert [a.received_at for a in history._audio] == [3.05, 3.03, 3.07, 3.06]
+    assert [s.received_at for s in history.snapshot(event_at=3.1).samples] == [3.04, 3.07, 3.06]
+
+
+def test_joint_history_checks_current_sender_time_as_well_as_receipt_alignment():
+    now = [0.0]
+    history = RecordingHistory(audio=True, clock=lambda: now[0])
+    fill(history, now, duration=5)
+    video = SourceClockObservation("video", 1, 450000, 10 << 32, 5, 1)
+    audio = SourceClockObservation("audio", 2, 240000, 11 << 32, 5, 1)
+    history.source_clocks = (video, audio)
+    aligned = history.snapshot(event_at=5)
+    assert aligned.ready and aligned.timing_mode == "source_sender_report"
+    late = replace(audio, sender_ntp=audio.sender_ntp + 1)
+    history.source_clocks = (video, late)
+    waiting = history.snapshot(event_at=5)
+    assert not waiting.ready and waiting.reduced_reason == "audio_history_short"
+    assert not any(s.kind == "video" for s in waiting.samples)
+    history.source_clocks = (video, replace(late, capture_epoch=2))
+    assert history.snapshot(event_at=5).ready
 
 
 def test_history_catch_up_after_retention_expiry_cannot_resurrect_old_idr():

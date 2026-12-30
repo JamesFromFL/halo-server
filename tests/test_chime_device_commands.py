@@ -4,9 +4,14 @@ import asyncio
 import copy
 
 import pytest
+from test_alarm_device_commands import Transport as AlarmTransport
+from test_alarm_device_commands import command as alarm_command
+from test_alarm_device_commands import panel
+from test_alarm_device_commands import snapshot as alarm_snapshot
 from test_ring_shared_auth import Response, fake_auth
 
 from halo_server.devices.provider import NoncameraProvider
+from halo_server.ring.hub.protocol import DeviceInfoDocList
 from halo_server.ring.hub.rest import (
     DEVICES_ENDPOINT,
     LOCATIONS_ENDPOINT,
@@ -571,4 +576,126 @@ async def test_write_retry_after_preserved_up_to_one_hour_blocks_followup_comman
         assert len(gateway.requests) == calls + 2
         assert source(provider)["can_set"]
     finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired", [False, True])
+async def test_hub_reports_cannot_extend_station_authority_during_chime_backoff(retired):
+    now = [100.0]
+    provider, gateway, writes, batches = await make(
+        transport_factory=AlarmTransport, monotonic_clock=lambda: now[0], clock=lambda: now[0]
+    )
+    try:
+        gateway.devices["base_stations"] = [{"id": 19, "location_id": "home", "owned": True}]
+        await provider.refresh()
+        transport = provider._runtimes["home"].transport
+        await transport.ready.wait()
+        # A successful short poll is not a new proof of station ownership.
+        now[0] += 10
+        await provider._refresh_chimes()
+        writes.receipt = RingWriteReceipt("rejected", "rate-limited", 429, True, 3600)
+        assert (await command(provider))["code"] == "rate-limited"
+        if retired:
+            gateway.devices["base_stations"] = []
+        gateway.requests.clear()
+
+        now[0] = 699.0
+        await transport.message(DeviceInfoDocList("asset", (panel(),)))
+        assert alarm_snapshot(provider)["allowed_targets"] == ["disarmed", "home", "away"]
+
+        async def expire_during_handoff():
+            now[0] = 700.0  # Discovery expires before the socket's final admission.
+
+        transport.before_send = expire_during_handoff
+        assert (await alarm_command(provider))["status"] == "rejected"
+        assert not transport.sent
+        assert not alarm_snapshot(provider)["allowed_targets"]
+        for tick in (700.0, 1000.0, 3400.0, 3709.0):
+            now[0] = tick
+            await transport.message(DeviceInfoDocList("asset", (panel(),)))
+            await provider.refresh()
+            assert not provider.status()["discovery_complete"]
+            assert not batches[-1]["complete"]
+            assert not batches[-1]["alarms"][0]["allowed_targets"]
+            assert (await alarm_command(provider))["code"] == "source-unavailable"
+            assert not gateway.requests and not transport.sent
+
+        now[0] += 1
+        await provider.refresh()
+        assert gateway.requests == [DEVICES_ENDPOINT, LOCATIONS_ENDPOINT]
+        assert provider.status()["discovery_complete"]
+        if retired:
+            assert not batches[-1]["alarms"] and not transport.connected
+        else:
+            assert alarm_snapshot(provider)["allowed_targets"] == ["disarmed", "home", "away"]
+        assert not transport.sent and len(writes.requests) == 1
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_discovery_wakes_once_to_publish_expiry_without_polling_during_backoff(monkeypatch):
+    now = [0.0]
+    provider, gateway, writes, batches = await make(monotonic_clock=lambda: now[0])
+    try:
+        writes.receipt = RingWriteReceipt("rejected", "rate-limited", 429, True, 3600)
+        await command(provider)
+        gateway.requests.clear()
+        batches.clear()
+        waits = []
+
+        async def advance(wait, timeout):
+            wait.close()
+            waits.append(timeout)
+            assert len(waits) <= 3
+            if now[0] == 600:
+                assert not gateway.requests and len(batches) == 1
+                assert not batches[-1]["complete"]
+                assert batches[-1]["records"][0].source_health == "stale"
+            now[0] += timeout
+
+        provider._admission = lambda: now[0] <= 3600
+        with monkeypatch.context() as patch:
+            patch.setattr("halo_server.devices.provider.asyncio.wait_for", advance)
+            await provider._discovery_loop()
+        assert waits == [600, 3000, 20]
+        assert gateway.requests == [DEVICES_ENDPOINT, LOCATIONS_ENDPOINT]
+        assert len(batches) == 2 and batches[-1]["complete"]
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shorter_backoff", [False, True])
+async def test_inflight_discovery_cannot_erase_a_new_chime_retry_window(shorter_backoff):
+    now = [0.0]
+    provider, gateway, writes, _ = await make(monotonic_clock=lambda: now[0])
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(url):
+        entered.set()
+        await release.wait()
+
+    gateway.before_read = pause
+    pending = asyncio.create_task(provider.refresh())
+    try:
+        await entered.wait()
+        writes.receipt = RingWriteReceipt("rejected", "rate-limited", 429, True, 3600)
+        assert (await command(provider))["code"] == "rate-limited"
+        if shorter_backoff:
+            gateway.error = AlarmRestError("rate-limited", retry_after=60)
+        release.set()
+        await pending
+        gateway.error = None
+        gateway.requests.clear()
+        now[0] = 3599.0
+        await provider.refresh()
+        assert not gateway.requests
+        now[0] += 1
+        await provider.refresh()
+        assert gateway.requests == [DEVICES_ENDPOINT, LOCATIONS_ENDPOINT]
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
         await provider.close()

@@ -24,6 +24,7 @@ from halo_server.homekit.ipc import (
     validate_reply,
     write_frame,
 )
+from halo_server.homekit.models import HomeKitOperationError
 from halo_server.homekit.storage_owner import PairingDirectoryOwner
 from halo_server.media.manager import settle_owned
 from halo_server.release_guard import inherited_guard_environment, inherited_guard_fds
@@ -124,6 +125,10 @@ STOP_SECONDS = 5.0
 
 class HomeKitRuntimeError(RuntimeError):
     """The adapter is unavailable; Ring and local administration remain independent."""
+
+
+class HomeKitTransportError(HomeKitRuntimeError):
+    """The control channel for this adapter boot has closed."""
 
 
 class _AdapterArtifactsUnavailable(HomeKitRuntimeError):
@@ -236,17 +241,35 @@ class HomeKitRuntime:
                 raise HomeKitRuntimeError("Previous HomeKit adapter retirement is incomplete")
             self._stopping.clear()
             self.restart_count = 0
-            self._first_ready = asyncio.get_running_loop().create_future()
-            self._first_ready.add_done_callback(_retrieve_future_error)
+            self._first_ready = self._ready_waiter()
             self._supervisor = asyncio.create_task(self._run(), name="homekit-adapter")
         assert self._first_ready is not None
         try:
-            await asyncio.shield(self._first_ready)
-            if self.state != "ready":
-                raise HomeKitRuntimeError("HomeKit adapter is not ready")
+            while True:
+                await asyncio.shield(self._first_ready)
+                if self.state == "ready":
+                    return
+                # A child can exit immediately after its first configuration
+                # ACK, before the waiting coordinator gets its turn. Wait for
+                # the same supervisor's next boot without renewing its budget.
+                if (
+                    self.state not in {"starting", "degraded"}
+                    or self._stopping.is_set()
+                    or self._supervisor is None
+                    or self._supervisor.done()
+                ):
+                    raise HomeKitRuntimeError("HomeKit adapter is not ready")
+                if self._first_ready.done():
+                    self._first_ready = self._ready_waiter()
         except asyncio.CancelledError:
             await self.stop()
             raise
+
+    @staticmethod
+    def _ready_waiter() -> asyncio.Future:
+        future = asyncio.get_running_loop().create_future()
+        future.add_done_callback(_retrieve_future_error)
+        return future
 
     async def stop(self) -> None:
         task = asyncio.create_task(self._stop_serially(), name="homekit-stop")
@@ -296,7 +319,7 @@ class HomeKitRuntime:
         """Send metadata only; bulk transfers own their separate correlation."""
         boot_id = self._boot_id
         if boot_id is None:
-            raise HomeKitRuntimeError("HomeKit adapter is unavailable")
+            raise HomeKitTransportError("HomeKit adapter is unavailable")
         await self._send_envelope(
             {
                 "v": 1,
@@ -320,7 +343,7 @@ class HomeKitRuntime:
         async with self._write_lock:
             writer = self._writer
             if writer is None or envelope["boot_id"] != self._boot_id:
-                raise HomeKitRuntimeError("HomeKit adapter is unavailable")
+                raise HomeKitTransportError("HomeKit adapter is unavailable")
             # A stopped reader must never acquire new ownership through a late
             # handler's successful response. Shutdown itself remains writable.
             cleanup_reply = (
@@ -369,7 +392,9 @@ class HomeKitRuntime:
 
     async def request(self, kind: str, payload: dict, *, expected: str) -> dict[str, Any]:
         boot_id = self._boot_id
-        if self._writer is None or boot_id is None or len(self._pending) >= MAX_PENDING_REQUESTS:
+        if self._writer is None or boot_id is None:
+            raise HomeKitTransportError("HomeKit adapter is unavailable")
+        if len(self._pending) >= MAX_PENDING_REQUESTS:
             raise HomeKitRuntimeError("HomeKit adapter is unavailable or busy")
         if REPLY_KINDS.get(kind) != expected:
             raise HomeKitProtocolError("unexpected HomeKit adapter response contract")
@@ -424,10 +449,17 @@ class HomeKitRuntime:
                     if not self._stopping.is_set():
                         LOGGER.error("HomeKit adapter process exited exit_code=%s", exit_code)
                     self.reason = "adapter_exited"
+                    self.state = "degraded"
                 except _AdapterArtifactsUnavailable:
                     self.state, self.reason = "failed", "adapter_artifacts_unavailable"
                     break
                 except Exception as error:
+                    if (
+                        isinstance(error, HomeKitOperationError)
+                        and error.code == "configuration_rejected"
+                    ):
+                        self.state, self.reason = "failed", "adapter_configuration_rejected"
+                        break
                     LOGGER.error(
                         "HomeKit adapter startup failed error_class=%s reason=%s",
                         _error_class(error),
@@ -900,6 +932,12 @@ class HomeKitRuntime:
             )
             await self._terminate()
 
+    async def retire_transport(self, boot_id: str) -> None:
+        """End only the affected child. The supervisor owns cleanup and retry."""
+        if self._boot_id == boot_id and self.state == "ready" and not self._stopping.is_set():
+            self.state, self.reason = "degraded", "adapter_start_or_transport_failed"
+            await self._terminate()
+
     async def _terminate(self) -> None:
         process = self._process
         if process is None or process.returncode is not None:
@@ -916,7 +954,7 @@ class HomeKitRuntime:
     def _fail_pending(self, reason: str) -> None:
         for record in tuple(self._pending.values()):
             if not record.future.done():
-                record.future.set_exception(HomeKitRuntimeError(reason))
+                record.future.set_exception(HomeKitTransportError(reason))
 
     async def _cleanup(self) -> None:
         await self._terminate()

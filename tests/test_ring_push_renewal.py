@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from ring_doorbell import RingEventListener, RingEventListenerConfig
+from ring_doorbell.const import OAuth
+from test_ring_shared_auth import Response, TokenResponse, real_auth
 
 from halo_server.ring import push, push_health
 from halo_server.ring.events import EventListener
@@ -73,7 +75,100 @@ async def test_registration_matches_pinned_sdk_without_logging_failure_bodies(ow
     owner.query.return_value = SimpleNamespace(status_code=401, text="private-body")
     await owner.sdk.add_subscription_to_ring("offline-fixture")
     assert not owner.sdk.subscribed
+    assert owner.query.await_count == 3
+    assert owner.sdk.health.halted
     assert "private-body" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("responses", "expected", "refreshes"),
+    [
+        ([401, 204], "registered", 1),
+        ([401, 401], "account-required", 2),
+        ([401, 403], "account-required", 1),
+        ([403], "account-required", 0),
+    ],
+)
+async def test_sdk_registration_recovery_uses_one_receiver(
+    owner, responses, expected, refreshes, monkeypatch
+):
+    calls, persisted, receivers = [], [], []
+
+    class Registration(Response):
+        async def read(self):
+            return b"{}"
+
+    class Session:
+        async def request(self, method, url, **kwargs):
+            if str(url) == OAuth.ENDPOINT:
+                return TokenResponse()
+            calls.append(method)
+            return Registration(status=responses[len(calls) - 1])
+
+    owner.ring.auth = real_auth(Session(), persisted)
+    listener = EventListener(owner.client, lambda event: None)
+    factory = push.create_ring_event_listener
+
+    def create(*args, **kwargs):
+        receiver = factory(*args, **kwargs)
+        receiver._receiver.checkin_or_register = AsyncMock(return_value="offline-fixture")
+        receiver._receiver.start = AsyncMock()
+        receivers.append(receiver)
+        return receiver
+
+    async def tick(_delay):
+        listener._stop.set()
+
+    monkeypatch.setattr(push, "create_ring_event_listener", create)
+    monkeypatch.setattr(listener, "_sleep_until_stopped", tick)
+    await asyncio.wait_for(listener._run(), timeout=2)
+    report = listener.diagnostics()
+    assert calls == ["PATCH"] * len(responses)
+    assert len(persisted) == refreshes
+    assert len(receivers) == 1 and not receivers[0].current()
+    assert receivers[0]._receiver.start.await_count == int(expected == "registered")
+    assert receivers[0].session_refresh_task is None
+    assert report["reconnects"] == 0
+    if expected == "registered":
+        assert report["registration"] == "registered"
+    else:
+        assert report["registration"] == "failed"
+        assert report["retry_state"] == expected
+
+
+async def test_shutdown_after_refresh_prevents_registration_retry(owner):
+    async def retired(*args, **kwargs):
+        owner.ring.auth._halo_refresh_generation += 1
+        owner.client.ring = None
+        return SimpleNamespace(status_code=401)
+
+    owner.ring.auth._halo_refresh_generation = 0
+    owner.query.side_effect = retired
+    assert not await owner.sdk.start()
+    owner.query.assert_awaited_once()
+    owner.sdk._receiver.start.assert_not_awaited()
+    assert not owner.sdk.health.halted
+
+
+async def test_periodic_registration_can_recover_after_completed_refresh(owner, clock):
+    clock.pause_after = 1
+    owner.ring.auth._halo_refresh_generation = 0
+
+    async def register(*args, **kwargs):
+        if owner.query.await_count == 2:
+            owner.ring.auth._halo_refresh_generation += 1
+            return SimpleNamespace(status_code=401)
+        return SimpleNamespace(status_code=204)
+
+    owner.query.side_effect = register
+    assert await owner.sdk.start()
+    try:
+        await asyncio.wait_for(clock.paused.wait(), timeout=1)
+        assert owner.sdk.health.snapshot()["renewals"] == 1
+        assert owner.query.await_count == 3
+        owner.sdk._receiver.start.assert_awaited_once()
+    finally:
+        await owner.sdk.stop()
 
 
 async def test_one_sdk_task_renews_over_three_days_and_joins_on_stop(owner, clock):

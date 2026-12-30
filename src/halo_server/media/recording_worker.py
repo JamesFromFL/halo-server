@@ -36,7 +36,7 @@ video_tools = load("transcode_worker")
 HEADER = struct.Struct("!cqqI")
 MAX_INIT = 1024 * 1024
 MAX_FRAGMENT = 8 * 1024 * 1024
-MAX_INTERLEAVE_SECONDS = 1
+MAX_INTERLEAVE_SECONDS = load("formats").MAX_RECORDING_INTERLEAVE_SECONDS
 
 
 class RecordingFailure(ValueError):

@@ -201,15 +201,34 @@ class _HaloRingEventListener(RingEventListener):
             "os": "android",
             "push_notification_token": token,
         }
-        response = await self._ring.auth.async_query(
-            API_URI + SUBSCRIPTION_ENDPOINT,
-            method="PATCH",
-            json={"device": device},
-            raise_for_status=False,
-        )
-        if self.current() and response.status_code in {401, 403}:
+        auth = self._ring.auth
+
+        async def register():
+            return await auth.async_query(
+                API_URI + SUBSCRIPTION_ENDPOINT,
+                method="PATCH",
+                json={"device": device},
+                raise_for_status=False,
+            )
+
+        # SDK 0.9.14 refreshes on a 401 but returns the original response.
+        # Re-register once on this receiver, within the caller's existing
+        # timeout, only if the shared SDK owner completed a refresh.
+        generation = getattr(auth, "_halo_refresh_generation", None)
+        response = await register()
+        if not self.current() or self._ring.auth is not auth:
+            return
+        if (
+            response.status_code == 401
+            and generation is not None
+            and auth._halo_refresh_generation > generation
+        ):
+            response = await register()
+            if not self.current() or self._ring.auth is not auth:
+                return
+        if response.status_code in {401, 403}:
             self.health.halt("account-required")
-        elif self.current() and response.status_code == 204:
+        elif response.status_code == 204:
             if not self._ring.devices_data:
                 await self._ring.async_update_devices()
             self.subscribed = self.current()

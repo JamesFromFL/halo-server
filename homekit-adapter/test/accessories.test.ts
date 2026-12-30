@@ -5,7 +5,7 @@ import { Accessory, AccessoryEventTypes, Characteristic, DoorbellController, HAP
 import { AccessoryManager, hapPublisher, type AccessoryConfigurationPage, type AccessoryPublisher } from "../src/accessories.js";
 import { CameraAccessory, unavailableStreamingDelegate, type AccessoryIdentity } from "../src/camera.js";
 import type { AccountScope, AccessoryPublicationStatus, JsonObject, MediaScope } from "../src/protocol.js";
-import type { NativeCamera } from "../src/session.js";
+import { AdapterSession, type NativeCamera } from "../src/session.js";
 import type { PairingStore } from "../src/storage.js";
 
 const profile = "00000000-0000-0000-0000-000000000002";
@@ -315,5 +315,170 @@ test("absolute monotonic deadlines reject motion and doorbells already delayed b
   assert.equal(rings.length, 0); assert.equal(motion(accessory), false);
   assert.equal(changes.includes(true), false); // No transient stale HomeKit notification.
   value.manager.cameraEvent(press(12, {expires_at_ms: 5001})); assert.equal(rings.length, 1);
+  await value.manager.close();
+});
+
+test("unrelated battery refresh preserves one motion assertion and fresh presses across pagination and sync ACK", async context => {
+  const boot = randomUUID(), cursor = randomUUID(), secondPage = deferred<void>(), ack = deferred<void>();
+  const front = camera(), rear = camera({scope: {...scope, camera_id: "rear", device_generation: 2},
+    capabilities: {...front.capabilities, battery: true, evidence: [...front.capabilities.evidence, "sdk:battery"]}, battery_percent: 90});
+  const rearIdentity = {...identity, camera_id: "rear", accessory_id: randomUUID(), username: "02:11:22:33:44:56"};
+  let revision = 1, syncs = 0, now = 0;
+  const session = new AdapterSession(boot, {
+    onInvalidate() { manager.invalidate(); void manager.reconcile(); },
+    onInventory() { void manager.reconcile(); },
+    async send(request) {
+      if (request.kind === "inventory_request") {
+        const first = request.payload.cursor === null;
+        if (!first && revision === 2) await secondPage.promise;
+        await session.receive({...request, kind: "inventory_page", payload: {scope: account, revision, total: 2,
+          complete: true, cursor: request.payload.cursor, next_cursor: first ? cursor : null, devices: [first ? front : rear]}});
+      } else if (request.kind === "policy_update") {
+        await session.receive({...request, kind: "policy_ack", payload: {scope: request.payload.scope, accepted: true, code: "ok"}});
+      } else {
+        assert.equal(request.kind, "event_sync");
+        syncs++;
+        if (revision === 2) await ack.promise;
+        await session.receive({...request, kind: "event_sync_ack", payload: {scope: account, epoch: "epoch-a",
+          sequence: revision === 1 ? 10 : 13, accepted: true, code: "ok"}});
+      }
+    },
+  });
+  const manager = new AccessoryManager({session, store: {preflight() {}, close() {}} as unknown as PairingStore,
+    publisher: new FakePublisher(), monotonicNow: () => now, syncEvents: (...args) => session.synchronizeEvents(...args)});
+  context.after(async () => { secondPage.resolve(); ack.resolve(); await manager.close(); session.close(); });
+  const reset = () => session.receive({v: 1, boot_id: boot, request_id: randomUUID(), kind: "inventory_reset",
+    payload: {scope: account, revision}});
+  await reset(); await tick(); await manager.configure(page({entries: [identity, rearIdentity], media_ready: true})); await tick();
+  assert.equal(syncs, 1);
+  const accessory = manager.accessories()[0]!, changes: unknown[] = [];
+  accessory.controller.motionService!.getCharacteristic(Characteristic.MotionDetected).on("change", change => changes.push(change.newValue));
+  const rings = context.mock.method(accessory.controller as DoorbellController, "ringDoorbell", () => {});
+  const ongoing = state({motion: true, ttl_ms: 30000, expires_at_ms: 30000});
+  manager.eventState(ongoing); manager.cameraEvent(press(11));
+  rear.battery_percent = 89; revision++;
+  await reset(); await tick();
+  assert.equal(session.inventoryComplete, false);
+  assert.equal(manager.publicationStatus!.advertised, 0);
+  const during = press(12, {expires_at_ms: 2000});
+  manager.cameraEvent(during); manager.cameraEvent(during);
+  now = 1500;
+  assert.equal(motion(accessory), true);
+  assert.equal(rings.mock.callCount(), 1);
+  secondPage.resolve(); await tick();
+  assert.equal(session.inventoryComplete, true);
+  assert.equal(syncs, 2);
+  manager.cameraEvent(press(13, {expires_at_ms: 3500}));
+  assert.equal(rings.mock.callCount(), 1);
+  ack.resolve(); await tick();
+  assert.equal(rings.mock.callCount(), 3);
+  manager.cameraEvent({...during, sequence: 14}); // Redelivery after ACK.
+  manager.cameraEvent(press(13)); // Not received before the new cursor.
+  manager.cameraEvent(press(14)); // Arrives before the refreshed snapshot.
+  manager.eventState({...ongoing, sequence: 14});
+  assert.equal(rings.mock.callCount(), 4);
+  assert.deepEqual(changes, [true]);
+  assert.equal(manager.publicationStatus!.advertised, 2);
+});
+
+test("slow refresh and repeated resets cannot extend motion or replay expired doorbells", async context => {
+  context.mock.timers.enable({apis: ["setTimeout"]});
+  let now = 0;
+  const value = harness({clock: () => now});
+  await value.manager.configure(page()); await tick();
+  const accessory = value.manager.accessories()[0]!;
+  const rings = context.mock.method(accessory.controller as DoorbellController, "ringDoorbell", () => {});
+  value.manager.eventState(state({motion: true, ttl_ms: 100, expires_at_ms: 100}));
+  value.session.inventoryComplete = false; value.manager.invalidate();
+  value.manager.cameraEvent(press(11, {ttl_ms: 120, expires_at_ms: 2000}));
+  value.manager.cameraEvent(press(12, {expires_at_ms: 150}));
+  now = 99; context.mock.timers.tick(99); value.manager.invalidate();
+  assert.equal(motion(accessory), true);
+  now++; context.mock.timers.tick(1); assert.equal(motion(accessory), false);
+  now = 151; context.mock.timers.tick(51);
+  value.session.inventoryComplete = true; await value.manager.reconcile(); await tick();
+  assert.equal(rings.mock.callCount(), 0);
+  assert.equal(motion(accessory), false);
+  value.session.inventoryComplete = false; value.manager.invalidate();
+  now += 29_999; context.mock.timers.tick(29_999); value.manager.invalidate();
+  value.manager.cameraEvent(press(13, {expires_at_ms: now + 2000}));
+  now++; context.mock.timers.tick(1);
+  assert.equal(active(accessory), false);
+  value.session.inventoryComplete = true; await value.manager.reconcile(); await tick();
+  assert.equal(rings.mock.callCount(), 0);
+  await value.manager.close();
+});
+
+for (const change of ["removal", "privacy", "device", "account", "epoch", "rejected"] as const) {
+  test(`deferred doorbell and motion are discarded on ${change} during inventory refresh`, async context => {
+    let refreshing = false;
+    const value = harness({sync: async () => ({scope: account, epoch: refreshing && change === "epoch" ? "other" : "epoch-a",
+      sequence: 10, accepted: !refreshing || change !== "rejected", code: "ok"})});
+    await value.manager.configure(page()); await tick();
+    const accessory = value.manager.accessories()[0]!;
+    const rings = context.mock.method(accessory.controller as DoorbellController, "ringDoorbell", () => {});
+    value.manager.eventState(state({motion: true, ttl_ms: 30000}));
+    refreshing = true;
+    value.session.inventoryComplete = false; value.manager.invalidate();
+    value.manager.cameraEvent(press(11));
+    if (change === "removal") value.session.cameras = () => [];
+    if (change === "privacy") value.setCamera(camera({scope: {...scope, privacy_generation: 2}}));
+    if (change === "device") value.setCamera(camera({scope: {...scope, device_generation: 2}}));
+    if (change === "account") value.session.accountScope = {...account, account_generation: 2};
+    value.session.inventoryComplete = true; await value.manager.reconcile(); await tick();
+    assert.equal(motion(accessory), false); assert.equal(rings.mock.callCount(), 0);
+    await value.manager.close();
+  });
+}
+
+test("a burst during refresh retains only sixteen live doorbell IDs", async context => {
+  const value = harness();
+  await value.manager.configure(page()); await tick();
+  const rings = context.mock.method(value.manager.accessories()[0]!.controller as DoorbellController, "ringDoorbell", () => {});
+  value.manager.eventState(state());
+  value.session.inventoryComplete = false; value.manager.invalidate();
+  for (let index = 0; index < 100; index++) value.manager.cameraEvent(press(index + 11));
+  value.session.inventoryComplete = true; await value.manager.reconcile(); await tick();
+  assert.equal(rings.mock.callCount(), 16);
+  await value.manager.close();
+});
+
+test("a new epoch snapshot arriving before the ACK starts its own doorbell sequence", async context => {
+  const ack = deferred<JsonObject>();
+  let refreshing = false;
+  const value = harness({sync: async () => refreshing ? ack.promise :
+    {scope: account, epoch: "epoch-a", sequence: 10, accepted: true, code: "ok"}});
+  await value.manager.configure(page()); await tick();
+  const rings = context.mock.method(value.manager.accessories()[0]!.controller as DoorbellController, "ringDoorbell", () => {});
+  value.manager.eventState(state()); value.manager.cameraEvent(press(101));
+  refreshing = true;
+  value.session.inventoryComplete = false; value.manager.invalidate();
+  value.manager.cameraEvent(press(102));
+  value.session.inventoryComplete = true; await value.manager.reconcile();
+  value.manager.eventState(state({epoch: "epoch-b", sequence: 1}));
+  ack.resolve({scope: account, epoch: "epoch-b", sequence: 1, accepted: true, code: "ok"}); await tick();
+  assert.equal(rings.mock.callCount(), 1);
+  value.manager.cameraEvent(press(2, {epoch: "epoch-b"}));
+  value.manager.cameraEvent(press(2, {epoch: "epoch-b"}));
+  assert.equal(rings.mock.callCount(), 2);
+  await value.manager.close();
+});
+
+test("a privacy update while the ACK is in flight fences the deferred press before graph reconciliation", async context => {
+  const ack = deferred<JsonObject>();
+  let refreshing = false;
+  const value = harness({sync: async () => refreshing ? ack.promise :
+    {scope: account, epoch: "epoch-a", sequence: 10, accepted: true, code: "ok"}});
+  await value.manager.configure(page()); await tick();
+  const accessory = value.manager.accessories()[0]!;
+  const rings = context.mock.method(accessory.controller as DoorbellController, "ringDoorbell", () => {});
+  value.manager.eventState(state({motion: true, ttl_ms: 30000}));
+  refreshing = true;
+  value.session.inventoryComplete = false; value.manager.invalidate();
+  value.manager.cameraEvent(press(11));
+  value.session.inventoryComplete = true; await value.manager.reconcile();
+  value.setCamera(camera({scope: {...scope, privacy_generation: 2}}));
+  ack.resolve({scope: account, epoch: "epoch-a", sequence: 11, accepted: true, code: "ok"}); await tick();
+  assert.equal(motion(accessory), false); assert.equal(rings.mock.callCount(), 0);
   await value.manager.close();
 });

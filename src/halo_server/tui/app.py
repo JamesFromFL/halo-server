@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any
 
 from rich.text import Text
@@ -14,6 +15,7 @@ from halo_server.tui.client import AdminClient, AdminClientError
 from halo_server.tui.homekit import HomeKitPanel
 
 TOKEN_REVEAL_SECONDS = 60.0
+REFRESH_SECONDS = 3.0
 
 
 class HaloTui(App):
@@ -94,9 +96,13 @@ class HaloTui(App):
         ("q", "quit", "Quit"),
     ]
 
-    def __init__(self, client: AdminClient) -> None:
+    def __init__(self, client: AdminClient | Path) -> None:
         super().__init__()
-        self._client = client
+        self._client = (
+            AdminClient(client, siren_start_current=self._siren_start_current)
+            if isinstance(client, Path)
+            else client
+        )
         self._busy = False
         self._authenticated = False
         self._available = False
@@ -104,6 +110,9 @@ class HaloTui(App):
         self._plugin_client_ids: list[str] = []
         self._revealed_client_id: str | None = None
         self._token_timer = None
+
+    def _siren_start_current(self, operation: str) -> bool:
+        return self.query_one(HomeKitPanel).siren_start_current(operation)
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -149,7 +158,7 @@ class HaloTui(App):
         integration_table = self.query_one("#integrations", DataTable)
         integration_table.add_columns("Name", "Client ID", "Created")
         await self._refresh()
-        self.set_interval(3, self._refresh)
+        self.set_interval(REFRESH_SECONDS, self._refresh)
 
     async def action_refresh(self) -> None:
         await self._refresh()

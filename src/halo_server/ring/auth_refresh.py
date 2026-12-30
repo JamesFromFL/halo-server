@@ -18,7 +18,7 @@ def install_serialized_auth_refresh(auth) -> None:
     if not callable(original_refresh):
         return
     refresh_lock = asyncio.Lock()
-    completed_refreshes = 0
+    auth._halo_refresh_generation = 0
     last_result = None
     request_refresh_generation: ContextVar[int | None] = ContextVar(
         "ring_request_refresh_generation",
@@ -28,23 +28,26 @@ def install_serialized_auth_refresh(auth) -> None:
     @contextlib.contextmanager
     def request_scope():
         """Capture the token generation before either SDK or bounded image I/O."""
-        token = request_refresh_generation.set(completed_refreshes)
+        token = request_refresh_generation.set(auth._halo_refresh_generation)
         try:
             yield
         finally:
             request_refresh_generation.reset(token)
 
     async def serialized_refresh():
-        nonlocal completed_refreshes, last_result
-        observed_refreshes = completed_refreshes
+        nonlocal last_result
+        observed_refreshes = auth._halo_refresh_generation
         request_generation = request_refresh_generation.get()
         async with refresh_lock:
-            if request_generation is not None and completed_refreshes != request_generation:
+            if (
+                request_generation is not None
+                and auth._halo_refresh_generation != request_generation
+            ):
                 return last_result
-            if completed_refreshes != observed_refreshes:
+            if auth._halo_refresh_generation != observed_refreshes:
                 return last_result
             last_result = await original_refresh()
-            completed_refreshes += 1
+            auth._halo_refresh_generation += 1
             return last_result
 
     auth.async_refresh_tokens = serialized_refresh

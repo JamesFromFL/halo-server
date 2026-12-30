@@ -212,9 +212,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_run_daemon(paths, configuration=configuration))
     if args.command == "tui":
         from halo_server.tui.app import HaloTui
-        from halo_server.tui.client import AdminClient
 
-        HaloTui(AdminClient(paths.admin_socket)).run()
+        HaloTui(paths.admin_socket).run()
         return 0
     if args.command == "web":
         if args.web_command == "reset" and not args.yes:

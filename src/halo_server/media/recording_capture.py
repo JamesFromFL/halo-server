@@ -13,10 +13,12 @@ import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from uuid import UUID
 
 from halo_server.homekit.models import HomeKitOperationError
 from halo_server.media.buffer import BufferRead, EncodedPacket, MediaStreamKind
+from halo_server.media.formats import MAX_RECORDING_INTERLEAVE_SECONDS
 from halo_server.media.h264 import (
     MAX_ACCESS_UNIT_BYTES,
     MAX_SPS_BYTES,
@@ -25,7 +27,7 @@ from halo_server.media.h264 import (
     split_annexb,
 )
 from halo_server.media.manager import settle_owned
-from halo_server.media.opus import parse_opus, recording_loss_packet
+from halo_server.media.opus import ORIGINAL_OPUS_SECONDS, parse_opus, recording_loss_packet
 
 VIDEO_SECONDS = 12.0
 VIDEO_BYTES = 32 * 1024 * 1024
@@ -170,6 +172,7 @@ class RecordingHistory:
     def __init__(self, *, audio=False, clock=time.monotonic):
         self.audio, self._clock = audio, clock
         self._video, self._audio = deque(), deque()
+        self._audio_minima = deque()
         self._keyframes = set()
         self._video_bytes = self._audio_bytes = 0
         self.capture_epoch = self.config_epoch = 0
@@ -189,6 +192,7 @@ class RecordingHistory:
         self._lost_through = self.cursor
         self._video.clear()
         self._audio.clear()
+        self._audio_minima.clear()
         self._keyframes.clear()
         self._video_bytes = self._audio_bytes = 0
         self.sps = self.pps = None
@@ -245,17 +249,36 @@ class RecordingHistory:
                     self._frame_ticks = 90000 / info.frame_rate
         return changed
 
+    def _retain(self, sample, *, keyframe):
+        if sample.kind == "video":
+            self._video.append(sample)
+            if keyframe:
+                self._keyframes.add(sample.sequence)
+            self._video_bytes += len(sample.payload)
+        else:
+            self._audio.append(sample)
+            self._audio_bytes += len(sample.payload)
+            # Release order can hide an expired receipt behind a newer one.
+            # Track the minimum in constant amortized work per retained sample.
+            while self._audio_minima and self._audio_minima[-1].received_at >= sample.received_at:
+                self._audio_minima.pop()
+            self._audio_minima.append(sample)
+
     def _prune(self, now):
-        for packets, seconds, maximum_bytes, name in (
-            (self._video, VIDEO_SECONDS, VIDEO_BYTES, "_video_bytes"),
-            (self._audio, AUDIO_SECONDS, AUDIO_BYTES, "_audio_bytes"),
+        for packets, receipts, seconds, maximum_bytes, name in (
+            (self._video, self._video, VIDEO_SECONDS, VIDEO_BYTES, "_video_bytes"),
+            (self._audio, self._audio_minima, AUDIO_SECONDS, AUDIO_BYTES, "_audio_bytes"),
         ):
             while packets and (
                 len(packets) > HISTORY_PACKETS
                 or getattr(self, name) > maximum_bytes
-                or now - packets[0].received_at > seconds
+                or now - receipts[0].received_at > seconds
             ):
+                # Retain a continuous suffix. Removing a middle packet alone
+                # would turn an expired receipt into a fabricated RTP gap.
                 removed = packets.popleft()
+                if packets is self._audio and removed is self._audio_minima[0]:
+                    self._audio_minima.popleft()
                 self._keyframes.discard(removed.sequence)
                 self._lost_through = max(self._lost_through, removed.sequence)
                 setattr(self, name, getattr(self, name) - len(removed.payload))
@@ -273,11 +296,11 @@ class RecordingHistory:
             return
         if packet.sequence <= self._source_cursors[kind]:
             return
+        keyframe = False
         if kind == "video":
             keyframe = any(nal[0] & 31 == 5 for nal in split_annexb(packet.payload))
         else:
             parse_opus(packet.payload)
-        self._source_cursors[kind] = packet.sequence
         previous = self._video if kind == "video" else self._audio
         discontinuity = False
         if previous:
@@ -289,6 +312,15 @@ class RecordingHistory:
             if kind == "audio":
                 prior = parse_opus(previous[-1].payload)
                 missing = delta - prior.duration_samples
+                # aiortc releases in RTP order with the original receipts.
+                # Only a continuous, adjacent pair inside the original source
+                # window can explain a receipt inversion through reordering.
+                if (
+                    not missing
+                    and packet.sequence == self._source_cursors[kind] + 1
+                    and previous[-1].received_at - packet.received_at <= ORIGINAL_OPUS_SECONDS
+                ):
+                    discontinuity = False
                 if missing:
                     start = packet.rtp_timestamp - missing
                     spacing = (
@@ -330,8 +362,7 @@ class RecordingHistory:
                 sps,
                 pps,
             )
-            previous = self._video if kind == "video" else self._audio
-            self._source_cursors[kind] = packet.sequence
+        self._source_cursors[kind] = packet.sequence
         if kind == "video":
             self._video_high_pts = max(
                 self._video_high_pts or packet.rtp_timestamp, packet.rtp_timestamp
@@ -346,11 +377,7 @@ class RecordingHistory:
             self.config_epoch,
             self.cursor,
         )
-        previous.append(sample)
-        if kind == "video" and keyframe:
-            self._keyframes.add(sample.sequence)
-        name = "_video_bytes" if kind == "video" else "_audio_bytes"
-        setattr(self, name, getattr(self, name) + len(sample.payload))
+        self._retain(sample, keyframe=keyframe)
         self._prune(self._clock())
 
     def seed(self, other):
@@ -370,20 +397,21 @@ class RecordingHistory:
             if sample.kind == "audio" and not self.audio:
                 continue
             self.cursor += 1
-            if sample.sequence in other._keyframes:
-                self._keyframes.add(self.cursor)
-            sample = replace(sample, sequence=self.cursor)
-            (self._video if sample.kind == "video" else self._audio).append(sample)
-            name = "_video_bytes" if sample.kind == "video" else "_audio_bytes"
-            setattr(self, name, getattr(self, name) + len(sample.payload))
+            self._retain(
+                replace(sample, sequence=self.cursor), keyframe=sample.sequence in other._keyframes
+            )
         self._prune(self._clock())
 
     def snapshot(self, *, event_at, after_sequence=None):
         self._prune(self._clock())
         video = tuple(self._video)
         audio = tuple(self._audio) if self.audio else ()
+        clocks = tuple(
+            item for item in self.source_clocks if item.capture_epoch == self.capture_epoch
+        )
+        by_kind = {item.kind: item for item in clocks}
         boundary = None
-        audio_start = len(audio)
+        candidate_audio = audio_start = len(audio)
         video_seconds = audio_seconds = 0.0
         low_pts = high_pts = video[-1].rtp_timestamp if video else 0
         # Choose the newest retained IDR with actual receipt AND media-clock
@@ -396,9 +424,20 @@ class RecordingHistory:
             high_pts = max(high_pts, sample.rtp_timestamp)
             if sample.sequence not in self._keyframes:
                 continue
+            # Keep a contiguous suffix of released audio. Its original receipts
+            # need not be in order after the receiver has repaired a swap.
+            while candidate_audio and audio[candidate_audio - 1].received_at >= sample.received_at:
+                candidate_audio -= 1
+            # A shared source can retain much more video than audio. Even a
+            # reduced start must fit the muxer's bounded wait for the other
+            # track. Keep the last viable pair if an older IDR cannot fit.
+            if audio and (
+                candidate_audio == len(audio)
+                or not _aligned_start(sample, audio[candidate_audio], by_kind)
+            ):
+                continue
             boundary = index
-            while audio_start > 0 and audio[audio_start - 1].received_at >= sample.received_at:
-                audio_start -= 1
+            audio_start = candidate_audio
             video_seconds = min(
                 max(0.0, min(event_at, video[-1].received_at) - sample.received_at),
                 (high_pts - low_pts) / 90000,
@@ -439,7 +478,9 @@ class RecordingHistory:
             None
             if ready
             else (
-                "missing_keyframe"
+                "audio_history_short"
+                if not video and self._keyframes
+                else "missing_keyframe"
                 if not video
                 else "source_stalled"
                 if not recent
@@ -451,12 +492,9 @@ class RecordingHistory:
         samples = tuple(sorted((*video, *audio), key=lambda item: item.sequence))
         if after_sequence is not None:
             samples = tuple(sample for sample in samples if sample.sequence > after_sequence)
-        clocks = tuple(
-            item for item in self.source_clocks if item.capture_epoch == self.capture_epoch
-        )
         mode = (
             "source_sender_report"
-            if {item.kind for item in clocks} >= ({"video", "audio"} if self.audio else {"video"})
+            if by_kind.keys() >= ({"video", "audio"} if self.audio else {"video"})
             else "receipt_estimate"
         )
         return RecordingHistorySnapshot(
@@ -492,6 +530,33 @@ class RecordingHistory:
                 key=lambda item: item.sequence,
             )
         )
+
+
+def _aligned_start(video, audio, clocks):
+    if audio.received_at - video.received_at > MAX_RECORDING_INTERLEAVE_SECONDS:
+        return False
+    if "video" not in clocks or "audio" not in clocks:
+        return True
+    # The worker uses sender time when both current reports are available.
+    # Compare on that exact timeline as well, without rebasing either track.
+    picture, sound = clocks["video"], clocks["audio"]
+    offset = (
+        Fraction(sound.sender_ntp - picture.sender_ntp, 2**32)
+        + Fraction(audio.rtp_timestamp - sound.rtp_timestamp, 48000)
+        - Fraction(video.rtp_timestamp - picture.rtp_timestamp, 90000)
+    )
+    return abs(offset) <= MAX_RECORDING_INTERLEAVE_SECONDS
+
+
+def _merge_tracks(video, audio):
+    """Compare only the heads so an earlier receipt cannot overtake its predecessor."""
+    index = 0
+    for picture in video:
+        while index < len(audio) and audio[index].received_at <= picture.received_at:
+            yield audio[index]
+            index += 1
+        yield picture
+    yield from audio[index:]
 
 
 class RecordingCapture:
@@ -615,10 +680,7 @@ class RecordingCapture:
                     self.changed.set()
                     continue
                 self.history.configure(configuration)
-                packets = tuple(video.packets) + (tuple(audio.packets) if audio is not None else ())
-                for packet in sorted(
-                    packets, key=lambda item: (item.received_at, item.stream.value, item.sequence)
-                ):
+                for packet in _merge_tracks(video.packets, audio.packets if audio else ()):
                     if packet.capture_epoch == epoch:
                         self.history.append(packet)
                 self.history.source_clocks = tuple(self.handle.source_clocks)

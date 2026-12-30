@@ -38,9 +38,10 @@ class Controller:
             CameraCapabilities(),
         )
         self.complete = True
+        self.others = ()
 
     def inventory(self):
-        return NativeInventory(1, (self.camera,), self.complete, self.profile, 1)
+        return NativeInventory(1, (self.camera, *self.others), self.complete, self.profile, 1)
 
 
 class Sink:
@@ -420,4 +421,89 @@ async def test_relative_event_lifetime_is_recomputed_after_transport_queueing(ki
         assert payload["expires_at_ms"] == (1000 if kind == "event_state" else 2000)
     finally:
         sink.release.set()
+        await pump.stop()
+
+
+@pytest.mark.asyncio
+async def test_refresh_ack_preserves_unsent_live_edges_without_replaying_history():
+    pump, boot, journal, controller, sink, clock, _, _ = fixture()
+    pump.start(boot)
+    try:
+        initial = await synchronize(pump, boot, controller)
+        cursor = {key: initial[key] for key in ("scope", "epoch", "sequence")}
+        # No yield to the sender. One old journal item lacks a live notification.
+        journal.publish("doorbell", camera_id="front-door", payload={})
+        before = journal.publish("doorbell", camera_id="front-door", payload={})
+        pump.notify(before)
+        event_id = pump._presses[0].event_id
+        controller.camera = replace(controller.camera, battery_percent=89)
+        clock.value = 1.25
+        ack = await pump.sync(boot, cursor)
+        assert ack["accepted"] and ack["sequence"] == before.sequence - 1
+        pump.notify(before)
+        after = journal.publish("doorbell", camera_id="front-door", payload={})
+        pump.notify(after)
+        await wait_for(lambda: pump.diagnostics().get("press_writes") == 2)
+        presses = [payload for kind, payload in sink.messages if kind == "camera_event"]
+        assert [press["sequence"] for press in presses] == [before.sequence, after.sequence]
+        assert presses[0]["event_id"] == event_id and presses[0]["ttl_ms"] == 750
+        assert presses[0]["expires_at_ms"] == 2000
+        assert (await pump.sync(boot, cursor))["sequence"] == after.sequence
+        await asyncio.sleep(0)
+        assert pump.diagnostics()["press_writes"] == 2
+    finally:
+        await pump.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["expired", "privacy", "device", "epoch", "new_client"])
+async def test_refresh_ack_drops_expired_or_untrusted_unsent_presses(change):
+    pump, boot, journal, controller, sink, clock, _, _ = fixture()
+    pump.start(boot)
+    try:
+        initial = await synchronize(pump, boot, controller)
+        cursor = {key: initial[key] for key in ("scope", "epoch", "sequence")}
+        pump.notify(journal.publish("doorbell", camera_id="front-door", payload={}))
+        if change == "expired":
+            clock.value = 2.0
+        elif change == "epoch":
+            journal.reset()
+        elif change == "new_client":
+            cursor["epoch"] = None
+        else:
+            scope = replace(controller.camera.scope, **{f"{change}_generation": 2})
+            controller.camera = replace(controller.camera, scope=scope)
+        ack = await pump.sync(boot, cursor)
+        assert ack["accepted"] and ack["sequence"] == journal.latest_sequence
+        await wait_for(lambda: bool(sink.messages))
+        assert not any(kind == "camera_event" for kind, _ in sink.messages)
+    finally:
+        await pump.stop()
+
+
+@pytest.mark.asyncio
+async def test_sibling_privacy_change_preserves_unchanged_camera_but_requires_new_scope_sync():
+    pump, boot, journal, controller, sink, _, coordinator, _ = fixture()
+    rear = replace(controller.camera, scope=replace(controller.camera.scope, camera_id="rear"))
+    controller.others = (rear,)
+    coordinator.on_motion("front", expires_in=10)
+    pump.start(boot)
+    try:
+        initial = await synchronize(pump, boot, controller)
+        await wait_for(lambda: len(sink.messages) == 2)
+        controller.others = (replace(rear, scope=replace(rear.scope, privacy_generation=2)),)
+        pump.notify(journal.publish("doorbell", camera_id="front-door", payload={}))
+        pump.notify(journal.publish("doorbell", camera_id="rear", payload={}))
+        await wait_for(lambda: pump.diagnostics().get("press_writes") == 1)
+        assert pump.synchronized
+        assert [item[0] for item in sink.messages] == ["event_state", "event_state", "camera_event"]
+        assert sink.messages[0][1]["motion"] is True
+        assert sink.messages[-1][1]["scope"] == vars(controller.camera.scope)
+        ack = await pump.sync(boot, {k: initial[k] for k in ("scope", "epoch", "sequence")})
+        assert ack["sequence"] == 2
+        pump.notify(journal.publish("doorbell", camera_id="rear", payload={}))
+        await wait_for(lambda: pump.diagnostics()["press_writes"] == 2)
+        assert sink.messages[-1][1]["scope"] == vars(controller.others[0].scope)
+        assert sink.messages[-1][1]["sequence"] == 3
+    finally:
         await pump.stop()

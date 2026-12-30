@@ -52,17 +52,20 @@ def test_acknowledgement_is_idempotent_and_requires_active_sent_token():
 async def test_failed_camera_setter_never_records_ack_or_retries(tmp_path):
     service, client, _ = service_fixture(tmp_path)
     camera = client.all_devices[0]
+    reservation = client_lighting(client)
+    tokens = []
 
     async def failed(value):
         camera.light_values.append(value)
+        tokens.extend(reservation._active)
         raise RuntimeError("synthetic setter failure")
 
     camera.async_set_light = failed
     with pytest.raises(PluginCameraOperationError) as error:
         await service._set_camera_control("42", "light", True)
     assert error.value.code == "control_failed"
-    reservation = client_lighting(client)
-    assert camera.light_values == [True] and reservation.revision == 1
+    assert camera.light_values == [True] and reservation.revision == 2
+    assert len(tokens) == 1 and tokens[0].acknowledged_revision is None
     token = reservation.try_acquire()
     assert token is not None
     reservation.release(token)
@@ -91,6 +94,9 @@ async def test_cancelled_camera_keeps_reservation_until_actual_sdk_cleanup(tmp_p
         await command
     await cleaning.wait()
     assert reservation.try_acquire() is None
+    during_cleanup = reservation.revision
+    assert not reservation.observation_current(during_cleanup, "42")
+    assert reservation.observation_current(during_cleanup, "43")
     release.set()
     for _ in range(20):
         await asyncio.sleep(0)
@@ -99,6 +105,8 @@ async def test_cancelled_camera_keeps_reservation_until_actual_sdk_cleanup(tmp_p
             break
     assert token is not None
     reservation.release(token)
+    assert not reservation.observation_current(during_cleanup, "42")
+    assert reservation.observation_current(reservation.revision, "42")
 
 
 @pytest.mark.asyncio
