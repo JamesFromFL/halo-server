@@ -4,7 +4,8 @@ import { chmodSync, closeSync, constants, existsSync, fsyncSync, mkdtempSync, op
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { AccessoryEventTypes, HAPFileStorage, HAPStorage } from "@homebridge/hap-nodejs";
+import { AccessoryEventTypes, AccessoryInfo, Categories, Characteristic, HAPFileStorage, HAPStorage, Service } from "@homebridge/hap-nodejs";
+import { IdentifierCache } from "@homebridge/hap-nodejs/dist/lib/model/IdentifierCache.js";
 import { AccessoryManager, type AccessoryPublisher } from "../src/accessories.js";
 import { decodeResetInput, resetPairing, type ResetInput } from "../src/pairing-reset.js";
 import { PairingStore, pairingRevision, readPairingManifest } from "../src/storage.js";
@@ -78,6 +79,79 @@ test("an already paired accessory does not reveal a reusable setup secret",async
   assert.equal(status.paired,true);assert.equal(status.paired_clients,1);
   assert.equal(value.manager.pairingReveal({...owner,pairing_revision:status.pairing_revision!}).code,"policy-denied");
 });
+
+for (const {gain, microphone, speaker, muted, talkback, doorbell} of [
+  {gain: "audio only",           microphone: false, speaker: false, muted: false, talkback: false, doorbell: false},
+  {gain: "audio and talkback",   microphone: false, speaker: false, muted: false, talkback: true,  doorbell: false},
+  {gain: "talkback while muted", microphone: true,  speaker: false, muted: true,  talkback: true,  doorbell: false},
+  {gain: "doorbell support",     microphone: true,  speaker: true,  muted: false, talkback: true,  doorbell: true},
+]) {
+  test(`paired camera gains ${gain} with one HAP configuration change`, async context => {
+    const value = fixture(context, true), current = camera();
+    HAPStorage.setCustomStoragePath(value.root);
+    const read = () => AccessoryInfo.load(username)!;
+    const paired = read().listPairings();
+    const publisher: AccessoryPublisher = {
+      mediaReady: true,
+      async publish({accessory, identity}) {
+        // Exercise HAP's persisted identifier and configuration checks without opening a listener.
+        const cache = IdentifierCache.load(identity.username)!;
+        accessory._assignIDs(cache);
+        cache.save();
+        const services = accessory.services.map(service => service.internalHAPRepresentation());
+        AccessoryInfo.load(identity.username)!.checkForCurrentConfigurationNumberIncrement([{aid: accessory.aid!, services}], true);
+        accessory.emit(AccessoryEventTypes.LISTENING, 12345, "fixture");
+        accessory.emit(AccessoryEventTypes.ADVERTISED);
+      },
+      async unpublish({accessory}) { await accessory.unpublish(); },
+    };
+    const scope = {profile_id: owner.scope.profile_id, account_generation: 1};
+    const session = {cameras: () => [current], inventoryComplete: true, accountScope: scope};
+    const start = (store: PairingStore) => new AccessoryManager({session, store, publisher,
+      syncEvents: async () => ({scope, epoch: "e", sequence: 0, accepted: true, code: "ok"})});
+    const initial = {microphone, speaker, microphone_muted: muted, speaker_muted: muted,
+      microphone_volume: 37, speaker_volume: 12, revision: 2};
+    const upgraded = {...initial, microphone: true, speaker: talkback};
+    const configure = (manager: AccessoryManager, generation: number, audio: typeof initial, bell: boolean) =>
+      manager.configure({scope, revision: bell ? 2 : 1, generation, page_index: 0, total_pages: 1, media_ready: true,
+        entries: [{camera_id: owner.scope.camera_id, accessory_id: id, username, doorbell: bell, audio}]});
+    let manager = start(value.store);
+    context.after(() => manager.close());
+    current.capabilities = {...current.capabilities, video: microphone, audio: microphone, talkback: speaker,
+      evidence: [...(microphone ? ["sdk:video", "halo:audio"] : []), ...(speaker ? ["halo:talkback"] : [])]};
+    await configure(manager, 1, initial, false);
+    const baseline = read().getConfigVersion();
+    const previous = manager.accessories()[0]!;
+    assert.equal(!!previous.accessory.getService(Service.Microphone), microphone);
+    assert.equal(!!previous.accessory.getService(Service.Speaker), speaker);
+    assert.equal(previous.accessory.getService(Service.Doorbell), undefined);
+    current.capabilities = {...current.capabilities, video: true, audio: true, talkback, doorbell,
+      evidence: ["sdk:video", "halo:audio", ...(talkback ? ["halo:talkback"] : []), ...(doorbell ? ["sdk:doorbell"] : [])]};
+    const check = () => {
+      const {accessory, policy} = manager.accessories()[0]!;
+      assert.equal(accessory.UUID, id);
+      assert.equal(read().getConfigVersion(), baseline + 1);
+      assert.deepEqual(read().listPairings(), paired);
+      assert.equal(manager.pairingStatus({...owner, registry_revision: doorbell ? 2 : 1}).paired_clients, 1);
+      assert.equal(accessory.category, doorbell ? Categories.VIDEO_DOORBELL : Categories.IP_CAMERA);
+      assert.equal(!!accessory.getService(Service.Doorbell), doorbell);
+      assert.equal(policy.live_audio, !muted);
+      assert.equal(policy.talkback, talkback && !muted);
+      assert.equal(!!accessory.getService(Service.Speaker), talkback);
+      for (const [service, volume] of [[Service.Microphone, 37], [Service.Speaker, 12]] as const) {
+        if (!talkback && service === Service.Speaker) continue;
+        assert.equal(accessory.getService(service)!.getCharacteristic(Characteristic.Mute).value, muted);
+        assert.equal(accessory.getService(service)!.getCharacteristic(Characteristic.Volume).value, volume);
+      }
+    };
+    await configure(manager, 2, upgraded, doorbell);
+    check();
+    await manager.close();
+    manager = start(new PairingStore(value.descriptor));
+    await configure(manager, 1, upgraded, doorbell);
+    check();
+  });
+}
 
 test("pairing status and reveal require advertised public HAP evidence, while reset can quiesce an unadvertised claim",async context=>{
   const value=await managerFixture(context,false,false),camera=value.manager.accessories()[0]!;

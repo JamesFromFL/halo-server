@@ -94,6 +94,7 @@ class _Claim:
     cleanup: asyncio.Task | None = None
     cleanup_retries: int = 0
     cleanup_retry_at: float = 0.0
+    on_released: Callable[[], None] | None = None
     failure: str | None = None
     waiters: int = 0
     possibly_sent: bool = False
@@ -753,10 +754,22 @@ class HomeKitController:
             if finished is not None:
                 finished.set()
 
+    def defer_until_view_released(self, key, notify: Callable[[], None]) -> bool:
+        """Protect a native live handle even when it has no HAP slot."""
+        with self._lock:
+            for claim in self._claims.values():
+                scope = claim.scope
+                if claim.kind == "live" and (scope.profile_id, scope.camera_id) == key:
+                    claim.on_released = notify
+                    return True
+        return False
+
     def _forget(self, claim):
         with self._lock:
             if self._claims.get(claim.session_id) is claim:
                 self._claims.pop(claim.session_id)
+                if claim.on_released is not None:
+                    claim.on_released()
 
     def _start_cleanup(self, claim, *, retry=False) -> asyncio.Task:
         with self._lock:

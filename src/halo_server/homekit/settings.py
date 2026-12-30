@@ -1,4 +1,4 @@
-"""Durable audio graph birth and mute/volume preferences, without HAP secrets."""
+"""Durable audio services and mute/volume preferences, without HAP secrets."""
 
 from __future__ import annotations
 
@@ -239,34 +239,41 @@ class AudioSettingsStore(PrivateJsonStore[AudioSettings]):
             if not inventory.complete or inventory.profile_id is None:
                 return current
             available = {camera.scope.camera_id: camera for camera in inventory.cameras}
-            known = {row.key: row for row in current.entries}
-            entries = list(current.entries)
+            entries = {row.key: row for row in current.entries}
             for identity in registry.entries:
                 camera = available.get(identity.camera_id)
                 if identity.profile_id != inventory.profile_id or camera is None:
                     continue
-                old = known.get(identity.key)
+                # The SDK cannot confirm an audio track until a stream starts.
+                # As at first enrollment, expose the mic on video-capable devices.
+                microphone = camera.capabilities.video or camera.capabilities.audio
+                speaker = microphone and camera.capabilities.talkback
+                old = entries.get(identity.key)
                 if old is not None:
                     if old.accessory_id != identity.accessory_uuid:
                         raise AudioSettingsError(
                             "Audio accessory identity does not match its registry"
                         )
+                    entries[identity.key] = replace(
+                        old,
+                        microphone=old.microphone or microphone,
+                        speaker=old.speaker or speaker,
+                    )
                     continue
                 if len(entries) == MAX_AUDIO_SETTINGS:
                     raise AudioSettingsError("Retained audio identities are full")
-                microphone = camera.capabilities.video
-                entries.append(
-                    CameraAudioSettings(
-                        identity.profile_id,
-                        identity.camera_id,
-                        identity.accessory_uuid,
-                        microphone,
-                        microphone and camera.capabilities.talkback,
-                    )
+                entries[identity.key] = CameraAudioSettings(
+                    identity.profile_id,
+                    identity.camera_id,
+                    identity.accessory_uuid,
+                    microphone,
+                    speaker,
                 )
-            return replace(current, entries=tuple(sorted(entries, key=lambda row: row.key)))
+            return replace(current, entries=tuple(entries[key] for key in sorted(entries)))
 
-        result = self.update(enroll)
+        # Only this additive transform may change an existing service graph.
+        # Ordinary save/update still reject even a false-to-true edit.
+        result = self._update(enroll, super()._save_locked)
         # No graph is published before both records are durable. A first-start
         # interruption after the primary write can finish the marker next time.
         # Losing the primary after successful enrollment must never mean unmute.

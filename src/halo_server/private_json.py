@@ -110,6 +110,16 @@ class PrivateJsonStore(Generic[Snapshot]):
         Unchanged snapshots avoid unnecessary writes. The optional expected
         revision is still checked, including when a transform would do nothing.
         """
+        return self._update(transform, self._save_locked, expected_revision=expected_revision)
+
+    def _update(
+        self,
+        transform: Callable[[Snapshot], Snapshot],
+        save_locked: Callable[[int, Snapshot, Snapshot], Snapshot],
+        *,
+        expected_revision: int | None = None,
+    ) -> Snapshot:
+        """Share validation and CAS with stores that distinguish enrollment from edits."""
         if expected_revision is not None:
             self._expected(expected_revision)
         with self._transaction() as directory:
@@ -121,7 +131,7 @@ class PrivateJsonStore(Generic[Snapshot]):
                 raise self._error(f"{self._label} transform changed its revision")
             if snapshot == current:
                 return current
-            return self._save_locked(directory, current, snapshot)
+            return save_locked(directory, current, snapshot)
 
     def _save_locked(self, directory: int, current: Snapshot, snapshot: Snapshot) -> Snapshot:
         if current.revision == MAX_REVISION:

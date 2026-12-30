@@ -222,7 +222,12 @@ class RegistryStore(PrivateJsonStore[CameraRegistry]):
                 for camera in inventory.cameras
                 if (inventory.profile_id, camera.scope.camera_id) not in known
             ]
-            if not additions:
+            doorbells = {
+                (inventory.profile_id, camera.scope.camera_id)
+                for camera in inventory.cameras
+                if camera.capabilities.doorbell
+            }
+            if not additions and not doorbells:
                 return current
             if len(current.entries) + len(additions) > MAX_NATIVE_CAMERAS:
                 raise RegistryError(
@@ -230,7 +235,10 @@ class RegistryStore(PrivateJsonStore[CameraRegistry]):
                 )
             uuids = {entry.accessory_uuid for entry in current.entries}
             usernames = {entry.username for entry in current.entries}
-            entries = list(current.entries)
+            entries = [
+                replace(entry, doorbell=True) if entry.key in doorbells else entry
+                for entry in current.entries
+            ]
             for camera in additions:
                 accessory_uuid = _new_unique_uuid(uuids)
                 username = _new_unique_username(usernames)
@@ -249,7 +257,9 @@ class RegistryStore(PrivateJsonStore[CameraRegistry]):
                 entries=tuple(sorted(entries, key=lambda item: item.key)),
             )
 
-        return self.update(enroll, expected_revision=expected_revision)
+        # The enrollment transform can add a doorbell service. General writes
+        # must still reject changes to the accessory's identity or category.
+        return self._update(enroll, super()._save_locked, expected_revision=expected_revision)
 
     def set_selected(
         self,

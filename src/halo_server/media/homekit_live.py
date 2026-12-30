@@ -528,6 +528,7 @@ class HomeKitLiveManager:
         self._audio_decoder_factory = audio_decoder_factory
         self._clock = clock
         self._sessions: dict[str, _Session] = {}
+        self._on_idle: dict[tuple[str, str], Callable[[], None]] = {}
         self._stopped: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._reaper: asyncio.Task | None = None
         self._ending: set[asyncio.Task] = set()
@@ -541,6 +542,13 @@ class HomeKitLiveManager:
     @property
     def pending_resources(self):
         return len(self._sessions)
+
+    def defer_until_idle(self, key, notify: Callable[[], None]) -> bool:
+        """Coalesce graph refreshes until this camera's last HAP slot closes."""
+        if any((s.scope.profile_id, s.scope.camera_id) == key for s in self._sessions.values()):
+            self._on_idle[key] = notify
+            return True
+        return self.controller.defer_until_view_released(key, notify)
 
     @property
     def cleanup_failures(self):
@@ -2284,6 +2292,10 @@ class HomeKitLiveManager:
             # its owned sender. Retained cleanup failures remain active instead.
             with contextlib.suppress(Exception):
                 self._recent.append(self._diagnostics(session))
+            key = session.scope.profile_id, session.scope.camera_id
+            notify = self._on_idle.pop(key, None)
+            if notify is not None and not self.defer_until_idle(key, notify):
+                notify()
 
     async def retired(self, boot):
         sessions = [item for item in self._sessions.values() if item.boot == boot]

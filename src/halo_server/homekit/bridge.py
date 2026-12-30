@@ -297,13 +297,33 @@ class HomeKitBridge:
     async def owner_pairing(self, method, params):
         return await self._pairing_admin.handle(method, params)
 
+    def _defer_services(self, current, saved, *fields):
+        # Check on the event loop *after* the disk transaction. A PREPARE
+        # can arrive during the write. Delay only additive graph changes,
+        # never a new mute, revoked selection or permission change.
+        if not current.entries or current == saved:
+            return saved
+        previous = {row.key: row for row in current.entries}
+        entries = []
+        for row in saved.entries:
+            old = previous.get(row.key)
+            if old is not None:
+                gains = {
+                    name: False for name in fields if getattr(row, name) and not getattr(old, name)
+                }
+                if gains and self._live.defer_until_idle(row.key, self.notify_inventory):
+                    row = replace(row, **gains)
+            entries.append(row)
+        return replace(saved, entries=tuple(entries))
+
     async def _load_registry(self):
         await self._pairing_admin.load()
         if self._store is not None:
             inventory = self._backend.inventory()
             self._observe_recording_support(inventory)
             async with self._registry_lock:
-                self._registry = await owned_thread(self._store.reconcile, inventory)
+                registry = await owned_thread(self._store.reconcile, inventory)
+                self._registry = self._defer_services(self._registry, registry, "doorbell")
                 if self._audio_store is not None:
                     async with self._audio_lock:
                         try:
@@ -480,6 +500,7 @@ class HomeKitBridge:
                     )
 
     def _install_audio_settings(self, saved):
+        saved = self._defer_services(self._audio_settings, saved, "microphone", "speaker")
         self._fence_audio_settings(saved)
         self._audio_settings = saved
 
@@ -916,6 +937,7 @@ class HomeKitBridge:
                     finally:
                         self.notify_inventory()
                 raise
+            registry = self._defer_services(self._registry, registry, "doorbell")
             changed = registry != self._registry
             self._registry = registry
             if changed:
