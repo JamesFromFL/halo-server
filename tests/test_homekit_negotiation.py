@@ -46,13 +46,23 @@ def test_negotiation_rejects_unknown_or_out_of_range_values(start, field, value)
         decode_body(json.dumps(start).encode())
 
 
-def test_negotiation_requires_all_fields_and_only_on_start(start):
+@pytest.mark.parametrize("field", ["same_previous_connection", "connection_seen"])
+@pytest.mark.parametrize("value", [-2, 2, 0.5, False, "1", None])
+def test_connection_flags_reject_invalid_values(start, field, value):
+    start["payload"]["negotiation"][field] = value
+    with pytest.raises(HomeKitProtocolError):
+        decode_body(json.dumps(start).encode())
+
+
+def test_negotiation_requires_core_fields_and_both_connection_flags_or_neither(start):
     timing = start["payload"]["negotiation"]
     for name in timing:
         start["payload"]["negotiation"] = {k: v for k, v in timing.items() if k != name}
         with pytest.raises(HomeKitProtocolError):
             encode_frame(start)
-    start["payload"]["negotiation"] = timing
+
+
+def test_negotiation_only_on_start(start):
     del start["payload"]["audio_config"]
     start["kind"] = "video_reconfigure"
     with pytest.raises(HomeKitProtocolError):
@@ -70,11 +80,17 @@ def owner(start, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flags", [None, (-1, -1), (-1, 0), (0, 0), (0, 1), (1, 1)])
 async def test_timing_only_logs_selected_values_and_relative_offsets(
-    start, owner, monkeypatch, caplog
+    start, owner, monkeypatch, caplog, flags
 ):
     data = start["payload"]
     data["scope"]["camera_id"] = "private-camera"
+    previous, seen = flags or (-1, -1)
+    if flags is None:
+        del data["negotiation"]["same_previous_connection"], data["negotiation"]["connection_seen"]
+    else:
+        data["negotiation"].update(same_previous_connection=previous, connection_seen=seen)
     envelope = decode_body(encode_frame(start)[4:])
     monkeypatch.setattr(broker, "monotonic_ns", lambda: 12_345_685_999_999)
     response = await owner.request(envelope)
@@ -85,7 +101,8 @@ async def test_timing_only_logs_selected_values_and_relative_offsets(
         "HomeKit live negotiation width=320 height=240 bitrate_kbps=300 "
         "prepare_ms=0 policy_ms=1 reply_ms=2 ready_ms=3 read_ms=13 read_done_ms=14 "
         "selected_ms=292 start_ms=293 dispatch_ms=294 status_ms=-1 "
-        "subscribed=1 same_peer=0 same_connection=-1 handoff_ms=7"
+        f"subscribed=1 same_peer=0 same_connection=-1 same_previous_connection={previous} "
+        f"connection_seen={seen} handoff_ms=7"
     )
     # Diagnostics must never affect the stream request or its reply.
     first = owner.live_manager.calls[0]

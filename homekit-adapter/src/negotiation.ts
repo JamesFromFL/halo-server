@@ -25,6 +25,8 @@ export class Negotiation {
   subscribed = -1;
   sameConnection = -1;
   samePeer = -1;
+  samePreviousConnection = -1;
+  connectionSeen = -1;
 
   mark(phase: "policy" | "reply" | "ready" | "start"): void {
     this[phase] = now();
@@ -41,6 +43,7 @@ export class Negotiation {
       selected_ms: at(this.selected), start_ms: at(this.start), dispatch_ms: at(sent),
       status_ms: at(this.status), subscribed: this.subscribed,
       same_peer: this.samePeer, same_connection: this.sameConnection,
+      same_previous_connection: this.samePreviousConnection, connection_seen: this.connectionSeen,
     };
   }
 }
@@ -55,6 +58,9 @@ export class Negotiation {
 export class NegotiationObserver {
   private answering: {timing: Negotiation; target: string} | undefined;
   private readonly cleanups: (() => void)[] = [];
+  // Shared by both slots of this camera. Never keep a socket alive or assign a viewer ID.
+  private previousStart: WeakRef<Connection> | undefined;
+  private seenStarts = new WeakSet<Connection>();
 
   respond(timing: Negotiation, target: string, callback: () => void): void {
     this.answering = {timing, target};
@@ -133,13 +139,26 @@ export class NegotiationObserver {
       if (!timing || !accepted) return;
       timing.selected = now();
       timing.sameConnection = connection ? Number(accepted.connection === connection) : -1;
+      // START can dispatch synchronously inside HAP's setter. Sample the actual
+      // writer before it runs, then commit only if the delegate observed START.
+      // A collected previous socket cannot be the current writer.
+      timing.samePreviousConnection = connection && this.previousStart
+        ? Number(this.previousStart.deref() === connection) : -1;
+      timing.connectionSeen = connection ? Number(this.seenStarts.has(connection)) : -1;
     });
-    selected.on("set", () => {
-      if (timing && timing.start >= 0) clear();
+    selected.on("set", (_value, _callback, _context, connection?: Connection) => {
+      if (!timing || timing.start < 0) return;
+      if (connection && typeof connection === "object") {
+        this.previousStart = new WeakRef(connection);
+        this.seenStarts.add(connection);
+      } else this.previousStart = undefined;
+      clear();
     });
   }
 
   close(): void {
     for (const clear of this.cleanups) clear();
+    this.previousStart = undefined;
+    this.seenStarts = new WeakSet();
   }
 }

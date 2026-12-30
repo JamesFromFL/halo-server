@@ -51,7 +51,8 @@ def _trace_negotiation(config: dict, timing: dict) -> None:
             "HomeKit live negotiation width=%d height=%d bitrate_kbps=%d "
             "prepare_ms=%d policy_ms=%d reply_ms=%d ready_ms=%d read_ms=%d read_done_ms=%d "
             "selected_ms=%d start_ms=%d dispatch_ms=%d status_ms=%d "
-            "subscribed=%d same_peer=%d same_connection=%d handoff_ms=%d",
+            "subscribed=%d same_peer=%d same_connection=%d same_previous_connection=%d "
+            "connection_seen=%d handoff_ms=%d",
             config["width"],
             config["height"],
             config["max_bit_rate"],
@@ -68,6 +69,8 @@ def _trace_negotiation(config: dict, timing: dict) -> None:
             timing["subscribed"],
             timing["same_peer"],
             timing["same_connection"],
+            timing.get("same_previous_connection", -1),
+            timing.get("connection_seen", -1),
             handoff_ms,
         )
 

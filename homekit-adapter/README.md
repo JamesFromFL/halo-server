@@ -117,7 +117,7 @@ publisher; actual Apple pairing and delivery remain S15 device qualification.
 
 Each observed START can include a bounded `negotiation` record with the existing
 request. The Python broker logs one `HomeKit live negotiation` line containing
-the selected dimensions and bitrate, millisecond timings and three flags.
+the selected dimensions and bitrate, millisecond timings and connection flags.
 An unavailable measurement is `-1`. The adapter observes public events on each
 stream slot. It leaves the library's callbacks, notification schedule and
 controller's choices intact.
@@ -133,6 +133,16 @@ Elapsed times begin at the SetupEndpoints write.
 | `selected_ms`, `start_ms` | SelectedRTPStreamConfiguration write and START delegate handling. |
 | `dispatch_ms` | START enters the private control channel after any pending inventory refresh. |
 | `same_peer`, `same_connection` | Whether the control peer address matched the requested media destination and whether the same control connection supplied START. Neither flag identifies the viewer or a VPN. |
+| `same_previous_connection` | Whether this START used the same control connection as the immediately preceding observed START on this camera, across both slots. The first comparison is unknown. |
+| `connection_seen` | Whether this connection has supplied any earlier observed START on this camera since the delegate was created. |
+
+The two history flags are optional as a pair. A value of 1 means yes and 0
+means no. A different connection may have carried an earlier view or already
+been open for other requests. Even a first observed START cannot establish
+when the socket opened, who used it, or which network the phone used.
+Only STARTs observed by the delegate count, regardless of eventual playback.
+Preparation, reconfiguration and stop leave the history unchanged. The adapter
+keeps only weak references in memory and resets the history on teardown.
 
 `handoff_ms` is a separate duration from dispatch to Python broker entry.
 The peer processes use the same host monotonic clock. Only the control message

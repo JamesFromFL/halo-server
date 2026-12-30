@@ -2568,7 +2568,9 @@
           "status_ms": -1,
           "subscribed": 1,
           "same_peer": 0,
-          "same_connection": -1
+          "same_connection": -1,
+          "same_previous_connection": 0,
+          "connection_seen": 1
         }
       }
     },

@@ -309,9 +309,12 @@ const videoConfiguration = object({width:integer(2,1920),height:integer(2,1080),
   profile:choice("baseline","main","high"),level:choice("3.1","3.2","4.0"),max_bit_rate:integer(1,8000),
   payload_type:integer(96,127),rtcp_interval:rtcpInterval,mtu:integer(256,1378)});
 const offset = integer(-1,60_000), flag = integer(-1,1);
-const negotiation = object({sent_ms:revision, prepare_ms:offset, policy_ms:offset, reply_ms:offset,
+const timingFields = {sent_ms:revision, prepare_ms:offset, policy_ms:offset, reply_ms:offset,
   ready_ms:offset, read_ms:offset, read_done_ms:offset, selected_ms:offset, start_ms:offset,
-  dispatch_ms:offset, status_ms:offset, subscribed:flag, same_peer:flag, same_connection:flag});
+  dispatch_ms:offset, status_ms:offset, subscribed:flag, same_peer:flag, same_connection:flag};
+const timingOnly = object(timingFields);
+const timingWithReuse = object({...timingFields, same_previous_connection:flag, connection_seen:flag});
+const negotiation: Check = value => timingWithReuse(value) || timingOnly(value);
 const videoStart = {...resource,config:videoConfiguration,audio_config:nullable(audioConfiguration)};
 const videoResultFields = object({...resource,status:choice("accepted","rejected"),code});
 const videoResult: Check = value => videoResultFields(value) && record(value) && ((value.status === "accepted") === (value.code === "ok"));

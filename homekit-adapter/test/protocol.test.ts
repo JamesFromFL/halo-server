@@ -23,6 +23,24 @@ test("canonical Python IPC fixtures pass and invalid fixtures fail", () => {
   }
 });
 
+test("START reuse flags are an optional pair of strictly bounded integers", () => {
+  const sample = structuredClone(fixtures.valid.find(m => m.kind === "video_start" && m.payload.negotiation)!);
+  const timing = sample.payload.negotiation as Record<string, unknown>;
+  for (const key of ["same_previous_connection", "connection_seen"]) {
+    const original = timing[key];
+    for (const bad of [true, "1", 0.5, -2, 2, null]) {
+      timing[key] = bad;
+      assert.throws(() => encodeEnvelope(sample), ProtocolError);
+    }
+    delete timing[key];
+    assert.throws(() => encodeEnvelope(sample), ProtocolError);
+    timing[key] = original;
+  }
+  delete timing.same_previous_connection;
+  delete timing.connection_seen;
+  assert.deepEqual(decodeEnvelope(encodeEnvelope(sample).subarray(4)), sample);
+});
+
 test("split header/body and coalesced frames preserve exact message sequence", () => {
   const decoder = new FrameDecoder();
   const frame = encodeEnvelope(ping);

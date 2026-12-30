@@ -526,24 +526,31 @@ _video_start_fields = dict(
 )
 _video_start = _object(**_video_start_fields)
 _offset_ms = _integer(-1, 60_000)
+_negotiation_fields = dict(
+    sent_ms=_integer(0),
+    prepare_ms=_offset_ms,
+    policy_ms=_offset_ms,
+    reply_ms=_offset_ms,
+    ready_ms=_offset_ms,
+    read_ms=_offset_ms,
+    read_done_ms=_offset_ms,
+    selected_ms=_offset_ms,
+    start_ms=_offset_ms,
+    dispatch_ms=_offset_ms,
+    status_ms=_offset_ms,
+    subscribed=_integer(-1, 1),
+    same_peer=_integer(-1, 1),
+    same_connection=_integer(-1, 1),
+)
+_negotiation = _object(
+    **_negotiation_fields,
+    same_previous_connection=_integer(-1, 1),
+    connection_seen=_integer(-1, 1),
+)
+_legacy_negotiation = _object(**_negotiation_fields)
 _video_start_with_timing = _object(
     **_video_start_fields,
-    negotiation=_object(
-        sent_ms=_integer(0),
-        prepare_ms=_offset_ms,
-        policy_ms=_offset_ms,
-        reply_ms=_offset_ms,
-        ready_ms=_offset_ms,
-        read_ms=_offset_ms,
-        read_done_ms=_offset_ms,
-        selected_ms=_offset_ms,
-        start_ms=_offset_ms,
-        dispatch_ms=_offset_ms,
-        status_ms=_offset_ms,
-        subscribed=_integer(-1, 1),
-        same_peer=_integer(-1, 1),
-        same_connection=_integer(-1, 1),
-    ),
+    negotiation=lambda value: _negotiation(value) or _legacy_negotiation(value),
 )
 _video_endpoint = _object(
     address=_address,

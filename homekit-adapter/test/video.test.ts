@@ -516,10 +516,14 @@ test("setup, endpoint read and delayed START stay scoped to each HAP stream slot
   const delayed = starts[1]!.payload.negotiation as Record<string, number>;
   const other = starts[0]!.payload.negotiation as Record<string, number>;
   assert.deepEqual(Object.keys(delayed).sort(), ["sent_ms", "prepare_ms", "policy_ms", "reply_ms", "ready_ms",
-    "read_ms", "read_done_ms", "selected_ms", "start_ms", "dispatch_ms", "status_ms", "subscribed", "same_peer", "same_connection"].sort());
+    "read_ms", "read_done_ms", "selected_ms", "start_ms", "dispatch_ms", "status_ms", "subscribed", "same_peer", "same_connection",
+    "same_previous_connection", "connection_seen"].sort());
   assert.ok(Object.values(delayed).every(n => Number.isSafeInteger(n) && n >= 0));
   assert.deepEqual([delayed.subscribed, delayed.same_peer, delayed.same_connection], [1, 1, 1]);
   assert.deepEqual([other.subscribed, other.same_peer, other.same_connection, other.read_ms, other.read_done_ms], [0, 0, 0, -1, -1]);
+  // Both STARTs come from A, even though B prepared on its own connection.
+  assert.deepEqual([other.same_previous_connection, other.connection_seen], [-1, 0]);
+  assert.deepEqual([delayed.same_previous_connection, delayed.connection_seen], [1, 1]);
   const steps = ["status_ms","prepare_ms","policy_ms","reply_ms","ready_ms","read_ms","read_done_ms","selected_ms","start_ms","dispatch_ms"];
   assert.ok(steps.every((name, i) => i === 0 || delayed[name]! >= delayed[steps[i-1]!]!));
   assert.ok(delayed.selected_ms! - delayed.read_done_ms! >= 240);
@@ -553,6 +557,68 @@ test("a cancelled preparation and unavailable status information cannot contamin
   await selected.handleSetRequest(next.start, connection as never);
   const timing = peer.sent.find(m => m.kind === "video_start")!.payload.negotiation as Record<string, number>;
   assert.deepEqual([timing.subscribed, timing.same_peer, timing.read_ms, timing.read_done_ms], [-1, -1, -1, -1]);
+  assert.deepEqual([timing.same_previous_connection, timing.connection_seen], [-1, 0]);
   assert.equal(connection.listenerCount("request"), 0);
   await selected.handleSetRequest(next.stop, connection as never);
+});
+
+test("START history follows connections across slots, ignoring other commands and equal addresses", async context => {
+  const peer = new Peer(); await peer.ready();
+  const camera = new CameraAccessory({camera_id: "front", accessory_id: randomUUID(), username: "02:11:22:33:44:56", doorbell: true},
+    peer.current, {native: peer.session.camera("front")});
+  context.after(async () => { camera.retire(); await camera.closeStreams(); peer.session.close(); });
+  const slots = camera.accessory.services.filter(s => s.UUID === Service.CameraRTPStreamManagement.UUID);
+  const connection = () => Object.assign(new EventEmitter(), {localAddress: "127.0.0.1", remoteAddress: "127.0.0.1"});
+  const a = connection(), b = connection(), other = connection();
+  async function view(slot: number, writer: EventEmitter | undefined, expected: number[]) {
+    const service = slots[slot]!;
+    const setup = service.getCharacteristic(Characteristic.SetupEndpoints);
+    const selected = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration);
+    const values = publicStreamValues(randomUUID());
+    await setup.handleSetRequest(values.setup, (writer ?? a) as never);
+    await selected.handleSetRequest(values.start, writer as never);
+    const message = peer.sent.at(-1)!;
+    assert.equal(message.kind, "video_start");
+    const timing = message.payload.negotiation as Record<string, number>;
+    assert.deepEqual([timing.same_previous_connection, timing.connection_seen], expected);
+    await selected.handleSetRequest(values.reconfigure, other as never);
+    await selected.handleSetRequest(values.stop, other as never);
+    assert.equal(camera.streamingDelegate!.count, 0);
+  }
+  await view(0, a, [-1, 0]);
+  await view(1, a, [1, 1]);
+  await view(0, b, [0, 0]);
+  await view(0, a, [0, 1]);
+  await view(1, other, [0, 0]);
+  await view(0, undefined, [-1, -1]);
+  await view(1, other, [-1, 1]);
+  for (const c of [a, b, other]) {
+    assert.equal(c.listenerCount("request"), 0);
+    assert.equal(c.listenerCount("closed"), 0);
+  }
+});
+
+test("another camera delegate has independent history even with the same synthetic writer", async context => {
+  const writer = Object.assign(new EventEmitter(), {localAddress: "127.0.0.1"});
+  async function makeView() {
+    const peer = new Peer(); await peer.ready();
+    const camera = new CameraAccessory({camera_id: "front", accessory_id: randomUUID(), username: "02:11:22:33:44:56", doorbell: true},
+      peer.current, {native: peer.session.camera("front")});
+    context.after(async () => { camera.retire(); await camera.closeStreams(); peer.session.close(); });
+    const service = camera.accessory.services.find(s => s.UUID === Service.CameraRTPStreamManagement.UUID)!;
+    const setup = service.getCharacteristic(Characteristic.SetupEndpoints);
+    const selected = service.getCharacteristic(Characteristic.SelectedRTPStreamConfiguration);
+    return async () => {
+      const values = publicStreamValues(randomUUID());
+      await setup.handleSetRequest(values.setup, writer as never);
+      await selected.handleSetRequest(values.start, writer as never);
+      const timing = peer.sent.at(-1)!.payload.negotiation as Record<string, number>;
+      await selected.handleSetRequest(values.stop, writer as never);
+      return [timing.same_previous_connection, timing.connection_seen];
+    };
+  }
+  const first = await makeView(), second = await makeView();
+  assert.deepEqual(await first(), [-1, 0]);
+  assert.deepEqual(await second(), [-1, 0]);
+  assert.deepEqual(await first(), [1, 1]);
 });
