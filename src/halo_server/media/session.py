@@ -124,6 +124,7 @@ class CameraMediaSession:
         self._source_deadline: float | None = None
         self._source_attempts = 0
         self._cleanup_uncertain = False
+        self._source_worker: asyncio.Task | None = None
         self._leases = lease_coordinator or MediaLeaseCoordinator(clock=clock)
         self._buffer = buffer or EncodedMediaBuffer(clock=clock)
         self._original_audio_buffer = OriginalOpusBuffer(clock=clock)
@@ -551,6 +552,7 @@ class CameraMediaSession:
     def receiver_retired(self) -> bool:
         """Completion evidence for the shared manager's retirement barrier."""
         with self._lock:
+            self._refresh_cleanup_locked()
             return (
                 self._future is None
                 and not self._cleanup_uncertain
@@ -636,6 +638,7 @@ class CameraMediaSession:
             with self._lock:
                 if self._privacy_fenced:
                     raise RuntimeError("camera privacy authority was retired")
+                self._refresh_cleanup_locked()
                 if self._cleanup_uncertain:
                     raise SourceBudgetExceeded("source_cleanup_pending")
                 current_time = self._now(now)
@@ -807,6 +810,7 @@ class CameraMediaSession:
 
     def snapshot(self) -> MediaSessionSnapshot:
         with self._lock:
+            self._refresh_cleanup_locked()
             leases = self._leases.snapshot()
             media = self._buffer.snapshot()
             return MediaSessionSnapshot(
@@ -900,6 +904,18 @@ class CameraMediaSession:
         )
         timer.daemon = True
         timer.start()
+
+    def _refresh_cleanup_locked(self) -> None:
+        if not self._cleanup_uncertain or self._source is None:
+            return
+        if self._source_budget.pending(self._source):
+            return
+        self._cleanup_uncertain = False
+        self._source = None
+        if self._future is None and not self._retiring_audio:
+            self._state = MediaSessionState.IDLE
+            self._failure = None
+            self._permanent_failure = False
 
     def _release_source_locked(self) -> None:
         if self._source_timer is not None:
@@ -1135,6 +1151,10 @@ class CameraMediaSession:
         with self._lock:
             if not self._source_authorized(generation, retry=attempt > 1):
                 return False
+            # run_coroutine_threadsafe returns a proxy that may be cancelled
+            # while its actual task still owns Ring transports.
+            with suppress(RuntimeError):  # A synchronous supplier has no asyncio task.
+                self._source_worker = asyncio.current_task()
             if attempt == 1:
                 self._trace_attempt(generation, attempt)
                 return True
@@ -1448,10 +1468,29 @@ class CameraMediaSession:
             # Cancelling run_coroutine_threadsafe's proxy can complete it before
             # the worker has actually finished. Neither this nor a failed close
             # is evidence that a new source is safe.
+            worker, self._source_worker = self._source_worker, None
             if isinstance(future, concurrent.futures.Future) and (
                 future.cancelled() or isinstance(future.exception(), RingMediaCleanupError)
             ):
                 self._cleanup_uncertain = True
+                grant = self._source
+                if grant is not None:
+                    if future.cancelled() and worker is not None and not worker.done():
+                        # Never time out a known live owner. Start the fixed
+                        # quarantine at task exit, even for a cancelled proxy.
+                        try:
+                            worker.get_loop().call_soon_threadsafe(
+                                worker.add_done_callback,
+                                lambda _: self._source_budget.quarantine(grant),
+                            )
+                        except RuntimeError:
+                            # A closed loop cannot run any more media callbacks.
+                            self._source_budget.quarantine(grant)
+                    else:
+                        self._source_budget.quarantine(grant)
+                # These leases have lost their receiver permanently. A later
+                # view must acquire a fresh generation, never revive old demand.
+                self._leases.stop_all("source_cleanup_pending")
             was_stopping = self._state is MediaSessionState.STOPPING
             self._future = None
             # Completion ends this receiver's callback authority immediately.
@@ -1581,6 +1620,7 @@ class CameraMediaSession:
         self._retry_delay = self._retry_initial
 
     def _clear_retry_without_demand_locked(self) -> None:
+        self._refresh_cleanup_locked()
         if self._cleanup_uncertain:
             self._failure = "source_cleanup_pending"
             self._state = MediaSessionState.FAILED

@@ -1327,6 +1327,36 @@ async def _settle_cleanup(tasks) -> None:
         raise asyncio.CancelledError
 
 
+async def _stop_peer_transports(peer) -> bool:
+    # aiortc closes senders and receivers before it gets to their transports.
+    # If a consumer stalled, cut the physical ICE paths directly. BUNDLE may
+    # have mapped audio and video onto the same transport.
+    transports = {item.receiver.transport.transport for item in peer.getTransceivers()}
+    if not transports:
+        return False
+    results = await asyncio.gather(
+        *(transport.stop() for transport in transports), return_exceptions=True
+    )
+    return all(not isinstance(result, BaseException) for result in results)
+
+
+async def _abort_local(abort: Callable[[], Awaitable[bool]] | None) -> bool:
+    if abort is None:
+        return False
+    # This runs on the receiver cleanup task. Only retry local teardown, never
+    # Ring signaling or another stream lookup after the SDK popped the owner.
+    for delay in (0, 0.1, 0.25):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            async with asyncio.timeout(0.5):
+                if await abort():
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 async def _run_bounded_cleanup(
     awaitable: Awaitable[object],
     *,
@@ -1334,6 +1364,7 @@ async def _run_bounded_cleanup(
     label: str,
     camera_id: str,
     session_reference: str,
+    abort: Callable[[], Awaitable[bool]] | None = None,
 ) -> bool:
     task = asyncio.create_task(awaitable)
     try:
@@ -1351,8 +1382,9 @@ async def _run_bounded_cleanup(
             session_reference,
             timeout,
         )
+        retired = await _abort_local(abort)
         await _settle_cleanup((task,))
-        return False
+        return retired or (not task.cancelled() and task.exception() is None)
     try:
         task.result()
     except asyncio.CancelledError:
@@ -1362,7 +1394,7 @@ async def _run_bounded_cleanup(
             camera_id,
             session_reference,
         )
-        return False
+        return await _abort_local(abort)
     except Exception as exc:
         _log.warning(
             "%s failed camera_id=%s session=%s reason=%s",
@@ -1371,7 +1403,7 @@ async def _run_bounded_cleanup(
             session_reference,
             _diagnostic_value(exc),
         )
-        return False
+        return await _abort_local(abort)
     return True
 
 
@@ -2040,6 +2072,7 @@ class RingStreamReceiver:
                                 label="Ring WebRTC stream close",
                                 camera_id=camera_id,
                                 session_reference=session_reference,
+                                abort=webrtc.signaling_abort(self._device, session_id),
                             )
                         )
                     )
@@ -2069,6 +2102,11 @@ class RingStreamReceiver:
                                 label="WebRTC peer close",
                                 camera_id=camera_id,
                                 session_reference=session_reference,
+                                abort=(
+                                    (lambda: _stop_peer_transports(pc))
+                                    if callable(getattr(pc, "getTransceivers", None))
+                                    else None
+                                ),
                             )
                         )
                     )

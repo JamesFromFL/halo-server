@@ -335,7 +335,7 @@ async def test_supervisor_exit_never_restarts_via_outer_ticks(outcome, attempts,
     session.stop_all()
     if reason == "source_cleanup_pending":
         assert not session.receiver_retired
-        clock.value = 7200
+        clock.value = 29.999
         replacement, other = camera(clock, budget)
         for blocked in (session, replacement):
             with pytest.raises(SourceBudgetExceeded, match="source_cleanup_pending"):
@@ -344,6 +344,21 @@ async def test_supervisor_exit_never_restarts_via_outer_ticks(outcome, attempts,
         unrelated, _ = camera(clock, budget, camera_id="2")
         unrelated.acquire(LIVE)
         unrelated.stop_all()
+        # Advancing the clock must free the source budget even if the
+        # original wrapper never receives another expiration tick.
+        clock.value = 30
+        replacement.acquire(LIVE)
+        assert session.receiver_retired
+        assert len(other.futures) == 1
+        # Delayed disposal of the original must not retire the new source.
+        with pytest.raises(SourceBudgetExceeded, match="source_cleanup_pending"):
+            session.acquire(LIVE)
+        replacement.stop_all()
+        session.acquire(LIVE)
+        coroutine, future = client.submissions[1]
+        coroutine.close()
+        future.set_result(None)
+        session.stop_all()
     else:
         assert session.receiver_retired
 

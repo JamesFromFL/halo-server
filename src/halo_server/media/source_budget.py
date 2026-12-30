@@ -13,6 +13,7 @@ from halo_server.media.leases import DEFAULT_POLICIES, LeasePurpose
 
 MAX_ATTEMPTS = 3
 MAX_LIFETIME = DEFAULT_POLICIES[LeasePurpose.HOMEKIT_LIVE].maximum_lifetime
+CLEANUP_QUARANTINE = 30.0
 
 
 class SourceBudgetExceeded(RuntimeError):
@@ -64,6 +65,7 @@ class SourceBudget:
         self._clock = clock
         self._lock = threading.Lock()
         self._active: dict[str, SourceReservation] = {}
+        self._quarantine: dict[SourceReservation, float] = {}
         self._starts: deque[tuple[SourceReservation, float]] = deque()
         self._closed: deque[tuple[str, float, float]] = deque()
 
@@ -79,9 +81,10 @@ class SourceBudget:
 
     def reserve(self, camera_id: str, *, deadline: float | None = None) -> SourceReservation:
         with self._lock:
+            now = self._clock()
+            self._expire_locked(now)
             if camera_id in self._active:
                 raise SourceBudgetExceeded("source_cleanup_pending")
-            now = self._clock()
             if deadline is not None and deadline <= now:
                 raise SourceBudgetExceeded("source_lifetime_limit")
             floor = now - 3600
@@ -110,7 +113,7 @@ class SourceBudget:
     def admit(self, grant: SourceReservation, *, retry: bool) -> None:
         with self._lock:
             now = self._clock()
-            if self._active.get(grant.camera_id) is not grant:
+            if self._active.get(grant.camera_id) is not grant or grant in self._quarantine:
                 raise SourceBudgetExceeded("source_cleanup_pending")
             if now >= grant.deadline:
                 raise SourceBudgetExceeded("source_lifetime_limit")
@@ -123,8 +126,36 @@ class SourceBudget:
                         break
             self._start(grant, now)
 
-    def release(self, grant: SourceReservation) -> None:
+    def quarantine(self, grant: SourceReservation) -> None:
+        """Bound an uncertain receipt only after the physical owner exits.
+
+        The service-wide budget keeps the barrier in place even when an
+        inventory update replaces the original camera object.
+        """
         with self._lock:
             if self._active.get(grant.camera_id) is grant:
+                self._quarantine.setdefault(grant, self._clock() + CLEANUP_QUARANTINE)
+
+    def _expire_locked(self, now: float) -> None:
+        # Deadlines are inserted in monotonic order. Drain before every debit
+        # so the rolling window stays ordered even after a long idle period.
+        for grant, until in tuple(self._quarantine.items()):
+            if until > now:
+                break
+            del self._quarantine[grant]
+            if self._active.get(grant.camera_id) is grant:
                 del self._active[grant.camera_id]
-                self._closed.append((grant.camera_id, grant.started, self._clock()))
+                self._closed.append((grant.camera_id, grant.started, until))
+
+    def pending(self, grant: SourceReservation) -> bool:
+        with self._lock:
+            self._expire_locked(self._clock())
+            return self._active.get(grant.camera_id) is grant
+
+    def release(self, grant: SourceReservation) -> None:
+        with self._lock:
+            now = self._clock()
+            self._expire_locked(now)
+            if self._active.get(grant.camera_id) is grant and grant not in self._quarantine:
+                del self._active[grant.camera_id]
+                self._closed.append((grant.camera_id, grant.started, now))

@@ -39,6 +39,36 @@ def stream_registry(device):
     return getattr(device, "_webrtc_streams", None)
 
 
+def signaling_abort(device, session_id):
+    """Retain this socket before SDK close pops its stream and clears websocket."""
+    registry = stream_registry(device)
+    stream = registry.get(session_id) if isinstance(registry, dict) else None
+    if not isinstance(stream, RingWebRtcStream):
+        return None
+    websocket = stream.websocket
+    transport = getattr(websocket, "transport", None)
+    if not callable(getattr(transport, "abort", None)):
+        return None
+    workers = tuple(task for task in (stream.ping_task, stream.read_task) if task is not None)
+
+    async def abort():
+        transport.abort()
+        if not transport.is_closing():
+            return False
+        for task in workers:
+            if not task.done():
+                task.cancel()
+        # Consume the reader's connection-lost exception even when SDK close
+        # was interrupted before it could join the reader.
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        if registry.get(session_id) is stream:
+            del registry[session_id]
+        return True
+
+    return abort
+
+
 def activation_events(stream):
     return getattr(stream, "_offered_event", None), getattr(stream, "_sdp_answer_event", None)
 
