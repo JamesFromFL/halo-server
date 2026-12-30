@@ -71,6 +71,7 @@ const sensor = () => ({
   supported: true,
   unsupported_reason: null,
 });
+let stateSequence = 0;
 function snapshot() {
   const now = Date.now() / 1000;
   if (replay) {
@@ -86,7 +87,7 @@ function snapshot() {
   }
   return {
     schema: 1,
-    cursor: String(Date.now()),
+    cursor: 'web-fixture:' + ++stateSequence,
     web: { observation_age_seconds: 0, boot_id: 'web-fixture', observed_at: now },
     daemon: { available, stale: !available, observed_at: available ? now : null, error: null },
     state: !available

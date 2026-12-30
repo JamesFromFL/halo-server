@@ -17,7 +17,7 @@ const state = process.env.HALO_STATE_FIXTURE
       schema: 1,
       web: { observation_age_seconds: 0, boot_id: 'fixture-web', observed_at: stamp },
       daemon: { available: true, stale: false, observed_at: stamp, error: null },
-      cursor: 'fixture:1',
+      cursor: 'fixture-web:1',
       state: {
         schema: 1,
         epoch: 'fixture-account',
@@ -67,6 +67,8 @@ const state = process.env.HALO_STATE_FIXTURE
     };
 state.web.observed_at = stamp;
 state.web.observation_age_seconds = 0;
+let stateSequence = 1;
+state.cursor = state.web.boot_id + ':' + stateSequence;
 // Give the activity row its own timestamp so the failure injection cannot
 // break the shell footer when a fresh observation arrives during the test.
 const activityTime = Math.floor(state.state.observed_at) - 60;
@@ -192,6 +194,7 @@ await context.route('**/*', async (route) => {
       });
     }
     state.web.observed_at = Date.now() / 1000;
+    state.cursor = state.web.boot_id + ':' + ++stateSequence;
     result = state;
   } else if (path === 'configuration')
     result = { saved: configuration, applied: configuration, restart_required: false };
@@ -275,6 +278,7 @@ try {
 
   await holdState();
   state.state.daemon.version = 'newest-observation';
+  state.cursor = state.web.boot_id + ':' + ++stateSequence;
   await page.evaluate((state) => {
     window.__shellState = state;
     for (const feed of window.__shellFeeds) feed.push();
@@ -398,6 +402,7 @@ try {
   await page.getByRole('button', { name: 'Connect Ring', exact: true }).click();
   await connecting;
   state.state.epoch = 'replacement-account-epoch';
+  state.cursor = state.web.boot_id + ':' + ++stateSequence;
   await page.evaluate((state) => {
     window.__shellState = state;
     for (const feed of window.__shellFeeds) feed.push();

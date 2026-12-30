@@ -362,6 +362,11 @@ through cancellation and compensate late success. The final Ring PCM consumer
 checks frame age and privacy admission, preventing an already queued frame from
 playing after a settings fence.
 
+Within one talkback burst, a forward jump beyond the 64-packet reorder
+window requires three consecutive fresh packets with advancing timestamps.
+Halo plays those packets in order. Rejected arrivals cannot keep an idle
+speaker open. A real pause or a new capture epoch starts a new sequence.
+
 `homekit/audio-settings.json` stores immutable microphone/speaker graph birth and
 four mute/volume preferences, keyed by profile, camera and durable accessory UUID.
 It uses the existing private CAS, no-follow, atomic-replace and fsync store. A
@@ -500,6 +505,9 @@ as DTS for arbitrary input. A bounded MP4 inspector verifies init tracks and
 complete keyframe-starting fragments, offsets, sample sizes, sequence and every
 track's duration against the 4000ms container maximum. Two-second encoder GOPs
 leave room for AAC frame boundaries; hard cuts never manufacture decodable IDRs.
+When copying H.264, Halo skips a short keyframe gap only if the next full
+group of pictures and the final video or AAC samples can still fit in the
+fragment. The same bound determines when the worker commits to copying.
 
 One input request at a time and at most two staged output packets preserve pull
 backpressure. Two killable native recording workers, finite bytes/deadlines and

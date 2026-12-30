@@ -114,6 +114,9 @@ const sameScope = (left: MediaScope, right: MediaScope): boolean =>
 /** Private camera delegates only. No HAP accessory, storage or network publication is created. */
 export class AdapterSession {
   private readonly pending = new Map<string, Pending>();
+  // One inventory page and one event baseline can progress independently of
+  // both the ordinary request budget and the media cleanup reservations.
+  private readonly synchronization = new Map<string, Pending>();
   private readonly sirenStops = new Map<string, Pending>();
   private readonly sirenConfirmations = new Map<string, Pending>();
   private readonly cleanup = new Map<string, Pending>();
@@ -153,7 +156,7 @@ export class AdapterSession {
 
   get isClosed(): boolean { return this.closed; }
   get pendingRequests(): number {
-    return this.pending.size + this.cleanup.size + this.queuedStops.size +
+    return this.pending.size + this.synchronization.size + this.cleanup.size + this.queuedStops.size +
       this.sirenStops.size + this.sirenConfirmations.size;
   }
   get lateReplies(): number { return this.late.size; }
@@ -165,6 +168,10 @@ export class AdapterSession {
     return this.request("event_sync", {scope, epoch, sequence}).then(reply => reply.payload);
   }
   cameras(): NativeCamera[] { return [...this.entries.values()].map(entry => structuredClone(entry.camera)); }
+  inventoryCamera(cameraId: string): NativeCamera | undefined {
+    const entry = this.entries.get(cameraId);
+    if (entry && this.complete && !this.closed && !this.quiesced) return structuredClone(entry.camera);
+  }
   camera(cameraId: string): CameraDelegate {
     const entry = this.entries.get(cameraId);
     if (!entry || !this.complete || this.closed || this.quiesced) throw new ProtocolError("camera-not-ready");
@@ -182,7 +189,7 @@ export class AdapterSession {
       return false;
     }
     if (message.kind === "inventory_reset") {
-      if (this.complete && sameAccount(this.account, message.payload.scope as AccountScope | null) &&
+      if ((this.complete || this.refreshing) && sameAccount(this.account, message.payload.scope as AccountScope | null) &&
           this.revision === message.payload.revision) return true;
       this.noticeEpoch += 1;
       this.account = structuredClone(message.payload.scope) as AccountScope | null;
@@ -236,27 +243,34 @@ export class AdapterSession {
     if (this.closed || this.account === null) throw new ProtocolError("inventory-unavailable");
     this.refreshAgain = true;
     if (this.refreshing) return this.refreshing;
+    // All pages and superseding notices share a single request deadline.
+    const deadline = performance.now() + this.timeout;
     this.refreshing = (async () => {
-      while (this.refreshAgain && !this.closed && this.account !== null) {
-        this.refreshAgain = false;
-        const epoch = this.noticeEpoch, account = {...this.account};
-        try { await this.fetchInventory(account, epoch); }
-        catch (error) {
-          if (epoch !== this.noticeEpoch && this.account !== null) { this.refreshAgain = true; continue; }
-          this.complete = false;
-          for (const entry of this.entries.values()) this.retireCamera(entry.camera.scope);
-          throw error;
+      try {
+        while (this.refreshAgain && !this.closed && this.account !== null) {
+          this.refreshAgain = false;
+          const epoch = this.noticeEpoch, account = {...this.account};
+          try { await this.fetchInventory(account, epoch, deadline); }
+          catch (error) {
+            if (epoch !== this.noticeEpoch && this.account !== null && performance.now() < deadline) continue;
+            this.complete = false;
+            for (const entry of this.entries.values()) this.retireCamera(entry.camera.scope);
+            throw error;
+          }
         }
-      }
-    })().finally(() => { this.refreshing = null; });
+      } finally { this.refreshing = null; }
+    })();
     return this.refreshing;
   }
 
-  private async fetchInventory(account: AccountScope, epoch: number): Promise<void> {
-    const collected: NativeCamera[] = [], cursors = new Set<string>();
+  private async fetchInventory(account: AccountScope, epoch: number, deadline: number): Promise<void> {
+    const collected: NativeCamera[] = [], cursors = new Set<string>(), names = new Set<string>();
     let cursor: string | null = null, revision = 0, total: number | null = null, complete: boolean | null = null;
     for (let pageCount = 0; pageCount <= MAX_INVENTORY_DEVICES; pageCount++) {
-      const reply = await this.request("inventory_request", {scope: account, revision, cursor});
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) throw new ProtocolError("request-timeout");
+      const reply = await this.request("inventory_request", {scope: account, revision, cursor}, undefined, remaining);
+      if (performance.now() >= deadline) throw new ProtocolError("request-timeout");
       if (this.closed || epoch !== this.noticeEpoch || !sameAccount(account, this.account)) return;
       const page = reply.payload;
       if (total === null) { total = page.total as number; complete = page.complete as boolean; revision = page.revision as number; }
@@ -266,7 +280,6 @@ export class AdapterSession {
       if (devices.length > MAX_INVENTORY_PAGE || collected.length + devices.length > total) {
         throw this.fail(new ProtocolError("invalid-inventory-pagination"));
       }
-      const names = new Set(collected.map(camera => camera.scope.camera_id));
       for (const camera of devices) {
         if (names.has(camera.scope.camera_id)) throw this.fail(new ProtocolError("duplicate-inventory-camera"));
         names.add(camera.scope.camera_id); collected.push(structuredClone(camera));
@@ -303,6 +316,11 @@ export class AdapterSession {
   private request(kind: Kind, payload: JsonObject, observe?: Pending["observe"], timeout = this.timeout): Promise<Envelope> {
     if (this.closed) return Promise.reject(new ProtocolError("session-closed"));
     if (!REPLY_KINDS[kind]) return Promise.reject(new ProtocolError("request-not-supported"));
+    if (kind === "inventory_request" || kind === "event_sync") {
+      if ([...this.synchronization.values()].some(item => item.request.kind === kind))
+        return Promise.reject(new ProtocolError("request-capacity"));
+      return this.enqueue(this.synchronization, kind, payload, timeout, false);
+    }
     const stop = kind === "video_stop" || kind === "lease_stop" || kind === "recording_stop" ||
       (kind === "talkback_request" && payload.action === "stop");
     const retain = kind === "snapshot_request" || kind === "recording_next" || kind === "recording_open";
@@ -352,12 +370,13 @@ export class AdapterSession {
     this.late.set(id, {request: item.request, timer, ...(item.observe ? {observe: item.observe} : {})});
   }
   private activeRequest(id: string): Pending | undefined {
-    return this.pending.get(id) ?? this.cleanup.get(id) ?? this.sirenStops.get(id) ?? this.sirenConfirmations.get(id);
+    return this.pending.get(id) ?? this.synchronization.get(id) ?? this.cleanup.get(id) ??
+      this.sirenStops.get(id) ?? this.sirenConfirmations.get(id);
   }
   private retirePending(id: string): void {
     const item = this.activeRequest(id) ?? this.queuedStops.get(id) ?? this.late.get(id);
     if (item) clearTimeout(item.timer);
-    this.pending.delete(id); this.late.delete(id); this.queuedStops.delete(id);
+    this.pending.delete(id); this.synchronization.delete(id); this.late.delete(id); this.queuedStops.delete(id);
     this.sirenStops.delete(id); this.sirenConfirmations.delete(id);
     if (this.cleanup.delete(id) && !this.closed) {
       const next = this.queuedStops.values().next().value;
@@ -1023,7 +1042,7 @@ export class AdapterSession {
     if (this.closed) return;
     this.closed = true; this.complete = false; this.noticeEpoch += 1;
     this.options.onInvalidate?.();
-    for (const lane of [this.pending, this.cleanup, this.queuedStops, this.sirenStops, this.sirenConfirmations]) {
+    for (const lane of [this.pending, this.synchronization, this.cleanup, this.queuedStops, this.sirenStops, this.sirenConfirmations]) {
       for (const item of lane.values()) { clearTimeout(item.timer); item.reject(new ProtocolError("session-closed")); }
       lane.clear();
     }

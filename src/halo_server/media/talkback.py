@@ -19,6 +19,7 @@ MAX_QUEUE_SECONDS = 1.0
 MAX_PACKET_AGE = 0.25
 JITTER_SECONDS = 0.04
 MAX_REORDER = 64
+RESYNC_PACKETS = 3
 
 
 @dataclass(frozen=True)
@@ -38,8 +39,39 @@ class SpeechJitter:
         self._next = None
         self._sent = False
         self._packets = {}
+        self._latest = None
+        self._candidates = []
 
-    def put(self, packet):
+    def _forward_jump(self, packet, extended, now):
+        # One stray sequence number must not displace live speech. Hold a
+        # short run of fresh packets, then play the entire run in order.
+        if (
+            packet.epoch != self._latest.epoch
+            or not 0 <= now - packet.received_at <= MAX_PACKET_AGE
+            or not 0 < (packet.timestamp - self._latest.timestamp) % 2**32 < 2**31
+        ):
+            return
+        if self._candidates:
+            previous = self._candidates[-1]
+            if packet.sequence == previous.sequence:
+                return
+            if (
+                (packet.sequence - previous.sequence) % 65536 != 1
+                or not 0 < (packet.timestamp - previous.timestamp) % 2**32 <= 5760
+                or packet.received_at < previous.received_at
+                or now - self._candidates[0].received_at > MAX_PACKET_AGE
+            ):
+                self._candidates.clear()
+        self._candidates.append(packet)
+        if len(self._candidates) < RESYNC_PACKETS:
+            return
+        if len(self._packets) + RESYNC_PACKETS <= MAX_QUEUE_PACKETS:
+            first = extended - RESYNC_PACKETS + 1
+            self._packets.update(enumerate(self._candidates, first))
+            self._highest, self._latest = extended, packet
+        self._candidates.clear()
+
+    def put(self, packet, *, now=None):
         if self._highest is None:
             extended = packet.sequence
         else:
@@ -49,13 +81,19 @@ class SpeechJitter:
             extended < self._next if self._sent else extended < self._next - MAX_REORDER
         ):
             return
-        if self._highest is not None and abs(extended - self._highest) > MAX_REORDER:
+        if self._highest is not None and extended > self._highest + MAX_REORDER:
+            self._forward_jump(packet, extended, packet.received_at if now is None else now)
             return
-        self._highest = max(extended, self._highest if self._highest is not None else extended)
+        if extended in self._packets or len(self._packets) >= MAX_QUEUE_PACKETS:
+            return
+        if self._highest is not None and extended < self._highest - MAX_REORDER:
+            return
+        if self._highest is None or extended > self._highest:
+            self._highest, self._latest = extended, packet
+            self._candidates.clear()
         if not self._sent:
             self._next = min(extended, self._next if self._next is not None else extended)
-        if len(self._packets) < MAX_QUEUE_PACKETS:
-            self._packets.setdefault(extended, packet)
+        self._packets[extended] = packet
 
     def pop(self, now):
         if not self._packets:
@@ -188,6 +226,7 @@ class Talkback:
         jitter = SpeechJitter()
         burst = None
         ready_at = 0.0
+        last_played = 0.0
         ready_floor = 0.0
         renewed = self._clock()
         try:
@@ -200,12 +239,11 @@ class Talkback:
                     incoming, packet = await asyncio.wait_for(self._queue.get(), 0.02)
                 except TimeoutError:
                     packet = None
-                if packet is not None:
-                    if (
-                        packet.received_at < ready_floor
-                        or self._clock() - packet.received_at > MAX_QUEUE_SECONDS
-                    ):
-                        continue
+                if (
+                    packet is not None
+                    and packet.received_at >= ready_floor
+                    and self._clock() - packet.received_at <= MAX_QUEUE_SECONDS
+                ):
                     if packet.epoch != self._capture_epoch or incoming != burst:
                         if (
                             packet.epoch != self._capture_epoch
@@ -217,7 +255,7 @@ class Talkback:
                         self._last_timestamp = None
                         self._next_pcm = 0.0
                         jitter = SpeechJitter()
-                    jitter.put(packet)
+                    jitter.put(packet, now=self._clock())
                 now = self._clock()
                 while (ordered := jitter.pop(now)) is not None:
                     self._current(ordered.epoch)
@@ -273,6 +311,7 @@ class Talkback:
                         if self._clock() - ordered.received_at > MAX_QUEUE_SECONDS:
                             break
                         await self._speaker.write(frame)
+                        last_played = self._clock()
                         self._next_pcm = target + 0.02
                     if self._clock() - renewed >= 5:
                         if not await self._speaker.renew():
@@ -283,11 +322,11 @@ class Talkback:
                 # releasing it, without extending the absolute lifetime.
                 if (
                     self._speaker is not None
-                    and self._clock() - max(ready_at, self._last_packet) >= IDLE_SECONDS
+                    and self._clock() - max(ready_at, last_played) >= IDLE_SECONDS
                 ):
                     await self._release_speaker()
-                    jitter = SpeechJitter()
-                    burst = None
+                    # Preserve the sequence fence until a real arrival gap
+                    # or epoch change. Rejected traffic cannot reopen it.
                     self.state = "idle"
         except asyncio.CancelledError:
             raise

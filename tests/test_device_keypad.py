@@ -105,6 +105,95 @@ def view(monitor):
     return monitor.snapshot()["devices"][0]["keypad"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, 1, 4, 8])
+async def test_keypad_updates_project_only_selected_rows(tmp_path, monkeypatch, count):
+    _, _, sessions, monitor, _ = fixture(tmp_path)
+    monitor.bridge.publisher.start = monitor.bridge.publisher.notify
+    monitor.bridge.observe = lambda *_: None
+    await monitor.set_enabled(**preference(sessions))
+    pads = tuple(
+        replace(keypad(sessions, i + 1), identity=record(sessions, identifier=f"pad-{i}").identity)
+        for i in range(count)
+    )
+    unrelated = tuple(record(sessions, identifier=f"door-{i}") for i in range(32))
+    catalog = monitor._catalog
+    snapshot = catalog.snapshot
+    selected = catalog.bridge_row
+    visits = []
+
+    def counted(key, **options):
+        visits.append(key)
+        return selected(key, **options)
+
+    def receive(rows, revision):
+        contact = replace(
+            unrelated[0], observations=(DeviceObservation("contact_open", bool(revision % 2), 100),)
+        )
+        monitor._receive(
+            monitor._binding,
+            dict(
+                records=(*rows, contact, *unrelated[1:]),
+                revision=revision,
+                complete=True,
+                observed_at=100,
+                keypads=tuple(source(row, brightness=row.observations[0].value) for row in rows),
+            ),
+        )
+
+    monkeypatch.setattr(catalog, "snapshot", lambda **_: pytest.fail("full catalog projection"))
+    monkeypatch.setattr(catalog, "bridge_row", counted)
+    try:
+        remembered = {row.key: i + 1 for i, row in enumerate(pads)}
+        for revision, now, brightness in (
+            (1, 100, None),
+            (2, 101, None),
+            (3, 102, 0),
+            (4, 461, 77),
+        ):
+            monitor._clock = lambda now=now: now
+            rows = (
+                pads
+                if brightness is None
+                else tuple(
+                    replace(
+                        row, observations=(DeviceObservation("keypad_brightness", brightness, 100),)
+                    )
+                    for row in pads
+                )
+            )
+            visits.clear()
+            receive(rows, revision)
+            assert visits == list(remembered)
+            assert monitor.keypad._nonzero == remembered
+            full = {row["id"]: row for row in snapshot(now=now, max_age=360)["devices"]}
+            for key in remembered:
+                result = monitor.keypad.view(monitor.keypad._row(key))
+                assert result == monitor.keypad.view(full[key])
+                assert result["on_brightness"] == remembered[key]
+                expected = remembered[key] if brightness is None else brightness
+                assert result["brightness"] == (expected if now <= 460 else None)
+        monitor.invalidate()
+        await monitor.reconcile()
+        assert monitor._binding.generation == 2
+        current = tuple(replace(row, provider_generation=2) for row in rows)
+        monitor._receive(
+            monitor._binding,
+            dict(
+                records=current,
+                revision=1,
+                complete=True,
+                observed_at=461,
+                keypads=tuple(source(row, brightness=77) for row in current),
+            ),
+        )
+        assert monitor.keypad._nonzero == {}
+        for row in current:
+            assert monitor.keypad.view(monitor.keypad._row(row.key))["on_brightness"] == 100
+    finally:
+        await monitor.close()
+
+
 def test_policy_defaults_persistence_private_permissions_and_cas(tmp_path):
     store = KeypadPolicyStore(tmp_path / "keypad.json")
     profile, device = str(uuid4()), "a" * 64

@@ -11,7 +11,7 @@ import pytest
 from test_media_session import SPS_PPS_IDR
 
 from halo_server.account_scope import AccountScope
-from halo_server.api.plugin import PluginIntercomOpenError
+from halo_server.api.plugin import PluginApiServer, PluginIntercomOpenError
 from halo_server.camera_privacy import ring_privacy_receipt
 from halo_server.configuration import ServerConfiguration, ServerMode
 from halo_server.homekit.models import CameraPolicy, HomeKitOperationError
@@ -350,6 +350,96 @@ async def test_speaker_exclusion_and_backend_write_admission(tmp_path):
     assert not await raw.wait_ready(1)
     assert not await raw.renew()
     await raw.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["waiting", "release", "completed"])
+async def test_revoked_request_finishes_intercom_release_during_live_view(tmp_path, phase):
+    service, _, _ = service_fixture(tmp_path, mode=ServerMode.DUAL)
+    boot, scope = await select(service, streaming=True, talkback=True)
+    live = await service.homekit.open_live(boot, scope)
+    api = PluginApiServer(
+        host="127.0.0.1",
+        port=0,
+        token_store=None,
+        event_journal=service._plugin_events,
+        status_provider=service.status,
+    )
+    stream = await service._open_plugin_intercom("42")
+    capture = service._media_sessions["42"]
+    lease_id = service._intercom_leases["42"]
+    entered, resume = threading.Event(), threading.Event()
+    original_release = capture.release
+    completed = asyncio.Event()
+    releases = []
+
+    def release(lease):
+        releases.append(lease)
+        entered.set()
+        if phase == "release":
+            assert resume.wait(3)
+        original_release(lease)
+
+    async def request():
+        await stream.close()
+        completed.set()
+        await asyncio.Future()
+
+    capture.release = release
+    lock = service._camera_media_lock("42")
+    if phase == "waiting":
+        await lock.acquire()
+    try:
+        task = asyncio.create_task(request())
+        api._active_requests["fixture"] = {task}
+        await asyncio.sleep(0)
+        if phase == "release":
+            assert await asyncio.to_thread(entered.wait, 1)
+        elif phase == "completed":
+            await asyncio.wait_for(completed.wait(), 1)
+        await api.revoke_client("fixture")
+        assert task.cancelled()
+        with pytest.raises(RuntimeError, match="closed"):
+            await stream.write(bytes(1920))
+        join = asyncio.create_task(stream.close())
+        await asyncio.sleep(0)
+        if phase != "completed":
+            assert not join.done()
+            assert service._intercom_leases["42"] == lease_id
+    finally:
+        if phase == "waiting":
+            lock.release()
+        resume.set()
+    await asyncio.wait_for(join, 1)
+    await stream.close()
+    assert releases == [lease_id]
+    assert lease_id not in capture.leases and capture.leases
+    await service._reconcile_refreshed_media(["42"])
+    assert not service._intercom_leases
+    await (await service._open_plugin_intercom("42")).close()
+    await (await service.homekit.open_speaker(boot, scope)).close()
+    await live.close()
+    await service.homekit.detach()
+    await service._stop_media_sessions("fixture")
+
+
+@pytest.mark.asyncio
+async def test_intercom_retries_incomplete_release_without_clearing_replacement(tmp_path):
+    service, _, _ = service_fixture(tmp_path, mode=ServerMode.DUAL)
+    await select(service, talkback=True)
+    stream = await service._open_plugin_intercom("42")
+    capture = service._media_sessions["42"]
+    original_release = capture.release
+    capture.release = lambda _: None
+    with pytest.raises(RuntimeError, match="still active"):
+        await stream.close()
+    assert service._intercom_leases["42"] in capture.leases
+    capture.release = original_release
+    service._intercom_leases["42"] = "replacement"
+    await stream.close()
+    assert not capture.leases
+    assert service._intercom_leases["42"] == "replacement"
+    await service._stop_media_sessions("fixture")
 
 
 @pytest.mark.asyncio

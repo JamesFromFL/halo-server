@@ -61,14 +61,19 @@ const camera = () => ({
 let holdPage = false,
   releasePage;
 const pageVersion = 'a'.repeat(64);
+let stateSequence = 0;
+let webBoot = 'web-fixture',
+  holdState = false,
+  releaseState,
+  lastRead;
 function snapshot() {
   const now = Date.now() / 1000;
   return {
     schema: 1,
-    cursor: String(Date.now()),
+    cursor: webBoot + ':' + ++stateSequence,
     web: {
       observation_age_seconds: observationAge,
-      boot_id: 'web-fixture',
+      boot_id: webBoot,
       observed_at: now,
       accepting_operations: writeEnabled,
       write_blocked_reason: writeEnabled ? null : 'journal_unavailable',
@@ -158,9 +163,9 @@ function cameraPage(kind) {
     warm_budget: { capacity: null, reserved: 0 },
   };
 }
-function publish() {
+function publish(value = snapshot()) {
   for (const response of subscribers)
-    response.write(`event: state\ndata: ${JSON.stringify(snapshot())}\n\n`);
+    response.write(`event: state\ndata: ${JSON.stringify(value)}\n\n`);
 }
 const server = createServer(async (request, response) => {
   const path = new URL(request.url, 'http://localhost').pathname;
@@ -234,7 +239,15 @@ const server = createServer(async (request, response) => {
         reauthenticated: true,
         session_id: 'fixture-session',
       });
-    if (path === '/api/web/v1/state') return send(snapshot());
+    if (path === '/api/web/v1/state') {
+      const result = (lastRead = snapshot());
+      if (holdState) {
+        holdState = false;
+        await new Promise((resolve) => (releaseState = resolve));
+        releaseState = undefined;
+      }
+      return send(result);
+    }
     if (path === '/api/web/v1/state/cameras/' + pageVersion + '/1') {
       const payload = {
         resource: 'cameras',
@@ -303,7 +316,7 @@ const server = createServer(async (request, response) => {
   }
 });
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
-const timer = setInterval(publish, 1000);
+let timer;
 const browser = await testBrowser.launch({ headless: true });
 const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
 const page = await context.newPage(),
@@ -325,15 +338,81 @@ async function refresh() {
     page.getByRole('button', { name: 'Refresh camera details', exact: true }),
   ).toBeEnabled();
 }
+// Observe delivery after the app's synchronous EventSource handler. This
+// makes the negative assertions independent of browser/network timing.
+async function deliver(value) {
+  const count = await page.evaluate(() => window.stateEvents);
+  publish(value);
+  await page.waitForFunction((count) => window.stateEvents > count, count);
+}
 let failure;
 try {
   await page.addInitScript(() => {
+    window.stateEvents = 0;
+    window.EventSource = class extends EventSource {
+      constructor(...args) {
+        super(...args);
+        this.addEventListener('state', () => window.stateEvents++);
+      }
+    };
     const serverTime = Date.now.bind(Date);
     window.clockOffset = 60000;
     Date.now = () => serverTime() + window.clockOffset;
   });
   await page.goto(`${origin}/#/devices/camera-one`);
   await expect(on).toBeEnabled();
+  await page.waitForFunction(() => window.stateEvents > 0);
+  const reload = page.getByRole('button', { name: 'Refresh server state' });
+  const paused = page.getByText(/Browser changes paused/);
+  stateSequence = 8;
+  const delayed = snapshot();
+  writeEnabled = false;
+  await reload.click();
+  await expect(paused).toBeVisible();
+  const blocked = lastRead;
+  assert.equal(blocked.cursor, 'web-fixture:10');
+  await deliver(delayed);
+  await expect(paused).toBeVisible();
+  await expect(on).toBeDisabled();
+  writeEnabled = true;
+  holdState = true;
+  await reload.click();
+  await expect.poll(() => typeof releaseState).toBe('function');
+  await deliver(delayed);
+  await deliver({ ...blocked, web: { ...blocked.web, accepting_operations: true } });
+  await expect(reload).toBeDisabled();
+  await expect(on).toBeDisabled();
+  releaseState();
+  await expect(on).toBeEnabled();
+  holdState = true;
+  await reload.click();
+  await expect.poll(() => typeof releaseState).toBe('function');
+  writeEnabled = false;
+  await deliver(snapshot());
+  await expect(paused).toBeVisible();
+  releaseState();
+  await expect(reload).toBeEnabled();
+  await expect(on).toBeDisabled();
+  checks.push(
+    'Reordered HTTP and push observations and repeated cursors preserve write restrictions and pending reads',
+  );
+
+  const feeds = () => requests.filter((r) => r.path.endsWith('/events')).length;
+  const beforeRestart = feeds();
+  webBoot = 'replacement';
+  stateSequence = 0;
+  writeEnabled = true;
+  publish();
+  await expect.poll(feeds).toBeGreaterThan(beforeRestart);
+  await expect(on).toBeEnabled();
+  const beforeReconnect = feeds();
+  for (const response of subscribers) response.end();
+  await expect(on).toBeDisabled();
+  await expect.poll(feeds, { timeout: 12000 }).toBeGreaterThan(beforeReconnect);
+  await expect(on).toBeEnabled();
+  assert.equal(writes.length, 0);
+  checks.push('A new web boot rechecks the session and a reconnect restores current controls');
+  timer = setInterval(publish, 1000);
   await page.evaluate(() => {
     window.clockOffset = -60000;
   });
@@ -408,6 +487,9 @@ try {
   await expect(off).toBeDisabled();
   await expect(section).toContainText('Ring reports: Unknown.');
   assert.equal(writes.length, 1);
+  await deliver({ ...delayed, cursor: webBoot + ':1', web: { ...delayed.web, boot_id: webBoot } });
+  await expect(on).toBeDisabled();
+  await expect(off).toBeDisabled();
   await page.getByRole('button', { name: 'Check outcome', exact: true }).click();
   await expect(off).toBeEnabled();
   await expect(on).toBeDisabled();

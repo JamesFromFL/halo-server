@@ -63,6 +63,45 @@ def inspect_video(output):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cut", [49, 52, 53])
+@pytest.mark.parametrize("rate", [None, 16000, 24000])
+async def test_irregular_copy_gops_decode_every_picture_around_fragment_minimum(cut, rate):
+    keys = [0, 30, cut, cut + 46]
+    source = encode_source(
+        width=1280,
+        height=720,
+        fps=15,
+        profile="high",
+        level="4.0",
+        frames=120,
+        force=keys,
+        gop=55,
+    )
+    assert [
+        i
+        for i, (payload, _) in enumerate(source)
+        if any(nal[0] & 31 == 5 for nal in split_annexb(payload))
+    ] == keys
+    output = await render(
+        source,
+        RecordingConfiguration(
+            VideoConfiguration(1280, 720, 15, "high", "4.0", 2000),
+            RecordingAudioConfiguration(sample_rate=rate) if rate else None,
+            i_frame_interval_ms=4000,
+        ),
+    )
+    copied, counts = inspect_recording(
+        output, audio=rate is not None, expected_width=1280, expected_height=720
+    )
+    assert counts["video"] == 120
+    assert counts["audio"] > 0 if rate else counts["audio"] == 0
+    assert copied == [
+        nal for payload, _ in source for nal in split_annexb(payload) if nal[0] & 31 in {1, 5}
+    ]
+    assert all(0 < item.duration_seconds <= 4 for item in output[1:])
+
+
+@pytest.mark.asyncio
 async def test_compatible_one_second_GOP_is_copied_exactly():
     source = encode_source(
         width=1280,

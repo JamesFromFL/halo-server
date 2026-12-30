@@ -98,12 +98,13 @@ const state = {
   activity: { epoch: 'fixture-activity', cursor: 0, capacity: 256, entries: [], truncated: false },
   truncated: false,
 };
+let stateSequence = 0;
 const snapshot = () => ({
   schema: 1,
   web: { observation_age_seconds: 0, boot_id: 'web-one', observed_at: Date.now() / 1000 },
   daemon: { available: true, stale: false, observed_at: Date.now() / 1000, error: null },
   state: { ...state, observed_at: Date.now() / 1000 },
-  cursor: String(Date.now()),
+  cursor: 'web-one:' + ++stateSequence,
 });
 const publish = () => {
   for (const response of subscribers)

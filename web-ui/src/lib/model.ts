@@ -99,6 +99,16 @@ export function needsAttention(device: Device, fresh: boolean) {
   );
 }
 
+export function stateSequence({ web, cursor }: StateEnvelope): number {
+  const prefix = web.boot_id + ':';
+  if (!web.boot_id || typeof cursor !== 'string' || !cursor.startsWith(prefix)) return NaN;
+  const suffix = cursor.slice(prefix.length);
+  const sequence = Number(suffix);
+  return Number.isSafeInteger(sequence) && sequence > 0 && String(sequence) === suffix
+    ? sequence
+    : NaN;
+}
+
 export function validState(value: unknown): value is StateEnvelope {
   if (!value || typeof value !== 'object') return false;
   const v = value as StateEnvelope;
@@ -106,6 +116,7 @@ export function validState(value: unknown): value is StateEnvelope {
     v.schema !== 1 ||
     !v.web ||
     typeof v.web.boot_id !== 'string' ||
+    !Number.isFinite(stateSequence(v)) ||
     !Number.isFinite(v.web.observed_at) ||
     !v.daemon ||
     typeof v.daemon.available !== 'boolean' ||

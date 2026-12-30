@@ -111,6 +111,7 @@ const owner = {
   activity: { epoch: 'activity-one', cursor: 0, capacity: 100, entries: [], truncated: false },
   truncated: false,
 };
+let stateSequence = 0;
 function snapshot() {
   const now = Date.now() / 1000;
   owner.observed_at = now;
@@ -119,7 +120,7 @@ function snapshot() {
     web: { observation_age_seconds: 0, boot_id: 'web-one', observed_at: now },
     daemon: { available: true, stale: false, observed_at: now, error: null },
     state: owner,
-    cursor: 'fixture',
+    cursor: 'web-one:' + ++stateSequence,
   };
 }
 function publish() {

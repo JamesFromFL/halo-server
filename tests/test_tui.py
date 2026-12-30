@@ -195,7 +195,18 @@ async def test_tui_displays_untrusted_names_account_and_errors_literally():
         assert hostile in str(app.query_one("#message", Static).render())
 
 
-@pytest.mark.parametrize("value", [1e100, -1e100, float("inf"), float("nan"), 10**1000, True, None])
+@pytest.mark.parametrize(
+    "value",
+    [
+        1e100,
+        -1e100,
+        float("inf"),
+        float("nan"),
+        pytest.param(10**1000, id="huge-integer"),
+        True,
+        None,
+    ],
+)
 def test_timestamp_rejects_invalid_or_out_of_range_values(value):
     assert _timestamp(value) == ""
 

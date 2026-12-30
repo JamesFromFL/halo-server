@@ -23,6 +23,7 @@ from halo_server.devices.publication_policy import (
     PublicationPolicy,
     PublicationStore,
 )
+from halo_server.devices.runtime import DeviceBridgeAdmissionRejected
 from halo_server.homekit.pairing_maintenance import manifest_revision
 
 MANIFEST = {"accessory_info": "a" * 64, "identifier_cache": "b" * 64, "controller_storage": None}
@@ -255,6 +256,138 @@ async def test_sensor_burst_reuses_enrollment_and_never_builds_the_owner_invento
         assert monitor.snapshot()["group_polling"] == polling
         monitor.invalidate()
         assert monitor.snapshot()["group_polling"] is None
+    finally:
+        await monitor.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timing", ["queued", "unsent", "accepted", "uncertain", "snapshot"])
+async def test_contact_pulse_across_automatic_enrollment(tmp_path, timing):
+    _, _, sessions, monitor, providers, row = await ready(tmp_path)
+    publisher = monitor.bridge.publisher
+    runtime = publisher.runtime
+    first = runtime.snapshots.pop()["children"][0]
+    send = runtime.publish
+    old = monitor.bridge.registry.revision
+    new = sensor(sessions, identifier="new")
+    closed = replace(row, observations=(DeviceObservation("contact_open", False, 100),))
+
+    async def pulse():
+        await publish(monitor, providers[0], (closed,), revision=2)
+        await publish(monitor, providers[0], (row,), revision=3)
+        assert publisher.snapshot()["sensor_events_pending"] == 2
+
+    async def enroll():
+        await publish(monitor, providers[0], (row, new), revision=4)
+        assert monitor.bridge.registry.revision > old
+
+    async def crossing(snapshot, *, admission):
+        runtime.publish = send
+        assert admission()
+        if timing == "snapshot":
+            await pulse()
+        if timing in {"accepted", "uncertain"}:
+            result = await send(snapshot, admission=admission)
+        await enroll()
+        assert not admission()
+        if timing == "accepted":
+            return result
+        if timing == "uncertain":
+            raise TimeoutError
+        raise DeviceBridgeAdmissionRejected("Frame was never sent")
+
+    try:
+        if timing != "snapshot":
+            await pulse()
+        if timing == "queued":
+            await enroll()
+        else:
+            runtime.publish = crossing
+            await publisher._step()
+        await publisher._step()
+        frames = runtime.snapshots
+        sent = [next(c for c in frame["children"] if c["device_id"] == row.key) for frame in frames]
+        assert all(c["available"] and c["accessory_uuid"] == first["accessory_uuid"] for c in sent)
+        assert [c["values"]["contact"] for c in sent] == (
+            [False, True] if timing == "uncertain" else [False, True, True]
+        )
+        for frame in frames[int(timing in {"accepted", "uncertain"}) :]:
+            assert frame["registry_revision"] == monitor.bridge.registry.revision
+            assert {c["device_id"] for c in frame["children"]} == {row.key, new.key}
+        assert publisher.snapshot()["sensor_events_dropped"] == (2 if timing == "uncertain" else 0)
+        assert publisher.snapshot()["sensor_events_pending"] == 0
+    finally:
+        await monitor.close()
+
+
+@pytest.mark.asyncio
+async def test_acknowledged_pulse_survives_peer_disconnect_during_delivery(tmp_path):
+    _, _, sessions, monitor, providers, row = await ready(tmp_path)
+    publisher = monitor.bridge.publisher
+    peer = sensor(sessions, identifier="peer")
+    runtime = publisher.runtime
+    send = runtime.publish
+
+    async def disconnect(snapshot, *, admission):
+        runtime.publish = send
+        result = await send(snapshot, admission=admission)
+        await publish(monitor, providers[0], (row,), revision=5)
+        return result
+
+    try:
+        await publish(monitor, providers[0], (row, peer), revision=2)
+        await publisher._step()
+        runtime.snapshots.clear()
+        closed = replace(row, observations=(DeviceObservation("contact_open", False, 100),))
+        await publish(monitor, providers[0], (closed, peer), revision=3)
+        await publish(monitor, providers[0], (row, peer), revision=4)
+        runtime.publish = disconnect
+        await publisher._step()
+        sent = [
+            next(c for c in frame["children"] if c["device_id"] == row.key)
+            for frame in runtime.snapshots
+        ]
+        assert [c["values"]["contact"] for c in sent] == [False, True, True]
+        assert publisher.snapshot()["sensor_events_dropped"] == 0
+    finally:
+        await monitor.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retire", ["removed", "remapped"])
+async def test_retired_child_loses_only_its_own_pulse_even_after_return(tmp_path, retire):
+    _, _, sessions, monitor, providers, row = await ready(tmp_path)
+    publisher = monitor.bridge.publisher
+    peer = sensor(sessions, identifier="peer")
+    try:
+        await publish(monitor, providers[0], (row, peer), revision=2)
+        await publisher._step()
+        publisher.runtime.snapshots.clear()
+        closed = tuple(
+            replace(item, observations=(DeviceObservation("contact_open", False, 100),))
+            for item in (row, peer)
+        )
+        await publish(monitor, providers[0], closed, revision=3)
+        await publish(monitor, providers[0], (row, peer), revision=4)
+        assert publisher.snapshot()["sensor_events_pending"] == 4
+        motion = replace(
+            row,
+            kind="motion-sensor",
+            capabilities=("motion",),
+            observations=(DeviceObservation("motion_detected", True, 100),),
+        )
+        await publish(
+            monitor, providers[0], (peer,) if retire == "removed" else (motion, peer), revision=5
+        )
+        await publish(monitor, providers[0], (row, peer), revision=6)
+        await publisher._step()
+        values = [
+            {c["device_id"]: c["values"]["contact"] for c in frame["children"]}
+            for frame in publisher.runtime.snapshots
+        ]
+        assert [frame[peer.key] for frame in values] == [False, True, True]
+        assert all(frame[row.key] is True for frame in values)
+        assert publisher.snapshot()["sensor_events_dropped"] == 2
     finally:
         await monitor.close()
 

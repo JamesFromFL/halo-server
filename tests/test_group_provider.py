@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import json
+import random
 from dataclasses import replace
 
 import pytest
@@ -267,6 +268,75 @@ async def test_report_expiry_priority_stays_within_one_account_budget(count):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "count,latency,failures",
+    [
+        (1, (0.12, 0.33), False),
+        (24, (0.12, 0.33), False),
+        (30, (0.2, 0.2), False),
+        (30, (0.12, 0.33), False),
+        (30, (1.0, 3.0), False),
+        (30, (0.25, 1.0), True),
+    ],
+)
+async def test_report_freshness_between_polls_with_variable_latency(count, latency, failures):
+    provider, _, groups, batches, clock = make()
+    groups.inventory = {
+        "device_groups": [inventory(f"group-{i}")["device_groups"][0] for i in range(count)]
+    }
+    randomizer = random.Random(31)
+    calls, failed = [], []
+
+    async def read(location, group, **kwargs):
+        calls.append((clock[0], group))
+        assert sum(t > clock[0] - 60 for t, _ in calls) <= 20
+        clock[0] += randomizer.uniform(*latency)
+        if failures and group == "group-0" and clock[0] < 500:
+            if failed:
+                assert calls[-1][0] >= failed[-1] + 30
+            failed.append(clock[0])
+            raise TimeoutError
+        return report() | {"device_group_id": group}
+
+    async def discover(location, **kwargs):
+        clock[0] += 0.2
+        return groups.inventory
+
+    groups.read_light_group_report = read
+    groups.read_light_groups = discover
+    try:
+        renew = 0
+        for poll in range(300):
+            if clock[0] >= renew:
+                await provider.refresh()
+                renew = clock[0] + 240
+            await provider._refresh_groups()
+            if poll == 2 and count > 20:
+                # The first slot opens at 100.2 + 60. Floating point
+                # subtraction at that instant can still round below 100.2.
+                assert len(calls) > 20
+            next_poll = max(
+                clock[0] + 0.1, min(provider._group_report_at, provider._group_discovery_at)
+            )
+            # An unrelated sensor can publish just before the timer fires.
+            clock[0] = next_poll - 0.001
+            if clock[0] >= 220:
+                await provider._publish()
+                missing = sum(row["on"] is None for row in batches[-1]["lights"])
+                assert len(batches[-1]["lights"]) == count
+                assert missing <= int(failures and clock[0] < 650)
+            clock[0] = next_poll
+            if clock[0] >= 1000:
+                break
+        assert clock[0] >= 1000
+        assert len({key for _, key in calls}) == count
+        assert not failures or len(failed) >= 3
+        assert count != 1 or len(calls) <= 31
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 async def test_group_throttle_pauses_other_background_reports_and_recovers_fairly():
     provider, _, groups, _, clock = make()
     groups.inventory = {
@@ -283,6 +353,7 @@ async def test_group_throttle_pauses_other_background_reports_and_recovers_fairl
     groups.read_light_group_report = read
     try:
         await populate(provider)
+        assert provider._group_report_at == clock[0] + 90
         clock[0] += 60
         await provider._refresh_groups()
         assert len(calls) == 1

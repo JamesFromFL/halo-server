@@ -83,7 +83,17 @@ def test_unknown_false_and_stale_are_distinct_and_last_value_never_becomes_curre
 
 
 @pytest.mark.parametrize(
-    "value", [[], {}, float("nan"), float("inf"), 2**53, 10**1000, "x" * 129, "a\nb"]
+    "value",
+    [
+        [],
+        {},
+        float("nan"),
+        float("inf"),
+        2**53,
+        pytest.param(10**1000, id="huge-integer"),
+        "x" * 129,
+        "a\nb",
+    ],
 )
 def test_malformed_observations_are_rejected(value):
     with pytest.raises(ValueError):

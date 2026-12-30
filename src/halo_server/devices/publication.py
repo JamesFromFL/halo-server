@@ -149,13 +149,17 @@ class DevicePublisher:
                 if value is None:
                     continue
                 key = identity, name
+                # Registry revisions fence outbound frames. Queued readings
+                # belong to one continuously selected, available child.
                 authority = (
                     scope,
-                    self.bridge.registry.revision,
+                    snapshot["bridge"]["accessory_uuid"],
+                    snapshot["bridge"]["username"],
                     self._token,
                     id(monitor._binding),
                     epoch,
                     child["accessory_uuid"],
+                    tuple(child["mappings"]),
                     self.runtime.boot_id,
                 )
                 previous = self._seen.get(key)
@@ -398,6 +402,14 @@ class DevicePublisher:
         def admitted():
             return self._admitted(scope, revision, runtime, token, boot)
 
+        def registry_advanced():
+            current = self.bridge.registry.revision
+            return (
+                current != revision
+                and self._admitted(scope, current, runtime, token, boot)
+                and self.bridge.registry.profile(scope.profile_id) == profile
+            )
+
         if not admitted():
             return
         self._capture_events()
@@ -414,14 +426,29 @@ class DevicePublisher:
 
                 try:
                     result = await runtime.publish(event_snapshot, admission=event_admitted)
-                    if result.get("accepted") is not True or not event_admitted():
+                    if result.get("accepted") is not True:
+                        raise RuntimeError("Transition publication rejected")
+                    if registry_advanced():
+                        # Already acknowledged. Build the remaining frames
+                        # under the new revision without replaying this one.
+                        self._wake.set()
+                        return
+                    # Admission checked each source before the write. A later
+                    # disconnect only retires that source's pending readings.
+                    if not admitted():
                         raise RuntimeError("Transition publication rejected")
                 except DeviceBridgeAdmissionRejected:
                     # A proven-unsent frame may be retried for the remaining
                     # sources only. A lost acknowledgement never permits replay.
-                    if admitted():
+                    changed = registry_advanced()
+                    if changed or admitted():
                         current = self._readings(scope, self._snapshot(scope, profile, 0))
                         valid = self._filter_event(event, current)
+                        if changed:
+                            if valid is not None:
+                                self._enqueue(valid, first=True)
+                            self._wake.set()
+                            return
                         if valid is None:
                             continue
                         if len(valid.readings) < len(event.readings):
@@ -448,7 +475,12 @@ class DevicePublisher:
                 if result.get("accepted") is True and admitted()
                 else {}
             )
-        except Exception:
+        except Exception as error:
+            if isinstance(error, DeviceBridgeAdmissionRejected) and registry_advanced():
+                # The latest snapshot or status request was never sent. New
+                # observations may have arrived while waiting for the writer.
+                self._wake.set()
+                return
             # Delivery is uncertain. Count the remaining backlog and establish
             # a fresh baseline on the next accepted inventory.
             self._clear_events()

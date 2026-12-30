@@ -313,6 +313,7 @@ class NoncameraProvider:
             await self._groups.refresh_reports()
         else:
             return
+        self._group_report_at = self._groups.next_report_at(now)
         await self._publish()
 
     async def _group_loop(self):
@@ -329,7 +330,7 @@ class NoncameraProvider:
                     self._groups.update_ownership({}, valid=False)
                 await self._publish()
             delay = (
-                max(0.1, self._group_report_at - self._monotonic())
+                max(0.1, min(self._group_report_at, self._group_discovery_at) - self._monotonic())
                 if self._groups is not None and self._group_context_valid
                 else REPORT_INTERVAL
             )

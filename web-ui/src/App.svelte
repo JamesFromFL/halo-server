@@ -3,7 +3,14 @@
   import { PASSWORD_MIN_LENGTH, PASSWORD_MAX_LENGTH } from './lib/password.ts';
   import { onMount, tick } from 'svelte';
   import { API, api, ApiError, errorMessage } from './lib/api.ts';
-  import { authority, isFresh, readAppearance, validState, when } from './lib/model.ts';
+  import {
+    authority,
+    isFresh,
+    readAppearance,
+    stateSequence,
+    validState,
+    when,
+  } from './lib/model.ts';
   import { neededPages, expandPages } from './lib/pages.ts';
   import type { Page, Session, StateEnvelope } from './lib/types.ts';
   import Icon from './components/Icon.svelte';
@@ -174,47 +181,57 @@
     stateRequest = undefined;
     refreshing = false;
   }
-  function accept(value: unknown, fromFeed = false, began = performance.now()) {
+  function accept(value: unknown, began = performance.now()) {
     if (!validState(value)) {
       connected = false;
       problem = 'Halo returned an invalid state. Refresh to try again.';
       return false;
     }
-    // A pushed observation supersedes any read begun before it. An old HTTP
-    // response must not roll back the current account, policies or device state.
-    if (fromFeed) cancelStateRead();
+    // HTTP and the event stream can cross in either order. A push cannot
+    // tell us which sequence an outstanding read will return.
+    if (snapshot && snapshot.web.boot_id !== value.web.boot_id) {
+      // Sequences from different processes cannot be compared. Invalidate
+      // both old channels and recheck the session before trusting either.
+      snapshot = null;
+      void bootstrap();
+      return false;
+    }
+    if (snapshot && stateSequence(value) < stateSequence(snapshot)) return false;
     now = performance.now();
-    // A repeated cursor must not earn another freshness window.
-    if (
-      snapshot?.web.boot_id === value.web.boot_id &&
-      snapshot.cursor === value.cursor &&
-      snapshot.web.observed_at === value.web.observed_at
-    ) {
-      const previousAge =
-        (snapshot.web.observation_age_seconds ?? Infinity) * 1000 + now - receivedAt;
-      value.web.observation_age_seconds = Math.max(
-        previousAge / 1000,
-        value.web.observation_age_seconds ?? Infinity,
+    if (snapshot && snapshot.cursor === value.cursor) {
+      // The server resamples web admission and age on cached reads. A
+      // repeat may tighten restrictions but cannot restore stale controls.
+      snapshot.web.observation_age_seconds = Math.max(
+        (snapshot.web.observation_age_seconds ?? Infinity) + (now - receivedAt) / 1000,
+        (value.web.observation_age_seconds ?? Infinity) + (now - began) / 1000,
       );
+      if (value.web.accepting_operations === false) {
+        snapshot.web.accepting_operations = false;
+        snapshot.web.write_blocked_reason = value.web.write_blocked_reason;
+      }
+      if (value.web.draining) snapshot.web.draining = true;
+      if (value.web.siren_stop_available === false) snapshot.web.siren_stop_available = false;
       receivedAt = now;
-    } else receivedAt = began;
-    snapshot = value;
+    } else {
+      receivedAt = began;
+      snapshot = value;
+    }
     connected = !document.hidden;
     problem = '';
-    return isFresh(value, connected, receivedAt, now);
+    return isFresh(snapshot, connected, receivedAt, now);
   }
   async function refresh() {
     if (disposed || !session?.authenticated) return;
     cancelStateRead();
     const expected = stateRead;
+    const previous = snapshot;
     const request = new AbortController();
     stateRequest = request;
     refreshing = true;
     try {
       const began = performance.now();
       const value = await api.get<StateEnvelope>('state', request.signal);
-      if (!disposed && expected === stateRead && session?.authenticated)
-        accept(value, false, began);
+      if (!disposed && expected === stateRead && session?.authenticated) accept(value, began);
     } catch (error) {
       if (disposed || expected !== stateRead) return;
       if (error instanceof ApiError && error.status === 401) {
@@ -225,6 +242,7 @@
         await bootstrap();
         return;
       }
+      if (previous !== snapshot) return;
       connected = false;
       problem = errorMessage(error);
     } finally {
@@ -247,7 +265,7 @@
       stream.addEventListener(name, (event) => {
         if (expected !== feedGeneration) return;
         try {
-          if (accept(JSON.parse((event as MessageEvent).data), true)) finishFeed(true);
+          if (accept(JSON.parse((event as MessageEvent).data))) finishFeed(true);
         } catch {
           connected = false;
           problem = 'State updates were interrupted.';

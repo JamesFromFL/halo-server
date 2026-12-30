@@ -464,6 +464,65 @@ def speech_fixture():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gap", [64, 65, 66, 5000])
+async def test_coherent_speech_recovers_across_sequence_jump_and_wrap(gap):
+    controller, talk, now = speech_fixture()
+    speaker = controller.speaker
+    try:
+        talk.submit(TalkPacket(b"a", 65520, 2**32 - 960, now[0], 1))
+        now[0] += 0.05
+        await until(lambda: speaker.frames)
+        for i in range(12):
+            talk.submit(TalkPacket(b"b", (65520 + gap + i) % 65536, i * 960, now[0], 1))
+            now[0] += 0.02
+        await until(lambda: len(speaker.frames) == 13)
+        assert speaker.frames == [b"a" * 1920] + [b"b" * 1920] * 12
+        assert controller.speaker_opens == 1 and talk.failure is None
+    finally:
+        await talk.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_continuous_arrivals_cannot_keep_speaker_open_or_replay():
+    controller, talk, now = speech_fixture()
+    speaker = controller.speaker
+    try:
+        talk.submit(TalkPacket(b"a", 10, 96000, now[0], 1))
+        now[0] += 0.05
+        await until(lambda: speaker.frames)
+        for i in range(14):
+            now[0] += 0.1
+            talk.submit(TalkPacket(b"x", 110 + i, 90000, now[0], 1))
+            await until(lambda: talk._queue.empty())
+        await until(lambda: speaker.closed)
+        assert talk.state == "idle" and controller.speaker_opens == 1
+        assert speaker.frames == [b"a" * 1920]
+    finally:
+        await talk.close()
+
+
+def test_speech_resync_requires_fresh_consecutive_packets_in_one_epoch():
+    jitter = SpeechJitter()
+    jitter.put(TalkPacket(b"a", 10, 96000, 0, 1))
+    assert jitter.pop(0.05).sequence == 10
+    for seq, stamp, received, epoch in [
+        (80, 96960, 0.1, 1),
+        (81, 97920, 0.2, 1),
+        (82, 98880, 0.45, 1),  # expired first packet
+        (83, 99840, 0.46, 1),
+        (84, 100800, 0.47, 2),  # changed epoch
+        (84, 99840, 0.48, 1),  # repeated timestamp
+        (85, 100800, 0.49, 1),
+        (85, 100800, 0.50, 1),  # duplicate
+        (87, 101760, 0.51, 1),  # sequence hole
+    ]:
+        jitter.put(TalkPacket(b"x", seq, stamp, received, epoch), now=received)
+    jitter.put(TalkPacket(b"b", 11, 96960, 0.52, 1))
+    assert jitter.pop(0.60).payload == b"b"
+    assert jitter.pop(0.60) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("delay,continuous", [(1.10, False), (1.10, True), (2.80, True)])
 async def test_slow_speaker_discards_expired_speech_and_still_plays_fresh_packets(
     delay, continuous

@@ -37,6 +37,7 @@ HEADER = struct.Struct("!cqqI")
 MAX_INIT = 1024 * 1024
 MAX_FRAGMENT = 8 * 1024 * 1024
 MAX_INTERLEAVE_SECONDS = load("formats").MAX_RECORDING_INTERLEAVE_SECONDS
+TARGET_MIN_FRAGMENT = Fraction(3, 2)
 
 
 class RecordingFailure(ValueError):
@@ -138,6 +139,14 @@ class Recording:
         ):
             raise ValueError
         self.key_interval = min(Fraction(interval, 1000), Fraction(19, 5))
+        # Skipping a short IDR gap commits the current fragment to the
+        # entire next GOP. Allow for the last picture or AAC priming and
+        # rounding at the cut, whichever track could extend farther.
+        tail = Fraction(1, self.video.fps)
+        if self.audio_config:
+            tail = max(tail, Fraction(2 * 1024, self.audio_config["sample_rate"]))
+        remaining = Fraction(config["fragment_length_ms"], 1000) - self.key_interval - tail
+        self.copy_min_fragment = min(TARGET_MIN_FRAGMENT, remaining)
         self.encoder_gop = max(1, self.video.fps * min(2000, interval) // 1000)
         self.source_key = None
         if h264.pps_sequence_id(self.pps) != self.source.sequence_id:
@@ -155,7 +164,9 @@ class Recording:
         self.anchors, self.origin = {}, None
         self.first_track_times = {}
         self.copy_possible = (
-            h264.compatible(self.source, self.video) and self.source.frame_rate == self.video.fps
+            self.copy_min_fragment > 0
+            and h264.compatible(self.source, self.video)
+            and self.source.frame_rate == self.video.fps
         )
         self.mode = None
         self.buffered_video = []
@@ -206,6 +217,7 @@ class Recording:
         return relative
 
     def open_mux(self, initial):
+        minimum = self.copy_min_fragment if self.mode == "copy" else TARGET_MIN_FRAGMENT
         template_container = av.open(
             io.BytesIO(initial), format="h264", options={"threads": "1", "analyzeduration": "0"}
         )
@@ -215,7 +227,7 @@ class Recording:
             "mp4",
             options={
                 "movflags": "frag_keyframe+empty_moov+delay_moov+default_base_moof+skip_trailer",
-                "min_frag_duration": "1500000",
+                "min_frag_duration": str(int(minimum * 1_000_000)),
                 "max_interleave_delta": str(MAX_INTERLEAVE_SECONDS * 1_000_000),
                 # Keep MP4 edit offsets exact for 90 kHz video and 16/24/48 kHz AAC.
                 "movie_timescale": "720000" if self.audio_config else "1000",
@@ -427,7 +439,9 @@ class Recording:
                 or elapsed >= Fraction(19, 5)
             ):
                 self.select("adapt")
-            elif key and elapsed >= Fraction(3, 2):
+            # Select at the first possible cut so the buffered prefix
+            # cannot emit multiple fragments alongside the init packet.
+            elif key and elapsed >= self.copy_min_fragment:
                 self.select("copy")
         else:
             self.convert_video(payload, pts, key)

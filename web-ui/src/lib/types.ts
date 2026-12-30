@@ -303,7 +303,7 @@ export interface StateEnvelope {
   };
   daemon: { available: boolean; stale: boolean; observed_at: number | null; error: string | null };
   state: OwnerState | null;
-  cursor: string | number;
+  cursor: string;
 }
 export interface CameraPage<T = Record<string, Json>> {
   profile_id: string;

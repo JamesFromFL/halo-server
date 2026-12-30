@@ -21,6 +21,7 @@ from gi.repository import GLib, Gst, GstRtsp, GstRtspServer  # noqa: E402
 
 from halo_server.media.buffer import MediaStreamKind  # noqa: E402
 from halo_server.media.consumers import BufferedMediaConsumer  # noqa: E402
+from halo_server.media.h264 import MAX_ACCESS_UNIT_BYTES  # noqa: E402
 from halo_server.media.timestamps import EncodedTimestampMapper  # noqa: E402
 
 _log = logging.getLogger(__name__)
@@ -35,9 +36,13 @@ MEDIA_READY_TIMEOUT = 8.0
 MEDIA_READY_POLL_INTERVAL = 0.1
 LEASE_RENEW_INTERVAL = 15.0
 WORKER_STOP_TIMEOUT = 5.0
+PRESSURE_POLL_INTERVAL = 0.05
+RESUME_MAXIMUM_AGE = 1.0
+VIDEO_QUEUE_BUFFERS = 120
+AUDIO_QUEUE_BUFFERS = 240
+AUDIO_QUEUE_BYTES = 64 * 1024
 REQUIRED_RTSP_ELEMENTS = (
     "appsrc",
-    "queue",
     "h264parse",
     "rtph264pay",
     "rtpopuspay",
@@ -87,6 +92,8 @@ class RtspMediaGateway:
         self._source_id: int | None = None
         self._thread: threading.Thread | None = None
         self._factories: dict[str, _BufferedCameraFactory] = {}
+        self._retiring: set[_BufferedCameraFactory] = set()
+        self._stopping = False
         self._lock = threading.RLock()
         # Serialize lifecycle calls made by gateway workers. Descriptors never
         # acquire this lock, so an event-loop callback can release a consumer
@@ -95,6 +102,8 @@ class RtspMediaGateway:
 
     def start(self, camera_ids: list[str] | tuple[str, ...] = ()) -> None:
         with self._lifecycle, self._lock:
+            if self._stopping:
+                raise RtspGatewayError("RTSP media gateway shutdown is incomplete")
             if self._thread is not None:
                 return
             Gst.init(None)
@@ -104,6 +113,19 @@ class RtspMediaGateway:
                     "RTSP media gateway is missing required GStreamer elements: "
                     + ", ".join(missing_elements)
                 )
+            # Older appsrc plug-ins can load but cannot enforce both limits.
+            # Check before publishing a mount, even on mixed installations.
+            source = Gst.ElementFactory.make("appsrc")
+            if source is None or any(
+                source.find_property(name) is None
+                for name in (
+                    "max-buffers",
+                    "leaky-type",
+                    "current-level-buffers",
+                    "current-level-bytes",
+                )
+            ):
+                raise RtspGatewayError("RTSP requires GStreamer appsrc 1.20 or newer")
             context = GLib.MainContext.new()
             loop = GLib.MainLoop.new(context, False)
             server = GstRtspServer.RTSPServer.new()
@@ -155,19 +177,26 @@ class RtspMediaGateway:
             loop = self._loop
             context = self._context
             source_id = self._source_id
-            factories = tuple(self._factories.values())
+            self._stopping = True
             self.bound_port = None
-        for factory in factories:
-            factory.retire()
+            for factory in self._factories.values():
+                factory.retire()
+                self._retiring.add(factory)
         if source_id is not None and context is not None:
             source = context.find_source_by_id(source_id)
             if source is not None:
                 source.destroy()
-        if loop is not None:
-            loop.quit()
-        _join_factories(factories)
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=WORKER_STOP_TIMEOUT)
+        if loop is not None and thread is not None and thread.is_alive():
+            # quit() before run() is a no-op. Post to the context so even
+            # a just-started thread sees the stop on its first iteration.
+            quit_source = GLib.idle_source_new()
+            quit_source.set_priority(GLib.PRIORITY_HIGH)
+            quit_source.set_callback(loop.quit)
+            quit_source.attach(context)
+        self._join_retiring()
+        if thread is not None:
+            if thread is not threading.current_thread():
+                thread.join(timeout=WORKER_STOP_TIMEOUT)
             if thread.is_alive():
                 raise RtspGatewayError("RTSP media gateway did not stop")
         with self._lock:
@@ -175,24 +204,18 @@ class RtspMediaGateway:
 
     def sync_cameras(self, camera_ids: list[str] | tuple[str, ...]) -> None:
         normalized = {_validate_camera_id(camera_id) for camera_id in camera_ids}
-        removed = []
 
         def apply() -> None:
             with self._lock:
                 for camera_id in set(self._factories) - normalized:
-                    removed.append(self._remove_camera_locked(camera_id))
+                    self._remove_camera_locked(camera_id)
                 for camera_id in normalized - set(self._factories):
                     self._add_camera_locked(camera_id)
 
-        with self._lifecycle:
-            try:
-                self._invoke(apply)
-            finally:
-                _join_factories(removed)
+        self._update_mounts(apply)
 
     def rotate_credentials(self) -> None:
         password = secrets.token_urlsafe(24)
-        removed = []
 
         def apply() -> None:
             with self._lock:
@@ -202,14 +225,34 @@ class RtspMediaGateway:
                 # A pending configure callback on the former mount cannot
                 # start a new worker after credentials have changed.
                 for camera_id in tuple(self._factories):
-                    removed.append(self._remove_camera_locked(camera_id))
+                    self._remove_camera_locked(camera_id)
                     self._add_camera_locked(camera_id)
 
+        self._update_mounts(apply)
+
+    def _update_mounts(self, apply: Callable[[], None]) -> None:
         with self._lifecycle:
+            if self._stopping:
+                raise RtspGatewayError("RTSP media gateway shutdown is incomplete")
+            self._join_retiring()
             try:
                 self._invoke(apply)
             finally:
-                _join_factories(removed)
+                self._join_retiring()
+
+    def _join_retiring(self) -> None:
+        # A worker may be waiting on a service callback that reads a descriptor.
+        # Take a snapshot under the lock, then join with one shared time budget.
+        with self._lock:
+            retiring = tuple(self._retiring)
+        deadline = time.monotonic() + WORKER_STOP_TIMEOUT
+        for factory in retiring:
+            if factory.stop_workers(deadline=deadline):
+                with self._lock:
+                    self._retiring.discard(factory)
+        with self._lock:
+            if self._retiring:
+                raise RtspGatewayError("RTSP media worker cleanup is incomplete")
 
     def stream_descriptor(self, camera_id: str) -> dict | None:
         normalized = _validate_camera_id(camera_id)
@@ -281,15 +324,16 @@ class RtspMediaGateway:
         self._mounts.add_factory(_mount_path(camera_id), factory)
         self._factories[camera_id] = factory
 
-    def _remove_camera_locked(self, camera_id: str) -> _BufferedCameraFactory:
+    def _remove_camera_locked(self, camera_id: str) -> None:
         factory = self._factories.pop(camera_id)
         factory.retire()
+        self._retiring.add(factory)
         if self._mounts is not None:
             self._mounts.remove_factory(_mount_path(camera_id))
-        return factory
 
     def _clear_locked(self) -> None:
         self._factories.clear()
+        self._stopping = False
         self._mounts = None
         self._server = None
         self._context = None
@@ -405,6 +449,7 @@ class _BufferedCameraFactory(GstRtspServer.RTSPMediaFactory):
                 len(snapshot.packets),
                 snapshot.payload_bytes,
             )
+            del snapshot  # Do not pin the startup window for the entire stream.
             self._stream_buffer(video_source, audio_source, consumer, stop)
         except Exception:
             _log.exception("RTSP media delivery failed for camera %s", self._camera_id)
@@ -443,32 +488,93 @@ class _BufferedCameraFactory(GstRtspServer.RTSPMediaFactory):
             default_duration_ns=AUDIO_FRAME_DURATION_NS,
         )
         after_sequence: int | None = None
+        generation = 0
+        recovering = False
+        discontinuities: set[MediaStreamKind] = set()
+
+        def drop_old(_pad, info):
+            # Each appsrc drains on its own streaming thread. Suppress queued
+            # tails without blocking those threads or flushing RTSP itself.
+            if info.get_buffer().offset < generation:
+                return Gst.PadProbeReturn.DROP
+            return Gst.PadProbeReturn.OK
+
         next_renewal = time.monotonic() + LEASE_RENEW_INTERVAL
         while not stop.is_set():
-            media_read = consumer.buffer.read(
-                after_sequence=after_sequence,
-                timeout=BUFFER_READ_TIMEOUT,
-            )
-            discontinuities = {
-                MediaStreamKind.VIDEO: media_read.resynchronized,
-                MediaStreamKind.AUDIO: media_read.resynchronized,
-            }
+            if time.monotonic() >= next_renewal:
+                if not consumer.renew():
+                    stop.set()
+                    break
+                next_renewal = time.monotonic() + LEASE_RENEW_INTERVAL
+            if recovering:
+                if not consumer.is_current():
+                    stop.set()
+                    break
+                if any(
+                    src.current_state == Gst.State.PAUSED
+                    or src.get_property("current-level-buffers")
+                    for src in (video_source, audio_source)
+                ):
+                    # Advance the reader without feeding a stalled appsrc. Both
+                    # tracks must drain before we can start the new generation.
+                    skipped = consumer.buffer.read(
+                        after_sequence=after_sequence, timeout=PRESSURE_POLL_INTERVAL
+                    )
+                    if skipped.packets:
+                        after_sequence = skipped.packets[-1].sequence
+                    del skipped
+                    stop.wait(PRESSURE_POLL_INTERVAL)
+                    continue
+                media_read = consumer.buffer.read(
+                    after_sequence=None,
+                    timeout=PRESSURE_POLL_INTERVAL,
+                    maximum_age=RESUME_MAXIMUM_AGE,
+                )
+                if not media_read.packets:
+                    continue
+                recovering = False
+                discontinuities.update(MediaStreamKind)
+            else:
+                media_read = consumer.buffer.read(
+                    after_sequence=after_sequence, timeout=BUFFER_READ_TIMEOUT
+                )
+            if media_read.resynchronized:
+                discontinuities.update(MediaStreamKind)
             for packet in media_read.packets:
                 if stop.is_set() or not consumer.is_current():
                     stop.set()
                     break
                 is_video = packet.stream is MediaStreamKind.VIDEO
                 source = video_source if is_video else audio_source
+                if _throttled(source, is_video, len(packet.payload)):
+                    # Give ordinary prebuffer bursts a chance to drain. A
+                    # persistent stall on either track invalidates both queues.
+                    if stop.wait(PRESSURE_POLL_INTERVAL):
+                        break
+                    if _throttled(source, is_video, len(packet.payload)):
+                        recovering = True
+                        after_sequence = media_read.packets[-1].sequence
+                        generation += 1
+                        if generation == 1:
+                            for src in (video_source, audio_source):
+                                src.get_static_pad("src").add_probe(
+                                    Gst.PadProbeType.BUFFER, drop_old
+                                )
+                        break
+                    if not consumer.is_current():
+                        stop.set()
+                        break
                 mapper = video_timestamps if is_video else audio_timestamps
                 duration = VIDEO_FRAME_DURATION_NS if is_video else AUDIO_FRAME_DURATION_NS
                 pts, timestamp_discontinuity = mapper.map(packet.rtp_timestamp)
                 buffer = Gst.Buffer.new_wrapped(packet.payload)
+                buffer.offset = generation
                 buffer.pts = pts
                 buffer.dts = pts
                 buffer.duration = duration
-                if timestamp_discontinuity or discontinuities[packet.stream]:
+                if timestamp_discontinuity or packet.stream in discontinuities:
                     buffer.set_flags(Gst.BufferFlags.DISCONT)
-                    discontinuities[packet.stream] = False
+                    discontinuities.discard(packet.stream)
                 flow = source.emit("push-buffer", buffer)
                 if not gst_push_succeeded(flow):
                     if not stop.is_set():
@@ -481,11 +587,7 @@ class _BufferedCameraFactory(GstRtspServer.RTSPMediaFactory):
                     stop.set()
                     break
                 after_sequence = packet.sequence
-            if not stop.is_set() and time.monotonic() >= next_renewal:
-                if not consumer.renew():
-                    stop.set()
-                    break
-                next_renewal = time.monotonic() + LEASE_RENEW_INTERVAL
+            del media_read  # A stalled reader may spend minutes waiting for a new boundary.
 
     def retire(self) -> None:
         """Fence registration before releasing a mount. Never wait for a join."""
@@ -494,40 +596,46 @@ class _BufferedCameraFactory(GstRtspServer.RTSPMediaFactory):
             for stop in self._workers.values():
                 stop.set()
 
-    def stop_workers(self, *, deadline=None) -> None:
+    def stop_workers(self, *, deadline=None) -> bool:
         self.retire()
         with self._worker_lock:
             workers = tuple(self._workers)
         if deadline is None:
             deadline = time.monotonic() + WORKER_STOP_TIMEOUT
+        complete = True
         for worker in workers:
-            if worker is threading.current_thread():
-                continue
-            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+            if worker is not threading.current_thread():
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
             if worker.is_alive():
+                complete = False
                 _log.warning(
                     "RTSP media worker %s did not stop within %.1f seconds",
                     worker.name,
                     WORKER_STOP_TIMEOUT,
                 )
+        return complete
 
 
-def _join_factories(factories):
-    deadline = time.monotonic() + WORKER_STOP_TIMEOUT
-    for factory in factories:
-        factory.stop_workers(deadline=deadline)
+def _throttled(source, is_video: bool, size: int) -> bool:
+    return (
+        source.current_state == Gst.State.PAUSED
+        or source.get_property("current-level-buffers")
+        >= (VIDEO_QUEUE_BUFFERS if is_video else AUDIO_QUEUE_BUFFERS)
+        or source.get_property("current-level-bytes") + size
+        > (MAX_ACCESS_UNIT_BYTES if is_video else AUDIO_QUEUE_BYTES)
+    )
 
 
 def _passthrough_launch() -> str:
     return (
         "( appsrc name=vsrc is-live=true format=time do-timestamp=false block=false "
+        f"max-buffers={VIDEO_QUEUE_BUFFERS} max-bytes={MAX_ACCESS_UNIT_BYTES} leaky-type=upstream "
         "caps=video/x-h264,stream-format=byte-stream,alignment=au "
-        "! queue max-size-buffers=120 max-size-bytes=0 max-size-time=0 leaky=downstream "
         "! h264parse config-interval=-1 "
         "! rtph264pay name=pay0 pt=96 config-interval=1 "
         "  appsrc name=asrc is-live=true format=time do-timestamp=false block=false "
+        f"max-buffers={AUDIO_QUEUE_BUFFERS} max-bytes={AUDIO_QUEUE_BYTES} leaky-type=upstream "
         "caps=audio/x-opus,channel-mapping-family=0,channels=1,rate=48000 "
-        "! queue max-size-buffers=240 max-size-bytes=0 max-size-time=0 leaky=downstream "
         "! rtpopuspay name=pay1 pt=97 )"
     )
 

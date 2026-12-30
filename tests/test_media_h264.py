@@ -19,7 +19,16 @@ from halo_server.media.h264 import (
 
 
 def encode_source(
-    *, width=320, height=240, fps=15, profile="baseline", level="3.1", frames=3, bframes=0, force=()
+    *,
+    width=320,
+    height=240,
+    fps=15,
+    profile="baseline",
+    level="3.1",
+    frames=3,
+    bframes=0,
+    force=(),
+    gop=None,
 ):
     encoder = av.CodecContext.create("libx264", "w")
     encoder.width, encoder.height = width, height
@@ -29,7 +38,7 @@ def encode_source(
         Fraction(fps),
     )
     encoder.bit_rate, encoder.thread_count = 1000000, 1
-    encoder.gop_size, encoder.max_b_frames = fps * 2, bframes
+    encoder.gop_size, encoder.max_b_frames = gop or fps * 2, bframes
     encoder.options = {
         "profile": profile,
         "level": level,

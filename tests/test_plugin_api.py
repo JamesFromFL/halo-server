@@ -743,7 +743,7 @@ async def test_snapshot_rejects_invalid_query_unknown_camera_and_signed_out_stat
         b"",
         b"not-a-jpeg",
         b"\xff\xd8missing-end",
-        b"\xff\xd8" + b"x" * MAX_SNAPSHOT_BYTES + b"\xff\xd9",
+        pytest.param(b"\xff\xd8" + b"x" * MAX_SNAPSHOT_BYTES + b"\xff\xd9", id="oversize-jpeg"),
     ],
 )
 async def test_snapshot_rejects_empty_malformed_and_oversize_images(tmp_path, image):

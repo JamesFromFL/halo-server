@@ -3,7 +3,7 @@ import { CameraAccessory, type AccessoryIdentity, type MotionState } from "./cam
 import { ProtocolError, type AccountScope, type AccessoryPublicationStatus, type JsonObject, type MediaScope, type PairingIdentity, type PairingStatus, type PairingReveal, type PairingReset } from "./protocol.js";
 import { pairingSnapshot } from "./pairing.js";
 import { pairingRevision } from "./storage.js";
-import { PolicyUnavailableError, REQUEST_TIMEOUT_MS, type AdapterSession } from "./session.js";
+import { PolicyUnavailableError, REQUEST_TIMEOUT_MS, type AdapterSession, type NativeCamera } from "./session.js";
 import type { PairingStore } from "./storage.js";
 
 export interface AccessoryConfigurationPage {
@@ -38,7 +38,8 @@ interface CameraEvent { scope: MediaScope; epoch: string; sequence: number; even
 const MAX_PENDING_PRESSES = 16;
 interface EventSync { scope: AccountScope | null; epoch: string; sequence: number; accepted: boolean; code: string }
 export interface AccessoryManagerOptions {
-  session: Pick<AdapterSession, "cameras" | "inventoryComplete" | "accountScope"> & Partial<Pick<AdapterSession, "camera" | "quiesce" | "isClosed">>;
+  session: Pick<AdapterSession, "cameras" | "inventoryComplete" | "accountScope"> &
+    Partial<Pick<AdapterSession, "inventoryCamera" | "camera" | "quiesce" | "isClosed">>;
   store?: PairingStore;
   publisher?: AccessoryPublisher;
   syncEvents: (scope: AccountScope | null, epoch: string | null, sequence: number) => Promise<JsonObject>;
@@ -72,6 +73,8 @@ export class AccessoryManager {
   private closed = false;
   private failed = false;
   private chain: Promise<void> = Promise.resolve();
+  private reconciling: Promise<void> | null = null;
+  private reconcileAgain = false;
   private closing: Promise<void> | null = null;
   private syncing: Promise<void> | null = null;
   private syncAgain = false;
@@ -288,10 +291,38 @@ export class AccessoryManager {
   }
 
   reconcile(): Promise<void> {
-    const work = this.chain.then(() => this.reconcileNow());
+    // Policy acknowledgements can each refresh inventory during enrollment.
+    // All notices received during a pass share one follow-up over the latest view.
+    this.reconcileAgain = true;
+    if (this.reconciling) return this.reconciling;
+    const work = this.chain.then(async () => {
+      try {
+        while (this.reconcileAgain && !this.closed) {
+          this.reconcileAgain = false;
+          await this.reconcileNow();
+        }
+      } finally { this.reconciling = null; }
+    });
+    this.reconciling = work;
     this.chain = work.catch(error => { if (this.closed) return; this.failed = true; this.invalidate();
       this.options.onFailure?.(error instanceof ProtocolError ? error : new ProtocolError("accessory-reconciliation-failed")); });
     return work;
+  }
+  private currentView(config: Configuration): boolean {
+    const session = this.options.session;
+    return !this.closed && !this.failed && config === this.configuration && config.generation === this.generation &&
+      session.inventoryComplete && sameAccount(config.scope, session.accountScope);
+  }
+  private inventoryCamera(id: string): NativeCamera | undefined {
+    const session = this.options.session;
+    return session.inventoryCamera ? session.inventoryCamera(id) : session.cameras().find(camera => camera.scope.camera_id === id);
+  }
+  private stillCurrent(config: Configuration, scope: MediaScope): boolean {
+    if (!this.currentView(config)) return false;
+    const current = this.inventoryCamera(scope.camera_id);
+    if (current && key(current.scope) === key(scope)) return true;
+    this.reconcileAgain = true;
+    return false;
   }
   private async reconcileNow(): Promise<void> {
     if (this.failed) throw new ProtocolError("accessory-cleanup-pending");
@@ -304,21 +335,15 @@ export class AccessoryManager {
     if (this.pending || config.generation !== this.generation) return;
     const selected = new Map(config.entries.map(entry => [entry.camera_id, entry]));
     for (const [id, managed] of this.managed) {
+      if (this.closed || config !== this.configuration || config.generation !== this.generation) return;
       const identity = selected.get(id);
       if (!identity || !sameIdentity(identity, managed.camera.identity)) await this.retire(id, managed);
     }
-    if (!session.inventoryComplete) return;
-    const cameras = new Map(session.cameras().map(camera => [camera.scope.camera_id, camera]));
-    for (const [id, managed] of this.managed) {
-      const camera = cameras.get(id);
-      if (!camera || !sameAccount(camera.scope, config.scope)) await this.retire(id, managed);
-    }
     for (const identity of config.entries) {
-      if (this.closed || config !== this.configuration || config.generation !== this.generation) return;
       // A preceding camera's policy/retirement await may have replaced the
       // inventory. Native delegates must be born from the current complete view.
-      if (!session.inventoryComplete) return;
-      let camera = session.cameras().find(value => value.scope.camera_id === identity.camera_id);
+      if (!this.currentView(config)) return;
+      let camera = this.inventoryCamera(identity.camera_id);
       let managed = this.managed.get(identity.camera_id);
       if (!camera || !sameAccount(camera.scope, config.scope)) {
         if (managed) await this.retire(identity.camera_id, managed);
@@ -327,13 +352,12 @@ export class AccessoryManager {
       if (managed && (managed.camera.scope.device_generation !== camera.scope.device_generation ||
           !sameAccount(managed.camera.scope, camera.scope))) {
         await this.retire(identity.camera_id, managed); managed = undefined;
-        if (this.closed || config !== this.configuration || config.generation !== this.generation || !session.inventoryComplete) return;
-        camera = session.cameras().find(value => value.scope.camera_id === identity.camera_id);
+        if (!this.currentView(config)) return;
+        camera = this.inventoryCamera(identity.camera_id);
         if (!camera || !sameAccount(camera.scope, config.scope)) continue;
       }
       if (managed && key(managed.camera.scope) !== key(camera.scope)) {
         this.pauseEvents(); this.forgetEvents(identity.camera_id);
-        managed.camera.update(camera);
       }
       if (!managed) {
         const native = this.options.session.camera?.(identity.camera_id);
@@ -347,7 +371,9 @@ export class AccessoryManager {
       } else {
         managed.camera.update(camera);
         await managed.camera.updateAudio(identity.audio ?? null);
+        if (!this.stillCurrent(config, camera.scope)) return;
         await managed.camera.updateRecording(identity.recording ?? null);
+        if (!this.stillCurrent(config, camera.scope)) return;
       }
       try { await managed.camera.synchronizePolicy(); }
       catch (error) {
@@ -358,15 +384,18 @@ export class AccessoryManager {
         this.forgetEvents(identity.camera_id);
         continue;
       }
-      if (this.closed || config !== this.configuration || config.generation !== this.generation) return;
-      const refreshed = this.options.session.cameras().find(value => value.scope.camera_id === identity.camera_id);
-      if (refreshed && refreshed.scope.device_generation === managed.camera.scope.device_generation &&
-          sameAccount(refreshed.scope, managed.camera.scope)) {
-        if (key(refreshed.scope) !== key(managed.camera.scope)) {
-          this.pauseEvents(); this.forgetEvents(identity.camera_id);
-        }
-        managed.camera.update(refreshed);
+      if (!this.currentView(config)) return;
+      // A policy ACK can legitimately advance privacy, never device ownership.
+      const refreshed = this.inventoryCamera(identity.camera_id);
+      if (!refreshed || refreshed.scope.device_generation !== managed.camera.scope.device_generation ||
+          !sameAccount(refreshed.scope, managed.camera.scope)) {
+        this.reconcileAgain = true;
+        return;
       }
+      if (key(refreshed.scope) !== key(managed.camera.scope)) {
+        this.pauseEvents(); this.forgetEvents(identity.camera_id);
+      }
+      managed.camera.update(refreshed);
       if (!managed.published && config.media_ready && this.options.publisher?.mediaReady) {
         const generation = this.generation;
         // Retain the claim even when an asynchronous publish partially fails.
@@ -379,9 +408,14 @@ export class AccessoryManager {
           managed.published = false; managed.listening = false; managed.advertised = false;
           throw error;
         }
-        if (this.closed || generation !== this.generation) await this.retire(identity.camera_id, managed);
+        if (this.closed || generation !== this.generation) {
+          await this.retire(identity.camera_id, managed);
+          return;
+        }
+        if (!this.stillCurrent(config, refreshed.scope)) return;
       }
     }
+    if (!this.currentView(config) || this.reconcileAgain) return;
     this.publicationFenced = false; this.notifyStatus();
     if (!this.closed && this.managed.size && !this.eventSynchronized && !this.syncing) void this.synchronizeEvents().catch(() => {});
   }

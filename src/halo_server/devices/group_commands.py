@@ -404,11 +404,37 @@ class GroupCommands:
             "degraded": total > REPORT_CAPACITY or fresh < total or not self.complete,
         }
 
-    def _reserve_report(self):
-        now = self.provider._monotonic()
+    def _report_budget_at(self, now):
         while self._report_requests and self._report_requests[0] <= now - 60:
             self._report_requests.popleft()
-        if now < self._report_retry_at or len(self._report_requests) >= REPORTS_PER_MINUTE:
+        if len(self._report_requests) >= REPORTS_PER_MINUTE:
+            oldest = self._report_requests[0]
+            available = oldest + 60
+            # Rounding must not schedule a wake just inside the same window.
+            if available - 60 < oldest:
+                available = math.nextafter(available, math.inf)
+            return max(self._report_retry_at, available)
+        return self._report_retry_at
+
+    def next_report_at(self, started):
+        # Leave a polling interval in hand before expiry. If a batch ran out
+        # of quota, wake as individual slots reopen for the oldest reports.
+        now = self.provider._monotonic()
+        budget = self._report_budget_at(now)
+        due = started + REPORT_INTERVAL
+        for key, row in self._groups.items():
+            if row.pending or key in self._reads or not self._fresh_inventory(row):
+                continue
+            if row.last_attempt is None and budget > now:
+                due = min(due, max(row.retry_at, budget))
+            elif row.report_clock is not None and row.error is None:
+                deadline = row.report_clock + REPORT_MAX_AGE - REPORT_INTERVAL
+                due = min(due, max(row.retry_at, deadline))
+        return max(now, due, budget)
+
+    def _reserve_report(self):
+        now = self.provider._monotonic()
+        if now < self._report_budget_at(now):
             return False
         self._report_requests.append(now)
         return True

@@ -43,6 +43,7 @@ const monitoring: NoncameraState = {
 };
 const snapshot = {
   schema: 1,
+  cursor: 'web-one:1',
   web: { observation_age_seconds: 0, boot_id: 'web-one', observed_at: 10 },
   daemon: { available: true, stale: false, observed_at: 10, error: null },
   state: {

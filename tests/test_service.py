@@ -2143,7 +2143,8 @@ async def test_plugin_revocation_rotates_rtsp_credentials(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_plugin_revocation_stops_rtsp_gateway_when_rotation_fails(tmp_path):
+@pytest.mark.parametrize("stop_fails", [True, False])
+async def test_plugin_revocation_stops_rtsp_gateway_when_rotation_fails(tmp_path, stop_fails):
     paths = ServerPaths(tmp_path / "state", tmp_path / "runtime")
     service = HaloService(
         paths,
@@ -2156,15 +2157,22 @@ async def test_plugin_revocation_stops_rtsp_gateway_when_rotation_fails(tmp_path
     )
     pairing = await service.handle_admin("plugin_pair", {"label": "Scrypted"})
     service._rtsp_gateway.rotation_error = RuntimeError("rotation failed")
+    if stop_fails:
+
+        def stop():
+            raise RuntimeError("worker still running")
+
+        service._rtsp_gateway.stop = stop
 
     with pytest.raises(
         AdminProtocolError,
         match="media credentials could not be revoked safely",
-    ):
+    ) as failure:
         await service.handle_admin(
             "plugin_revoke",
             {"client_id": pairing["client"]["id"]},
         )
 
     assert service._rtsp_gateway.rotations == 1
-    assert service._rtsp_gateway.stopped is True
+    assert service._rtsp_gateway.stopped is not stop_fails
+    assert ("shutdown is incomplete" if stop_fails else "gateway was stopped") in str(failure.value)

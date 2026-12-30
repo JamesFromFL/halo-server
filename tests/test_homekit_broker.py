@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import asdict
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -77,6 +78,46 @@ async def test_default_selection_never_grants_camera_authority(tmp_path):
         assert page["total"] == 0 and page["complete"]
         assert not service.homekit.inventory().cameras
         assert client.submissions == 0 and not service._media_sessions
+    finally:
+        await broker.retired(boot)
+
+
+@pytest.mark.asyncio
+async def test_duplicate_refresh_preserves_exact_cursor_and_encodes_normal_pages_once(
+    tmp_path, monkeypatch
+):
+    cameras = [Camera(str(index)) for index in range(40)]
+    broker, boot, peer, _, _, _ = await setup_broker(tmp_path, cameras=cameras)
+    encode = Mock(wraps=encode_frame)
+    monkeypatch.setattr("halo_server.homekit.broker.encode_frame", encode)
+    try:
+        account = peer.messages[-1][1]["scope"]
+        poll = {"scope": account, "revision": 0, "cursor": None}
+        first = await broker.request(request(boot, "inventory_request", poll))
+        cursor = first["next_cursor"]
+        assert cursor and len(first["devices"]) == 32
+        original = broker._pages[cursor]
+        await broker.refresh()
+        assert peer.messages[-1][1] == {"scope": account, "revision": first["revision"]}
+        assert broker._pages[cursor] == original
+        resume = poll | {"revision": first["revision"], "cursor": cursor}
+        second = await broker.request(request(boot, "inventory_request", resume))
+        assert second["next_cursor"] is None and len(second["devices"]) == 8
+        assert (
+            len({row["scope"]["camera_id"] for row in first["devices"] + second["devices"]}) == 40
+        )
+        assert encode.call_count == 2
+        replay = await broker.request(request(boot, "inventory_request", resume))
+        assert replay["kind"] == "error" and replay["payload"]["code"] == "stale-scope"
+
+        first = await broker.request(request(boot, "inventory_request", poll))
+        cameras[0].name = "changed"
+        await broker.refresh()
+        assert not broker._pages
+        stale = await broker.request(
+            request(boot, "inventory_request", resume | {"cursor": first["next_cursor"]})
+        )
+        assert stale["kind"] == "error" and stale["payload"]["code"] == "stale-scope"
     finally:
         await broker.retired(boot)
 

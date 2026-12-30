@@ -144,8 +144,10 @@ sudo dnf install python3-gobject gstreamer1-rtsp-server \
   gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free
 ```
 
-RTSP checks for `appsrc`, `queue`, `h264parse`, `rtph264pay` and `rtpopuspay` at
-startup. Ubuntu 22.04's default Python 3.10 is below Halo's minimum. Experimental
+RTSP checks for `appsrc`, `h264parse`, `rtph264pay` and `rtpopuspay` at startup.
+It uses GStreamer's bounded appsrc queues (1.20 or newer). After a sustained
+stall, both tracks resume from a decodable keyframe at most one second old.
+Ubuntu 22.04's default Python 3.10 is below Halo's minimum. Experimental
 macOS compatibility work uses Homebrew `gstreamer` and matching Python with
 `--system-site-packages`; check Python's version and imports of both `Gst` and
 `GstRtspServer`. This does not qualify native HomeKit or managed macOS services.
@@ -372,6 +374,14 @@ unknown rather than becoming fabricated closed, dry, disarmed or off states.
 Non-camera services use Halo Bridge. Unknown hardware can remain visible without
 invented controls. Generic switches/outlets, locks, valves, thermostats, newer
 Chimes and access-control products require model-specific support.
+
+At the 1,024-device catalog limit, a complete inventory can still mark old
+devices absent. Halo keeps their identities for review and reports partial
+inventory while replacements await space. Use `halo-server homekit retention catalog`
+to review absent devices. Check `halo-server homekit retention bridge` for enrolled
+children before reclaiming any identities. After space is reclaimed, the
+next inventory can admit replacements. A partial discovery cannot establish
+that a device was removed.
 
 Normal alarm controls require opt-in, owner-role evidence and fresh panel state.
 Halo also checks each supported smoke and carbon monoxide channel on that base

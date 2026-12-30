@@ -170,6 +170,7 @@ class _ServiceIntercomStream(PluginIntercomStream):
         self._session = session
         self._admission = admission
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
 
     def _current(self) -> bool:
         return (
@@ -211,14 +212,21 @@ class _ServiceIntercomStream(PluginIntercomStream):
         return renewed and self._current()
 
     async def close(self) -> None:
-        if self._closed:
-            return
+        # Revocation cancels request handlers, including handlers already in
+        # their finally block. Fence writes now and let the service own release.
         self._closed = True
-        await self._service._close_plugin_intercom(
-            self._camera_id,
-            self._lease_id,
-            self._session,
-        )
+        task = self._close_task
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+            task = asyncio.create_task(
+                self._service._close_plugin_intercom(
+                    self._camera_id, self._lease_id, self._session
+                ),
+                name="intercom-release",
+            )
+            self._close_task = task
+            self._service._media_tasks.add(task)
+            task.add_done_callback(self._service._media_task_done)
+        await asyncio.shield(task)
 
 
 class HaloService:
@@ -1232,12 +1240,18 @@ class HaloService:
             try:
                 await asyncio.to_thread(self._rtsp_gateway.rotate_credentials)
             except Exception as exc:
-                with contextlib.suppress(Exception):
+                try:
                     await asyncio.to_thread(self._rtsp_gateway.stop)
+                except Exception as stop_error:
+                    raise AdminProtocolError(
+                        "plugin_revocation_failed",
+                        "Plugin media credentials could not be revoked safely. "
+                        "Media gateway shutdown is incomplete.",
+                    ) from stop_error
                 raise AdminProtocolError(
                     "plugin_revocation_failed",
-                    "Plugin media credentials could not be revoked safely; "
-                    "the media gateway was stopped",
+                    "Plugin media credentials could not be revoked safely. "
+                    "The media gateway was stopped.",
                 ) from exc
         await self._refresh_plugin_clients()
         return {
@@ -2436,6 +2450,8 @@ class HaloService:
     ) -> None:
         async with self._camera_media_lock(camera_id):
             await owned_thread(session.release, lease_id)
+            if session.intercom_generation(lease_id) is not None:
+                raise RuntimeError("intercom lease is still active after release")
             if self._intercom_leases.get(camera_id) == lease_id:
                 self._intercom_leases.pop(camera_id, None)
             _log.info("Halo intercom service lease released camera_id=%s", camera_id)

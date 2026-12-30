@@ -221,7 +221,11 @@ class HomeKitBroker:
             if self.boot_id != boot:
                 return
         inventory = await self.controller.reconcile()
-        self._pages.clear()
+        # Duplicate notices can arrive between pages. A cursor remains usable
+        # only for the exact same immutable inventory and original deadline.
+        for cursor, (snapshot, _, _) in tuple(self._pages.items()):
+            if snapshot != inventory:
+                self._pages.pop(cursor)
         if self.boot_id == boot:
             await self.runtime.send(
                 "inventory_reset",
@@ -390,8 +394,8 @@ class HomeKitBroker:
                 updated = await self.controller.update_policy(boot, scope, policy)
             except HomeKitOperationError as exc:
                 return {"scope": data["scope"], "accepted": False, "code": _code(exc)}
-            self._pages.clear()
             if updated != scope:
+                self._pages.clear()
                 self._changed()
             return {"scope": data["scope"], "accepted": True, "code": "ok"}
         if kind in {"lease_request", "lease_renew", "lease_stop", "talkback_request"}:
@@ -1096,22 +1100,31 @@ class HomeKitBroker:
             "complete": inventory.complete,
             "devices": [],
         }
-        end = offset
-        for camera in inventory.cameras[offset : offset + MAX_INVENTORY_PAGE]:
+        devices = [
+            _device_dict(camera)
+            for camera in inventory.cameras[offset : offset + MAX_INVENTORY_PAGE]
+        ]
+        # A normal page needs one encoding. If the wire byte limit wins,
+        # find the largest encodable prefix without serializing every prefix.
+        lower, upper = 0, len(devices)
+        size = upper
+        while lower < upper:
             candidate = payload | {
-                "devices": payload["devices"] + [_device_dict(camera)],
-                "next_cursor": continuation if end + 1 < len(inventory.cameras) else None,
+                "devices": devices[:size],
+                "next_cursor": continuation if offset + size < len(inventory.cameras) else None,
             }
             try:
                 encode_frame({**envelope, "kind": "inventory_page", "payload": candidate})
             except HomeKitProtocolError:
-                if not payload["devices"]:
+                if size == 1:
                     raise
-                break
-            payload = candidate
-            end += 1
+                upper = size - 1
+            else:
+                payload = candidate
+                lower = size
+            size = (lower + upper + 1) // 2
+        end = offset + lower
         if end < len(inventory.cameras):
-            payload["next_cursor"] = continuation
             while len(self._pages) >= MAX_CURSOR_PAGES:
                 self._pages.popitem(last=False)
             self._pages[continuation] = inventory, end, now + CURSOR_SECONDS

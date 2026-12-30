@@ -318,6 +318,81 @@ test("absolute monotonic deadlines reject motion and doorbells already delayed b
   await value.manager.close();
 });
 
+for (const count of [7, 32, 64, 96]) {
+  test(`enrolling ${count} cameras coalesces inventory callbacks into one follow-up pass`, async context => {
+    const boot = randomUUID(), pages = Math.ceil(count / 32);
+    const devices = Array.from({length: count}, (_, i) => camera({scope: {...scope, camera_id: String(i)}}));
+    const entries = devices.map(({scope}, i) => ({...identity, camera_id: scope.camera_id, accessory_id: randomUUID(),
+      username: `02:11:22:33:44:${i.toString(16).padStart(2, "0").toUpperCase()}`}));
+    const cursors = Array.from({length: pages - 1}, () => randomUUID() as string);
+    let requests = 0, policies = 0;
+    const session = new AdapterSession(boot, {
+      onInventory() { void manager.reconcile(); },
+      async send(request) {
+        if (request.kind === "inventory_request") {
+          requests++;
+          const index = request.payload.cursor === null ? 0 : cursors.indexOf(request.payload.cursor as string) + 1;
+          await session.receive({...request, kind: "inventory_page", payload: {scope: account, revision: policies + 1,
+            total: count, complete: true, cursor: request.payload.cursor, next_cursor: cursors[index] ?? null,
+            devices: devices.slice(32 * index, 32 * index + 32)}});
+        } else {
+          assert.equal(request.kind, "policy_update");
+          const scope = request.payload.scope as MediaScope;
+          devices[Number(scope.camera_id)]!.scope.privacy_generation++;
+          policies++;
+          await session.receive({...request, kind: "policy_ack", payload: {scope, accepted: true, code: "ok"}});
+        }
+      },
+    });
+    const manager = new AccessoryManager({session, store: {preflight() {}, close() {}} as unknown as PairingStore,
+      publisher: new FakePublisher(), onStatus: async () => {},
+      syncEvents: async () => ({scope: account, epoch: "setup", sequence: 0, accepted: true, code: "ok"})});
+    context.after(async () => { await manager.close(); session.close(); });
+    const passes = context.mock.method(CameraAccessory.prototype, "synchronizePolicy");
+    const lists = context.mock.method(session, "cameras"), lookups = context.mock.method(session, "inventoryCamera");
+    await session.receive({v: 1, boot_id: boot, request_id: randomUUID(), kind: "inventory_reset",
+      payload: {scope: account, revision: 1}});
+    await tick();
+    const start = performance.now();
+    for (let i = 0; i < pages; i++) await manager.configure(page({page_index: i, total_pages: pages,
+      entries: entries.slice(32 * i, 32 * i + 32), media_ready: true}));
+    await tick();
+    const elapsed = Math.round(performance.now() - start);
+    const clones = lists.mock.callCount() * count + lookups.mock.callCount();
+    context.diagnostic(`${count} cameras, ${clones} copies from inventory lookups, ${requests} pages, ${elapsed} ms to next turn`);
+    assert.ok(clones <= 12 * count);
+    assert.ok(passes.mock.callCount() <= 2 * count);
+    assert.ok(requests <= pages * (count + 1));
+    assert.equal(policies, count);
+    assert.equal(manager.publicationStatus!.advertised, count);
+    assert.deepEqual(manager.accessories().map(camera => camera.scope), devices.map(camera => camera.scope));
+  });
+}
+
+for (const stage of ["updateAudio", "updateRecording", "synchronizePolicy", "publish"] as const) {
+  test(`a replacement during ${stage} cannot publish or retain the stale camera`, async context => {
+    const publisher = new FakePublisher(), value = harness({publisher});
+    context.after(async () => value.manager.close());
+    await value.manager.configure(page());
+    const original = value.manager.accessories()[0]!;
+    const replace = () => value.setCamera(camera({scope: {...scope, device_generation: 2}}));
+    if (stage === "publish") {
+      const publish = publisher.publish.bind(publisher);
+      context.mock.method(publisher, "publish", async (camera: CameraAccessory) => {
+        await publish(camera);
+        if (camera === original) replace();
+      });
+    } else context.mock.method(original, stage, async () => { replace(); });
+    await value.manager.configure(page({generation: 2, media_ready: true}));
+    assert.equal(original.isRetired, true);
+    assert.equal(value.manager.publishedCount, 1);
+    assert.equal(value.manager.accessories()[0]!.scope.device_generation, 2);
+    assert.equal(publisher.published.includes(original), stage === "publish");
+    assert.equal(publisher.unpublished.includes(original), stage === "publish");
+    assert.equal(value.manager.publicationStatus!.advertised, 1);
+  });
+}
+
 test("unrelated battery refresh preserves one motion assertion and fresh presses across pagination and sync ACK", async context => {
   const boot = randomUUID(), cursor = randomUUID(), secondPage = deferred<void>(), ack = deferred<void>();
   const front = camera(), rear = camera({scope: {...scope, camera_id: "rear", device_generation: 2},

@@ -307,13 +307,11 @@ class KeypadCoordinator:
         catalog = self.monitor._catalog
         if catalog is None:
             return None
-        return next(
-            (
-                row
-                for row in catalog.snapshot(now=self.monitor._clock(), max_age=360)["devices"]
-                if row["id"] == device_id
-            ),
-            None,
+        return (
+            catalog.bridge_row(
+                device_id, now=self.monitor._clock(), max_age=360, fields={"keypad_brightness"}
+            )
+            or None
         )
 
     def _scope(self, profile_id, account_generation):

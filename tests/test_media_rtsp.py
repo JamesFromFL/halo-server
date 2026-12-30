@@ -41,6 +41,106 @@ def test_rtsp_launch_parses_with_installed_gstreamer():
     pipeline.set_state(Gst.State.NULL)
 
 
+@pytest.mark.parametrize("stall", ["paused", "slow-video", "slow-audio", "shutdown"])
+def test_appsrc_pressure_bounds_both_tracks_and_rejoins_at_a_fresh_idr(monkeypatch, stall):
+    gst = rtsp.Gst
+    gst.init(None)
+    # Stall real appsrc streaming threads at the parser/payloader inputs.
+    sink = " ! fakesink sync=false async=false "
+    launch = _passthrough_launch()[1:-1].replace("  appsrc name=asrc", sink + "appsrc name=asrc")
+    pipeline = gst.parse_launch(launch + sink)
+    sources = {"video": pipeline.get_by_name("vsrc"), "audio": pipeline.get_by_name("asrc")}
+    paused = stall in ("paused", "shutdown")
+    release, stopped, closed = Event(), Event(), Event()
+    throttled, recovering, renewed = Event(), Event(), Event()
+    observed = {track: [] for track in sources}
+    arrived = {track: Event() for track in sources}
+
+    def observe(_pad, info, track):
+        if release.is_set():
+            buf = info.get_buffer()
+            observed[track].append(
+                (buf.extract_dup(0, buf.get_size()), buf.has_flags(gst.BufferFlags.DISCONT))
+            )
+            arrived[track].set()
+        elif stall == "slow-" + track:
+            release.wait(3)
+        return gst.PadProbeReturn.DROP
+
+    for track, source in sources.items():
+        source.get_static_pad("src").get_peer().add_probe(gst.PadProbeType.BUFFER, observe, track)
+    now = 10.0
+    history = EncodedMediaBuffer(clock=lambda: now, max_duration=60)
+    old, delta, fresh = _h264_packets(frame_count=3, keyframe_interval=2)
+    history.append_video(old, 0)
+    for index in range(1, 451):
+        history.append_video(delta.ljust(8192, b"\0"), index * 3000)
+        last = history.append_audio(b"old", index * 960)
+    read = history.read
+
+    def track_read(**kwargs):
+        if kwargs["after_sequence"] == last.sequence:
+            throttled.set()
+        if kwargs.get("maximum_age") is not None:
+            recovering.set()
+        return read(**kwargs)
+
+    monkeypatch.setattr(history, "read", track_read)
+    monkeypatch.setattr(rtsp, "LEASE_RENEW_INTERVAL", 0.01)
+    monkeypatch.setattr(rtsp, "BUFFER_READ_TIMEOUT", 0.1)
+    consumer = BufferedMediaConsumer(
+        buffer=history,
+        renew_callback=lambda: renewed.set() or True,
+        close_callback=closed.set,
+    )
+    factory = rtsp._BufferedCameraFactory("42", lambda _: consumer)
+    worker = Thread(
+        target=factory._prepare_and_stream, args=(sources["video"], sources["audio"], stopped)
+    )
+    try:
+        state = gst.State.PAUSED if paused else gst.State.PLAYING
+        pipeline.set_state(state)
+        assert pipeline.get_state(gst.SECOND)[1] == state
+        worker.start()
+        assert throttled.wait(1) and renewed.wait(1)
+        for track, source in sources.items():
+            level = source.get_property("current-level-bytes")
+            assert level <= source.get_property("max-bytes")
+            assert source.get_property("current-level-buffers") <= source.get_property(
+                "max-buffers"
+            )
+            if paused:
+                assert level == 0
+            elif stall == "slow-" + track:
+                assert level > 0
+        now += 30
+        if stall == "shutdown":
+            stopped.set()
+            assert closed.wait(0.5)
+            return
+        release.set()
+        pipeline.set_state(gst.State.PLAYING)
+        assert recovering.wait(1)
+        history.append_audio(b"before-idr", 500 * 960, received_at=now - 0.5)
+        history.append_video(delta, 500 * 3000, received_at=now - 0.5)
+        boundary = history.append_video(fresh, 501 * 3000, received_at=now - 0.25)
+        assert arrived["video"].wait(1)
+        assert now - boundary.received_at <= rtsp.RESUME_MAXIMUM_AGE
+        assert {5, 7, 8} <= h264_nal_types(fresh)
+        assert observed["video"] == [(fresh, True)]
+        # First audio arrives in a later read and still needs DISCONT.
+        history.append_audio(b"after-idr", 501 * 960)
+        assert arrived["audio"].wait(1)
+        assert observed["audio"] == [(b"after-idr", True)]
+    finally:
+        stopped.set()
+        release.set()
+        if worker.ident is not None:
+            worker.join(2)
+        pipeline.set_state(gst.State.NULL)
+    assert closed.is_set() and not worker.is_alive()
+
+
 def test_rtsp_factory_requires_interleaved_tcp_transport():
     factory = rtsp._BufferedCameraFactory("42", lambda _camera_id: None)
 
@@ -65,6 +165,19 @@ def test_rtsp_gateway_fails_fast_when_required_gstreamer_element_is_missing(monk
     with pytest.raises(rtsp.RtspGatewayError, match="h264parse"):
         gateway.start()
 
+    assert gateway.bound_port is None
+
+
+def test_rtsp_rejects_appsrc_without_queue_limits_before_binding(monkeypatch):
+    gateway = RtspMediaGateway(host="127.0.0.1", port=0, open_consumer=lambda _id: None)
+
+    class OlderSource:
+        def find_property(self, name):
+            return None if name == "max-buffers" else object()
+
+    monkeypatch.setattr(rtsp.Gst.ElementFactory, "make", lambda name: OlderSource())
+    with pytest.raises(rtsp.RtspGatewayError, match="appsrc 1.20"):
+        gateway.start()
     assert gateway.bound_port is None
 
 
@@ -251,6 +364,92 @@ def test_rtsp_descriptor_does_not_wait_for_consumer_release(operation):
     opened.clear()
     factory._on_media_configure(None, _media())
     assert not opened.is_set()
+
+
+@pytest.mark.parametrize("operation", ["remove", "rotate", "stop"])
+@pytest.mark.parametrize("phase", ["open", "renew", "close"])
+def test_rtsp_retries_timed_out_workers_before_reporting_shutdown(monkeypatch, operation, phase):
+    entered, resume = Event(), Event()
+    closed = []
+    monkeypatch.setattr(rtsp, "WORKER_STOP_TIMEOUT", 0.08)
+    monkeypatch.setattr(rtsp, "LEASE_RENEW_INTERVAL", 0)
+
+    def hold(stage):
+        if stage == phase:
+            entered.set()
+            assert resume.wait(3)
+        return True
+
+    def close():
+        hold("close")
+        closed.append(True)
+
+    def open_consumer(_):
+        hold("open")
+        return BufferedMediaConsumer(
+            buffer=SimpleNamespace(
+                wait_until_ready=lambda seconds: True,
+                snapshot=lambda: SimpleNamespace(packets=(), payload_bytes=0),
+                read=lambda **kwargs: SimpleNamespace(packets=(), resynchronized=False),
+            ),
+            renew_callback=lambda: hold("renew") and phase != "close",
+            close_callback=close,
+        )
+
+    gateway = RtspMediaGateway(host="127.0.0.1", port=0, open_consumer=open_consumer)
+    gateway.start(["42"])
+    factory = gateway._factories["42"]
+    factory._on_media_configure(None, _media())
+    action = {
+        "remove": lambda: gateway.sync_cameras([]),
+        "rotate": gateway.rotate_credentials,
+        "stop": gateway.stop,
+    }[operation]
+    try:
+        assert entered.wait(1)
+        worker = next(iter(factory._workers))
+        with pytest.raises(rtsp.RtspGatewayError, match="worker cleanup is incomplete"):
+            action()
+        assert factory in gateway._retiring
+        assert (gateway.stream_descriptor("42") is not None) == (operation == "rotate")
+        with pytest.raises(rtsp.RtspGatewayError, match="worker cleanup is incomplete"):
+            gateway.stop()
+        assert factory in gateway._retiring and worker.is_alive() and not closed
+        assert gateway.stream_descriptor("42") is None
+        with pytest.raises(rtsp.RtspGatewayError, match="shutdown is incomplete"):
+            gateway.start(["42"])
+    finally:
+        resume.set()
+        gateway.stop()
+    assert not gateway._retiring and not gateway._factories
+    assert not worker.is_alive() and closed == [True]
+    gateway.stop()
+
+
+def test_rtsp_stop_reaches_gateway_thread_even_before_loop_run(monkeypatch):
+    entered, resume = Event(), Event()
+    gateway = RtspMediaGateway(host="127.0.0.1", port=0, open_consumer=lambda _: None)
+    run = gateway._run_loop
+
+    def delayed_start():
+        entered.set()
+        assert resume.wait(2)
+        run()
+
+    monkeypatch.setattr(rtsp, "WORKER_STOP_TIMEOUT", 0.1)
+    monkeypatch.setattr(gateway, "_run_loop", delayed_start)
+    gateway.start()
+    thread = gateway._thread
+    try:
+        assert entered.wait(1)
+        with pytest.raises(rtsp.RtspGatewayError, match="did not stop"):
+            gateway.stop()
+        resume.set()
+        thread.join(1)
+        assert not thread.is_alive()
+    finally:
+        resume.set()
+        gateway.stop()
 
 
 def test_rtsp_gateway_starts_syncs_and_returns_ephemeral_digest_url():

@@ -8,6 +8,7 @@ import {
   needsAttention,
   pairingIdentity,
   selectionBody,
+  stateSequence,
   tri,
   validState,
   samePairingScope,
@@ -42,8 +43,27 @@ const state = {
     devices: [],
     activity: { entries: [] },
   },
-  cursor: 1,
+  cursor: 'web-one:1',
 } as unknown as StateEnvelope;
+test('dashboard sequences are numeric and tied to the current boot', () => {
+  assert.ok(
+    stateSequence({ ...state, cursor: 'web-one:10' }) >
+      stateSequence({ ...state, cursor: 'web-one:9' }),
+  );
+  for (const cursor of [
+    null,
+    1,
+    '1',
+    'other:2',
+    'web-one:0',
+    'web-one:-1',
+    'web-one:1e3',
+    'web-one:01',
+    'web-one:9007199254740992',
+  ]) {
+    assert.equal(validState({ ...state, cursor }), false);
+  }
+});
 test('stale/disconnected data never appears current and unknown is not false', () => {
   assert.equal(isFresh(state, true, 10_000, 12_000), true);
   assert.equal(isFresh(state, false, 10_000, 12_000), false);

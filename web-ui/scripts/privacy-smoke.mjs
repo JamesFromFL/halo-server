@@ -56,11 +56,12 @@ const camera = () => ({
     recording_audio_active: false,
   },
 });
+let stateSequence = 0;
 function snapshot() {
   const now = Date.now() / 1000;
   return {
     schema: 1,
-    cursor: String(Date.now()),
+    cursor: 'fixture-web:' + ++stateSequence,
     web: { observation_age_seconds: 0, boot_id: 'fixture-web', observed_at: now },
     daemon: { available: true, stale: false, observed_at: now, error: null },
     state: {

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_hash": "8d011d697f7407b252eae7edd9796a27c7a6dae16c61ab3e36ed2de3189d971a",
+  "source_hash": "f9fb8db7a34eb8c5c4eb0bcb0221a7c5d68e87e6a6e4fcbaf1c9b9a89b25579b",
   "source_files": [
     {
       "path": ".prettierignore",
@@ -36,11 +36,11 @@
     },
     {
       "path": "scripts/alarm-smoke.mjs",
-      "sha256": "6b005380589b8c01ffb54d3ba72681d4e9abec4e1c42bbfc5ad48c897365dc8c"
+      "sha256": "33653f7c4105198772e78fd4308f5a2925c3fdaece3e944af0c36be5c701c4c3"
     },
     {
       "path": "scripts/bridge-homekit-smoke.mjs",
-      "sha256": "6605e672fe3fc8320405f556bb7ab6da28e15ad993eec2839f51ef6e9b7dc5c8"
+      "sha256": "744b28df5a9ecfa20e8d47c73dec4fbcee2f2a61821c4e70a19d05334777b95d"
     },
     {
       "path": "scripts/browser-engine.mjs",
@@ -56,11 +56,11 @@
     },
     {
       "path": "scripts/camera-light-smoke.mjs",
-      "sha256": "496b2e3b9576f8c3444217020f89fba03cd45734bd5af89e8759d56b9bdcf722"
+      "sha256": "8a89165467497bd109e972c6bbade7976381837ca8e566636e7937e5cae17394"
     },
     {
       "path": "scripts/chime-smoke.mjs",
-      "sha256": "c9f687e0b9c0d3c9ebea3d058e1ea4c450262334959b9bee098f6eb69be82c5d"
+      "sha256": "7310c214c92d3602abfe4a12957beb7ee32524bdba8296ee245fb48a7f77dbe3"
     },
     {
       "path": "scripts/group-smoke.mjs",
@@ -68,7 +68,7 @@
     },
     {
       "path": "scripts/keypad-smoke.mjs",
-      "sha256": "1f6ef025dc692d8fdca25d834ac0205f6f20cc1b61f527fe880b3f4702be1747"
+      "sha256": "b9ff9d6c74bea188b4d1110f032dd4198e7c3376d8af42a17f6cfb52128e3617"
     },
     {
       "path": "scripts/licenses.mjs",
@@ -76,15 +76,15 @@
     },
     {
       "path": "scripts/light-smoke.mjs",
-      "sha256": "aa4e157ef1088fee154b6aaccec2649fd83ca0f1996dc4a32913ab4c70b263ab"
+      "sha256": "c9e93cb8f3bb5a6381269ad7827a097696f1af4b43648c05a7124f8f2d75016a"
     },
     {
       "path": "scripts/noncamera-smoke.mjs",
-      "sha256": "493d5e5c48f78ba43e43e549b815edac546369a63a9599fd22cd5f9672f27ed0"
+      "sha256": "5868da0005ecabf455f2d5a0566cae6a3b244f72a81fc5733be63ef579f6640b"
     },
     {
       "path": "scripts/pages-smoke.mjs",
-      "sha256": "84447afc5a99559fb919b06bdcea61aa6032d7ad3ece04a10c20932895a6f07a"
+      "sha256": "7fbfd9bc66bc6d3ef9ac4e962896cd3ad7a3a4c3b0efd78d1f8b9afe553c67ee"
     },
     {
       "path": "scripts/pairing-smoke.mjs",
@@ -92,11 +92,11 @@
     },
     {
       "path": "scripts/privacy-smoke.mjs",
-      "sha256": "f8a327e34f6b0428e47ccb432bd517eb813af0785e21ff9557ae391257ae7c8e"
+      "sha256": "061e12afbea387b75ea1885e5b409a56610ceeaf143024dc52433189179af0c2"
     },
     {
       "path": "scripts/shell-smoke.mjs",
-      "sha256": "05922c0c9fa692da6fefe4bec346aa39afd8281856f4510c3eb1612d5a43e303"
+      "sha256": "688302198209e266106de794e980b0e9afbf992412a0ff357d23b74b246edf44"
     },
     {
       "path": "scripts/upgrade-smoke.mjs",
@@ -104,7 +104,7 @@
     },
     {
       "path": "src/App.svelte",
-      "sha256": "a1a9c1c1562c2016a470b615b4822467025980dc1292b0bf586b1366ffc74545"
+      "sha256": "68ca6e94af381a09b0380c65cece24c86d7bfa42c6daadc921a275ca87e8308b"
     },
     {
       "path": "src/Root.svelte",
@@ -208,7 +208,7 @@
     },
     {
       "path": "src/lib/model.ts",
-      "sha256": "013d1ec140fc7b36f11b801cf669cc298bceaa649a9e595a69caf922b07c6ba1"
+      "sha256": "07f78cbbce7d8859c00a973ddb1bec15cd8e4076f40db79b32b09c8ebafffbe8"
     },
     {
       "path": "src/lib/noncamera.ts",
@@ -232,7 +232,7 @@
     },
     {
       "path": "src/lib/types.ts",
-      "sha256": "246bb2b72ec730ebc2d44825ce4f3d2d1b0b6540ef63b6d51577032674264b79"
+      "sha256": "b9f3efac117ce7f0792c5f68ad577047bca60313063a1871ede40870d2ff63b7"
     },
     {
       "path": "src/main.ts",
@@ -308,11 +308,11 @@
     },
     {
       "path": "tests/model.test.ts",
-      "sha256": "9dcfa59c3b5047b70f1bd35e1e6c1e3d052728401f2c5fc6ce8dd4da1613a7fa"
+      "sha256": "c581d08683315be6aad88c4a6dcd8ba9036e9d81e3d3ef5ef695ed908b4340ee"
     },
     {
       "path": "tests/noncamera.test.ts",
-      "sha256": "2582b3e590657eaeba79b27b0cfd8aa4e12ae7c7bb89e1545ecc9804c84a6b68"
+      "sha256": "b5818ba954322d450c8f1904d4825d66f90a798c154aac5b8174f5d65f4c45f9"
     },
     {
       "path": "tests/password.test.ts",
@@ -341,12 +341,12 @@
       "sha256": "27b3a540203dab45ee90ade440f4840b513dd2055969a84a9ebccb561fd14799"
     },
     {
-      "path": "assets/index-CokvtHF3.css",
-      "sha256": "ae72a099b645366507d6c4b29b7963f1f3ba17de9f6f3b67c091c160b63970de"
+      "path": "assets/index-00oFDk93.js",
+      "sha256": "7ae59b601cb789001527860d8bfcba4a42672b3d3877d950fb63b38aed8c2f36"
     },
     {
-      "path": "assets/index-DE2HS9ls.js",
-      "sha256": "1df6a1b7ce6e856f1a8aff87d9992b2a55c027c6bc70209c1a90cad970489833"
+      "path": "assets/index-CokvtHF3.css",
+      "sha256": "ae72a099b645366507d6c4b29b7963f1f3ba17de9f6f3b67c091c160b63970de"
     },
     {
       "path": "halo.png",
@@ -354,7 +354,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "7f9e9c839c6f588d3ea5b674fecb5b1333668e730680bab35a179733536796fa"
+      "sha256": "ef930a78f783d699105ea91b87701c81a3b840859a3a33b903ac7a60b11e0bf2"
     }
   ]
 }

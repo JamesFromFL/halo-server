@@ -238,6 +238,47 @@ class TestNested:
     } in warnings
 
 
+def test_rejects_oversized_explicit_ids_without_printing_the_payload():
+    path = "tests/test_account.py"
+    huge = f"{path}::test_value[{'x' * 1024}]"
+    with pytest.raises(ValueError, match="short explicit") as error:
+        module.partition([*ITEMS, (huge, path)])
+    assert huge not in str(error.value)
+
+
+def test_large_payload_ids_stay_small_unique_and_exact_across_ci_processes(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "conftest.py").write_bytes(Path(__file__).with_name("conftest.py").read_bytes())
+    for name in ("homekit", "media", "web"):
+        (tests / f"test_{name}.py").write_text("def test_example(): pass\n")
+    (tests / "test_account.py").write_text(
+        """import pytest
+payload = b'x' * (8 * 1024 * 1024)
+@pytest.mark.parametrize("data", [payload + b'a', payload + b'b', 'x' * 65536, 'small'])
+def test_value(data):
+    assert data
+"""
+    )
+    for command in (["collect"], ["run", "--group", "group-1"]):
+        result = subprocess.run(
+            [sys.executable, SCRIPT, *command, "--output-dir", tmp_path],
+            cwd=tmp_path,
+            env=os.environ | {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+            capture_output=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, (result.stdout + result.stderr)[-2000:]
+        assert len(result.stdout + result.stderr) < 4096
+        assert b"test_value[" not in result.stdout
+    manifest, report = tmp_path / "manifest.json", tmp_path / "group-1.xml"
+    assert manifest.stat().st_size + report.stat().st_size < 8192
+    ids = json.loads(manifest.read_text())["groups"]["group-1"]["nodeids"]
+    assert len(set(ids)) == 4
+    assert ids[-1].endswith("[small]")
+    assert ids == [module._case_id(case) for case in ET.parse(report).findall(".//testcase")]
+
+
 def test_workflow_runs_each_group_with_identity_reporting_and_preserves_evidence():
     workflow = (SCRIPT.parents[1] / ".github/workflows/ci.yml").read_text()
     for group in module.GROUPS:

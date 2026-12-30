@@ -748,6 +748,15 @@ class HomeKitRuntime:
             if proof and proof[0] == data["scope"] and asyncio.get_running_loop().time() < proof[1]:
                 lane, limit = "siren_confirmation", MAX_CONTROLS
         active = [item for task, item in self._child_tasks.items() if not task.done()]
+        if message["kind"] in {"inventory_request", "event_sync"}:
+            # Reserve one of each even when ordinary media and control reads
+            # are full. Extra parallel polls still spend ordinary capacity
+            # and cannot exceed the original per-kind request ceiling.
+            kind = message["kind"]
+            if sum(item.kind == kind for item in active) >= MAX_CHILD_REQUESTS:
+                raise HomeKitProtocolError("too many HomeKit adapter requests")
+            if not any(item.lane == kind for item in active):
+                lane, limit = kind, 1
         if sum(item.lane == lane for item in active) >= limit:
             raise HomeKitProtocolError("too many HomeKit adapter requests")
         if lane == "siren_confirmation":

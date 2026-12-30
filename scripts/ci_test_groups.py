@@ -10,6 +10,7 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 
 GROUPS = ("group-1", "group-2", "group-3", "group-4")
+MAX_NODEID_BYTES = 512
 
 
 def group_for_file(filename: str) -> str:
@@ -31,6 +32,11 @@ def partition(items: list[tuple[str, str]]) -> dict:
     groups = {name: {"files": [], "nodeids": []} for name in GROUPS}
     seen = set()
     for nodeid, filename in items:
+        if len(nodeid.encode()) > MAX_NODEID_BYTES:
+            raise ValueError(
+                f"Case ID in {filename} exceeds {MAX_NODEID_BYTES} bytes. "
+                "Supply a short explicit pytest.param ID."
+            )
         if nodeid in seen or nodeid.partition("::")[0] != filename:
             raise ValueError(f"Duplicate or inconsistent collected case: {nodeid}")
         seen.add(nodeid)
@@ -63,7 +69,7 @@ def collect(output: Path) -> None:
     result = pytest.main(
         [
             "--collect-only",
-            "-q",
+            "-qqq",
             "-p",
             "pytest_asyncio.plugin",
             "-p",
@@ -119,7 +125,7 @@ def run(output: Path, name: str) -> int:
     result = pytest.main(
         [
             f"@{output / name}.txt",
-            "-v",
+            "-q",
             "-x",
             "-o",
             "faulthandler_timeout=60",

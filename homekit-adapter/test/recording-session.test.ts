@@ -136,6 +136,99 @@ class CameraPeer extends Peer {
     }
   }
 }
+for (const pending of [15, 16]) for (const withdrawn of [false, true]) {
+  test(`inventory and events advance with ${pending} pending requests and recording withdrawn=${withdrawn}`, async () => {
+    const p = new CameraPeer(2);
+    try {
+      const first = await p.ready(), other = p.session.camera('43');
+      await other.updatePolicy({...policy, controls: true});
+      const recording = await first.openRecording(config);
+      p.writes.length = 0;
+      const pull = recording.next(), request = await p.take('recording_next');
+      let settled = false;
+      void pull.then(() => { settled = true; }, () => { settled = true; });
+      const polls = Array.from({length: pending - 1}, () => other.controlState());
+      const results = Promise.allSettled(polls);
+      assert.equal(p.session.pendingRequests, pending);
+      const auto = p.auto.bind(p);
+      p.auto = async message => { if (message.kind !== 'inventory_request') await auto(message); };
+      const account = {profile_id: profile, account_generation: 1};
+      const reset = (revision: number) => p.session.receive({v: 1, kind: 'inventory_reset', boot_id: boot,
+        request_id: randomUUID(), payload: {scope: account, revision}});
+      const sync = p.session.synchronizeEvents(account, null, 0);
+      const baseline = await p.take('event_sync');
+      await reset(++p.revision);
+      const refresh = await p.take('inventory_request');
+      assert.equal(p.session.pendingRequests, pending + 2);
+      await assert.rejects(p.session.synchronizeEvents(account, null, 0), /request-capacity/);
+      assert.equal(recording.isCurrent(), false);
+      assert.throws(() => first.openRecording(config), /stale-camera/);
+      const data = Buffer.alloc(65537, 7);
+      await p.packet(request, data, 'init');
+      await tick();
+      assert.equal(settled, false);
+      // Supersede the first page with several notices, then duplicate the last.
+      for (let i = 0; i < 5; i++) await reset(++p.revision);
+      await auto(refresh);
+      const latest = await p.take('inventory_request');
+      await reset(p.revision);
+      assert.equal(p.session.inventoryComplete, false);
+      assert.equal(settled, false);
+      await p.reply(baseline, 'event_sync_ack', {scope: account, epoch: randomUUID(), sequence: 10,
+        accepted: true, code: 'ok'});
+      await sync;
+      if (withdrawn) p.scopes.shift();
+      await auto(latest);
+      await tick();
+      assert.equal(p.session.inventoryComplete, true);
+      assert.equal(p.writes.some(message => message.kind === 'inventory_request'), false);
+      assert.equal(recording.isCurrent(), !withdrawn);
+      assert.equal(p.writes.filter(message => message.kind === 'recording_stop').length, withdrawn ? 1 : 0);
+      if (withdrawn) await assert.rejects(pull, /recording-retired/);
+      else assert.deepEqual((await pull)!.data, data);
+      for (const _poll of polls) {
+        const read = await p.take('control_state_request');
+        await p.reply(read, 'control_state_result', {...read.payload, status: 'accepted', code: 'ok',
+          light: null, siren: null});
+      }
+      assert.ok((await results).every(result => result.status === 'fulfilled'));
+      if (!withdrawn) await recording.stop();
+      assert.equal(p.session.pendingRequests, 0);
+      assert.deepEqual(p.failures, []);
+    } finally { await p.close(); }
+  });
+}
+
+test('superseding inventory notices do not extend the retirement deadline', async context => {
+  context.mock.timers.enable({apis: ['setTimeout']});
+  let elapsed = 0;
+  context.mock.method(performance, 'now', () => elapsed);
+  const p = new Peer(1000);
+  try {
+    const camera = await p.ready(), recording = await camera.openRecording(config);
+    p.writes.length = 0;
+    const auto = p.auto.bind(p);
+    p.auto = async message => { if (message.kind !== 'inventory_request') await auto(message); };
+    const reset = () => p.session.receive({v: 1, kind: 'inventory_reset', boot_id: boot, request_id: randomUUID(),
+      payload: {scope: {profile_id: profile, account_generation: 1}, revision: ++p.revision}});
+    await reset();
+    const stale = await p.take('inventory_request');
+    elapsed = 900; context.mock.timers.tick(900);
+    await reset(); await auto(stale);
+    const unanswered = await p.take('inventory_request');
+    elapsed = 1000; context.mock.timers.tick(100);
+    await tick();
+    assert.equal(p.session.inventoryComplete, false);
+    assert.equal(p.session.activeRecordings, 0);
+    assert.equal(p.writes.filter(message => message.kind === 'recording_stop').length, 1);
+    await auto(unanswered);
+    assert.equal(p.session.inventoryComplete, false);
+    await reset(); await auto(await p.take('inventory_request')); await tick();
+    assert.equal(p.session.inventoryComplete, true);
+    assert.equal(recording.isCurrent(), false);
+  } finally { await p.close(); }
+});
+
 for (const controls of [0, 4]) test(`stop under 16 pending requests (${controls} controls) keeps unrelated recordings current`, async () => {
   const p = new CameraPeer(16 - controls);
   try {

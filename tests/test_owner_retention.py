@@ -216,7 +216,7 @@ async def test_catalog_requires_explicit_absence_and_fresh_review_before_replace
     catalog.apply((), complete=True, revision=3, observed_at=12)
     replacement = record(MAX_DEVICES, profile=profile)
     with pytest.raises(CatalogError):
-        catalog.apply((replacement,), complete=True, revision=4, observed_at=13)
+        catalog.apply((replacement,), complete=False, revision=4, observed_at=13)
     prior = await review(service, "catalog")
     assert prior["catalog"] == {"active": 0, "retained": 1024, "capacity": 1024, "eligible": 1024}
     catalog.apply(rows[:1], complete=True, revision=4, observed_at=14)
@@ -236,6 +236,60 @@ async def test_catalog_requires_explicit_absence_and_fresh_review_before_replace
     catalog.apply(rows[:1], complete=True, revision=8, observed_at=18)
     with pytest.raises(AdminProtocolError):
         await reclaim(service, "catalog", reviewed)
+
+
+@pytest.mark.asyncio
+async def test_full_catalog_records_absence_then_admits_replacement_after_review(tmp_path):
+    service, profile, catalog = setup(tmp_path)
+    monitor = service._device_monitor
+    monitor.bridge.observe = lambda *_: None
+    rows = tuple(record(i, profile=profile, source_health="online") for i in range(MAX_DEVICES))
+    updated = replace(rows[1], observations=())
+    new = record(MAX_DEVICES, profile=profile)
+    inventory = (new, updated, *rows[2:])
+
+    def send(records, revision):
+        monitor._receive(
+            monitor._binding,
+            dict(records=records, complete=True, revision=revision, observed_at=10 + revision),
+        )
+        assert catalog.size == MAX_DEVICES and catalog.revision == revision
+
+    send(rows, 1)
+    send(inventory, 2)
+    assert catalog.absent_ids() == {rows[0].key}
+    assert not catalog.bridge_row(rows[0].key, now=12, max_age=360, fields={"contact_open"})
+    assert updated in catalog.records() and not catalog.contains(new.key)
+    assert monitor._state == "partial" and not catalog.complete
+    prior = await review(service, "catalog")
+    assert prior["catalog"]["eligible"] == 1
+    send(inventory, 3)
+    await reclaim(service, "catalog", prior)
+    assert catalog.size == MAX_DEVICES - 1
+    send(inventory, 4)
+    assert not catalog.contains(rows[0].key) and catalog.contains(new.key)
+    assert monitor._state == "ready" and catalog.complete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paired", [False, True])
+async def test_catalog_replacement_preserves_enrolled_children(tmp_path, monkeypatch, paired):
+    monkeypatch.setattr("halo_server.devices.catalog.MAX_DEVICES", 1)
+    service, profile, catalog = setup(tmp_path)
+    bridge = service._device_monitor.bridge
+    child = record(1, profile=profile)
+    catalog.apply((child,), complete=True, revision=1, observed_at=10)
+    saved = configure(bridge, profile, child)
+    if paired:
+        service.paths.prepare_homekit_devices()
+        path = pairing(service.paths.homekit_device_pairing_directory, saved.profile(profile))
+    catalog.apply((record(2, profile=profile),), complete=True, revision=2, observed_at=11)
+    assert catalog.absent_ids() == {child.key}
+    assert not (await review(service, "catalog"))["review"]
+    assert (await review(service, "bridge"))["devices"]["eligible"] == int(not paired)
+    assert bridge.store.load() == saved
+    if paired:
+        assert path.read_bytes() == b"pairing record"
 
 
 @pytest.mark.asyncio

@@ -171,10 +171,8 @@ class DeviceCatalog:
                     record = replace(source, identity=identity, observations=observations)
                     key, view = record.key, _ObservationView(record)
                     old = self._entries.get(key)
-                    mapping_changed |= (
-                        old is None
-                        or not old.present
-                        or _bridge_metadata(old.record) != _bridge_metadata(record)
+                    mapping_changed |= old is not None and (
+                        not old.present or _bridge_metadata(old.record) != _bridge_metadata(record)
                     )
             except (TypeError, ValueError, AttributeError) as exc:
                 raise CatalogError("invalid device record") from exc
@@ -189,8 +187,17 @@ class DeviceCatalog:
             if source_keys is not None and record.identity.source_key not in source_keys:
                 raise CatalogError("device outside discovery source scope")
             validated[key] = _Entry(record, observed_at, source, view)
-        if len(set(self._entries).union(validated)) > MAX_DEVICES:
-            raise CatalogError("device catalog capacity reached")
+        # A complete enumeration still proves absence at capacity. Keep retained
+        # identities for owner review and admit overflow on a later inventory.
+        additions = validated.keys() - self._entries.keys()
+        remaining = MAX_DEVICES - len(self._entries)
+        deferred = len(additions) > remaining
+        if deferred:
+            if not complete:
+                raise CatalogError("device catalog capacity reached")
+            for key in sorted(additions)[remaining:]:
+                del validated[key]
+        mapping_changed |= bool(additions) and remaining > 0
         entries = dict(self._entries)
         if complete:
             for key, entry in entries.items():
@@ -204,8 +211,7 @@ class DeviceCatalog:
         if mapping_changed:
             self.mapping_revision += 1
         self.revision = revision
-        # Scoped discovery cannot establish whole-account completeness.
-        self.complete = complete if source_keys is None else False
+        self.complete = complete and source_keys is None and not deferred
         self.observed_at = observed_at
 
     def contains(self, device_id: str) -> bool:

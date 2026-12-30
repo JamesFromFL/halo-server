@@ -196,7 +196,7 @@ class DeviceMonitor:
             self.bridge.publisher.notify()
             return
         self._group_polling = polling
-        self._state = "ready" if batch["complete"] else "partial"
+        self._state = "ready" if self._catalog.complete else "partial"
         self.alarm.receive(binding, alarms)
         self.light.receive(binding, lights)
         self.keypad.receive(binding, keypads)

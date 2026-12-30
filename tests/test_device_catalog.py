@@ -144,15 +144,47 @@ def test_scoped_complete_inventory_cannot_mark_other_location_missing():
     assert value.complete is False
 
 
+def test_complete_scope_at_capacity_only_reconciles_that_source(monkeypatch):
+    monkeypatch.setattr("halo_server.devices.catalog.MAX_DEVICES", 3)
+    old, other = record("old"), record("other", location="other")
+    value = catalog(old, other)
+    incoming = record("new"), record("extra")
+    scope = (old.identity.source_key,)
+    with pytest.raises(CatalogError):
+        value.apply(
+            incoming + (other,), complete=True, revision=2, observed_at=101, source_keys=scope
+        )
+    assert not value.absent_ids()
+    assert value.revision == 1
+    value.apply(incoming, complete=True, revision=2, observed_at=101, source_keys=scope)
+    assert value.size == 3 and not value.complete
+    assert value.absent_ids() == {old.key}
+    assert value.source_epoch(other.key) == other.source_epoch
+    before = value.mapping_revision
+    value.apply(incoming[::-1], complete=True, revision=3, observed_at=102, source_keys=scope)
+    assert value.mapping_revision == before
+    value.reclaim_absent(frozenset({old.key}))
+    value.apply(incoming, complete=True, revision=4, observed_at=103, source_keys=scope)
+    assert value.size == 3 and not value.complete
+    assert {item.key for item in value.records(present_only=True)} == {
+        other.key,
+        *(r.key for r in incoming),
+    }
+
+
 def test_duplicate_oversize_and_forged_batches_are_rejected_without_partial_commit(monkeypatch):
     import halo_server.devices.catalog as module
 
     monkeypatch.setattr(module, "MAX_DEVICES", 2)
     value = catalog(record("a"))
     before = value.snapshot(now=100)
-    for items in ((record("b"), record("b")), (record("b"), record("c")), (record("a"),) * 3):
+    for items, complete in (
+        ((record("b"), record("b")), True),
+        ((record("b"), record("c")), False),
+        ((record("a"),) * 3, True),
+    ):
         with pytest.raises(CatalogError):
-            value.apply(items, complete=True, revision=2, observed_at=101)
+            value.apply(items, complete=complete, revision=2, observed_at=101)
         assert value.snapshot(now=100) == before
     forged = record("b")
     object.__setattr__(forged, "source_health", "made-up")
