@@ -161,6 +161,14 @@ def build_parser() -> argparse.ArgumentParser:
     control.add_argument("camera_id")
     control.add_argument("control", choices=("light", "siren"))
     control.add_argument("state", choices=("on", "off"))
+    control.add_argument(
+        "--strict-exit",
+        action="store_true",
+        help=(
+            "Exit 0 for accepted, 3 for rejected, or 4 for unknown. "
+            "By default all three exit 0. Observe current state before acting again on unknown."
+        ),
+    )
     doctor = subparsers.add_parser(
         "doctor", help="Run bounded local diagnostics without waking cameras"
     )
@@ -478,6 +486,8 @@ async def _run_owner_command(paths: ServerPaths, args: argparse.Namespace) -> in
         print(f"halo-server: {error}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2, sort_keys=True))
+    if args.command == "camera-control" and args.strict_exit:
+        return {"accepted": 0, "rejected": 3, "unknown": 4}[result["status"]]
     return 0
 
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Explicit online preparation of hash-locked wheel inputs; never a startup step.
+"""Explicit online preparation of hash-locked wheel inputs.
 
 The release builder consumes the resulting directory entirely offline. Only
-wheel URLs/hashes already present in uv.lock are accepted; no sdists/builds.
+wheel URLs/hashes in uv.lock and the reviewed http-ece wheel are accepted.
 Requires packaging in the build environment, not in the installed launcher.
 """
 
@@ -13,21 +13,69 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import tomllib
 import urllib.parse
 import urllib.request
 from collections import defaultdict
 from pathlib import Path
 
-from packaging.markers import Marker
-from packaging.tags import sys_tags
-from packaging.utils import parse_wheel_filename
-
 MAX_WHEEL = 256 * 1024 * 1024
 MAX_TOTAL = 1024 * 1024 * 1024
+SOURCE_BUILD_TOOLS = {
+    "packaging": "26.4",
+    "pip": "26.2.2",
+    "setuptools": "84.2.1",
+    "wheel": "0.48.0",
+}
+SOURCE_DATE_EPOCH = 1793145600
+HTTP_ECE_WHEEL = "http_ece-1.1.0-py2.py3-none-any.whl"
+HTTP_ECE_SOURCE = "http_ece-1.1.0.tar.gz"
+HTTP_ECE_RECEIPT = "http_ece-1.1.0.build.json"
+
+
+def locked_http_ece(lock):
+    """The reviewed source exception is limited to this one immutable archive."""
+    matches = [p for p in lock["package"] if p["name"] == "http-ece"]
+    if len(matches) != 1 or matches[0]["version"] != "1.1.0":
+        raise ValueError("Expected exactly one locked http-ece 1.1.0 package")
+    source = matches[0]["sdist"]
+    if (
+        not source["url"].startswith("https://files.pythonhosted.org/packages/")
+        or not source["url"].endswith("/" + HTTP_ECE_SOURCE)
+        or source["size"] != 4902
+        or source["hash"]
+        != "sha256:932ebc2fa7c216954c320a188ae9c1f04d01e67bec9cdce1bfbc912813b0b4f8"
+    ):
+        raise ValueError("Unexpected http-ece source archive in lock")
+    return {
+        "filename": HTTP_ECE_SOURCE,
+        "url": source["url"],
+        "size": source["size"],
+        "sha256": source["hash"].removeprefix("sha256:"),
+    }
+
+
+def source_receipt(source, checksum, python):
+    if not isinstance(python, str) or not re.fullmatch(r"3\.1[1-4]\.\d+", python):
+        raise ValueError("Unqualified Python version for source wheel")
+    return {
+        "source_url": source["url"],
+        "source_sha256": source["sha256"],
+        "wheel_filename": HTTP_ECE_WHEEL,
+        "wheel_sha256": checksum,
+        "build_tools": SOURCE_BUILD_TOOLS | {"python": python},
+        "source_date_epoch": SOURCE_DATE_EPOCH,
+        "reproduced_identical_twice": True,
+    }
 
 
 def select_wheels(lock: dict, built_wheels: Path | None = None) -> list[dict]:
+    # bootstrap_tools imports the pins before installing packaging.
+    from packaging.markers import Marker
+    from packaging.tags import sys_tags
+    from packaging.utils import parse_wheel_filename
+
     packages = defaultdict(list)
     for package in lock["package"]:
         packages[package["name"]].append(package)
@@ -82,15 +130,22 @@ def select_wheels(lock: dict, built_wheels: Path | None = None) -> list[dict]:
                     or not compatible & tags.keys()
                 ):
                     continue
-                receipt = built_wheels / f"{str(wheel_name).replace('-', '_')}-{version}.build.json"
+                if (
+                    path.name != HTTP_ECE_WHEEL
+                    or path.is_symlink()
+                    or path.stat().st_size > MAX_WHEEL
+                ):
+                    raise ValueError("unqualified built wheel")
+                receipt = built_wheels / HTTP_ECE_RECEIPT
                 provenance = json.loads(receipt.read_text())
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                tools = provenance.get("build_tools") if isinstance(provenance, dict) else None
                 if (
-                    provenance.get("source_sha256")
-                    != package.get("sdist", {}).get("hash", "").removeprefix("sha256:")
-                    or provenance.get("source_url") != package["sdist"]["url"]
-                    or provenance.get("wheel_sha256") != digest
+                    not isinstance(tools, dict)
                     or provenance.get("reproduced_identical_twice") is not True
+                    or type(provenance.get("source_date_epoch")) is not int
+                    or provenance
+                    != source_receipt(locked_http_ece(lock), digest, tools.get("python"))
                 ):
                     raise ValueError("unqualified built wheel")
                 selected_wheel = {

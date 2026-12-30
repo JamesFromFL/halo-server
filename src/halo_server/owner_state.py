@@ -15,7 +15,7 @@ from halo_server.release_execution import release_status
 MAX_OWNER_STATE_BYTES = 128 * 1024
 
 
-def _cameras(service, context, inventory, scope, offset, limit):
+def _cameras(service, context, inventory, scope, epoch):
     bridge = service._homekit_bridge
     homekit = (
         bridge.owner_summary(inventory)
@@ -38,7 +38,7 @@ def _cameras(service, context, inventory, scope, offset, limit):
     all_published = homekit["published_count"] == len(selected) and homekit["state"] == "published"
     policies = bridge._broker.controller.recording_observations() if bridge and selected else {}
     devices = []
-    for camera in inventory.cameras[offset : offset + limit]:
+    for camera in inventory.cameras:
         source = service._owner_admin.control_backend._present.get(camera.scope.camera_id)
         light, siren = service._observed_camera_controls(
             camera.scope.camera_id, source[0] if source else None
@@ -114,7 +114,11 @@ def _cameras(service, context, inventory, scope, offset, limit):
                 },
             }
         )
-    return homekit, devices
+    # Live controls, privacy and recording evidence can all change without
+    # an inventory revision. Bind each continuation to the complete ordered
+    # projection (at most 256 cameras), including rows outside the summary.
+    version = _version(epoch, "cameras", inventory.revision, devices)
+    return homekit, devices, version
 
 
 def _version(epoch, resource, *revisions):
@@ -167,13 +171,13 @@ def project_owner_page(service, *, resource, version, offset):
     epoch = f"{service._owner_boot_id}:{service._owner_activity.epoch}"
     if resource == "cameras":
         inventory = service._owner_admin.control_backend.inventory()
-        current = _version(epoch, resource, inventory.revision)
         total = len(inventory.cameras)
         scope = {
             "profile_id": inventory.profile_id,
             "account_generation": inventory.account_generation,
         }
-        _, rows = _cameras(service, context, inventory, scope, offset, 64)
+        _, devices, current = _cameras(service, context, inventory, scope, epoch)
+        rows = devices[offset : offset + 64]
     elif resource == "activity":
         activity = service._owner_activity.snapshot(offset=offset, limit=128)
         current = _version(epoch, resource, activity["cursor"])
@@ -206,9 +210,10 @@ def project_owner_state(service):
     context = service._current_account_scope()
     inventory = service._owner_admin.control_backend.inventory()
     scope = {"profile_id": inventory.profile_id, "account_generation": inventory.account_generation}
-    homekit, devices = _cameras(service, context, inventory, scope, 0, 16)
     activity = service._owner_activity.snapshot(limit=12)
     epoch = f"{service._owner_boot_id}:{activity['epoch']}"
+    homekit, cameras, camera_version = _cameras(service, context, inventory, scope, epoch)
+    devices = cameras[:16]
     monitor = service._device_monitor
     view = monitor.snapshot(limit=16, bridge_limit=32)
     bridge = view["bridge"]
@@ -216,9 +221,7 @@ def project_owner_state(service):
         view.update(truncated=True, complete=False)
     bridge["truncated"] = len(bridge["devices"]) < bridge["total"]
     pages = {
-        "cameras": _page(
-            _version(epoch, "cameras", inventory.revision), len(inventory.cameras), 0, devices
-        ),
+        "cameras": _page(camera_version, len(cameras), 0, devices) | {"content_versioned": True},
         "activity": _page(
             _version(epoch, "activity", activity["cursor"]),
             min(activity["capacity"], activity["cursor"]),

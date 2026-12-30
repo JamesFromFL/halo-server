@@ -192,7 +192,119 @@ test('overview reports broken services even on a fresh feed and flags affected c
   assert.equal(needsAttention(device, true), true);
 });
 
-import { neededPages, expandPages } from '../src/lib/pages.ts';
+import { neededPages, expandPages, type PageCache } from '../src/lib/pages.ts';
+
+test('completed camera continuations retain an absolute deadline and follow authority changes', async (t) => {
+  let clock = 1000;
+  t.mock.method(performance, 'now', () => clock);
+  const input = structuredClone(state);
+  const base = input.state!;
+  const camera = (id: string) =>
+    ({
+      id,
+      camera_id: id,
+      name: id,
+      model: 'fixture',
+      scope: base.scope,
+      observed: { battery_percent: 100 },
+      homekit: { selected: false },
+      capabilities: [],
+    }) as unknown as Device;
+  base.devices = [camera('first')];
+  const page = { version: 'a'.repeat(64), next: 1, total: 2, content_versioned: true };
+  base.pages = { cameras: page } as NonNullable<typeof base.pages>;
+  const cache: PageCache = new Map();
+  let reads = 0;
+  const load = (signal = new AbortController().signal) =>
+    expandPages(
+      input,
+      ['cameras'],
+      async () => {
+        reads++;
+        return {
+          epoch: base.epoch,
+          resource: 'cameras',
+          version: page.version,
+          offset: 1,
+          total: 2,
+          next: null,
+          rows: [camera('second')],
+        };
+      },
+      signal,
+      cache,
+    );
+  input.web.observation_age_seconds = 1;
+  await load();
+  input.web.observation_age_seconds = 0;
+  base.homekit.recording_revision = 4;
+  clock = 9999;
+  const result = await load();
+  assert.equal(result.state?.homekit.recording_revision, 4);
+  assert.equal(result.state?.devices.length, 2);
+  assert.equal(reads, 1);
+  await assert.rejects(load(AbortSignal.abort()));
+  clock = 10000;
+  await load();
+  assert.equal(reads, 2);
+  page.version = 'b'.repeat(64);
+  await load();
+  assert.equal(reads, 3);
+  base.scope.account_generation = 4;
+  await load();
+  input.web.boot_id = 'replacement';
+  input.cursor = 'replacement:1';
+  await load();
+  assert.equal(reads, 5);
+  page.content_versioned = false;
+  await load();
+  await load();
+  assert.equal(reads, 7, 'legacy inventory revisions do not prove unchanged live fields');
+});
+
+test('reordered or partially loaded continuations are never cached', async () => {
+  const input = structuredClone(state);
+  const base = input.state!;
+  const version = 'c'.repeat(64);
+  base.pages = { activity: { version, total: 3, next: 1 } } as NonNullable<typeof base.pages>;
+  const entry = {
+    at: 1,
+    category: 'event',
+    action: 'motion',
+    outcome: 'received',
+    camera_id: '42',
+    sequence: 3,
+  };
+  base.activity.entries = [entry];
+  const cache: PageCache = new Map();
+  const signal = new AbortController().signal;
+  const load = (bad: boolean) =>
+    expandPages(
+      input,
+      ['activity'],
+      async (path) => {
+        const offset = Number(path.split('/').at(-1));
+        return {
+          resource: 'activity',
+          epoch: base.epoch,
+          version,
+          total: 3,
+          offset,
+          next: offset === 1 ? 2 : null,
+          rows: [{ ...entry, sequence: bad ? offset : 3 - offset }],
+        };
+      },
+      signal,
+      cache,
+    );
+  await assert.rejects(load(true), /Invalid owner data/);
+  assert.equal(cache.size, 0);
+  assert.deepEqual(
+    (await load(false)).state?.activity.entries.map((item) => item.sequence),
+    [1, 2, 3],
+  );
+  assert.equal(cache.size, 1);
+});
 
 test('only requested views read continuations and stale replies cannot splice activity', async () => {
   const input = structuredClone(state);

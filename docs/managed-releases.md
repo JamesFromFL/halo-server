@@ -83,7 +83,12 @@ operator and the **current** selection revision:
 
 `rollback --expected-revision CURRENT_REVISION` selects the recorded previous
 code only if it supports the current reader floor. It never restores old mutable
-state or lowers that floor. `uninstall --expected-revision CURRENT_REVISION`
+state or lowers that floor. **After interruption use `rollback --resume` with
+the current revision.** A new rollback after completion switches back to the
+release you just left. See [rollback recovery](managed-release-activation.md#recovering-an-interrupted-rollback)
+for examples on either side of the selector change.
+
+`uninstall --expected-revision CURRENT_REVISION`
 disables the managed unit and removes the selection while preserving release
 files and mutable state. The lifetime guard also covers source-launched services
 and inherited adapter/native/helper children; a vanished parent PID is not
@@ -125,6 +130,10 @@ a project-local virtual environment with uv 0.11.24, Hatchling 1.33.0,
 Node 26.12.1 and npm 12.2.1. It verifies the official Node archive with
 the pinned keyring and signer, and verifies npm against the pinned archive.
 Use a Python with venv support and install gpgv on the build host.
+The source wheel build uses pip 26.2.2, packaging 26.4, setuptools 84.2.1
+and wheel 0.48.0 in this private environment. Bootstrap installs all four.
+Interrupted downloads can be retried. If bootstrap reports a corrupt cached
+input, remove the named file and run the command again.
 
 ```sh
 python3 tools/bootstrap_tools.py
@@ -133,16 +142,52 @@ export TOOLS="$PWD/.halo-tools"
 for project in homekit-adapter web-ui; do
   (cd "$project" && npm ci --ignore-scripts --no-audit --no-fund --cache "$TOOLS/cache")
 done
+python tools/build_http_ece.py --lock uv.lock --inputs "$TOOLS/inputs" --download
+```
+
+### Reproducing the source wheel
+
+The download command fetches only the locked 4,902-byte `http_ece-1.1.0.tar.gz`
+archive. Review its source and build script before proceeding. The next
+command runs offline. Use a new output directory for each review.
+
+```sh
+tar -tzf "$TOOLS/inputs/http_ece-1.1.0.tar.gz"
+tar -xOf "$TOOLS/inputs/http_ece-1.1.0.tar.gz" http_ece-1.1.0/setup.py
+python tools/build_http_ece.py --lock uv.lock --inputs "$TOOLS/inputs" \
+  --destination "$TOOLS/reviewed"
+cat "$TOOLS/reviewed/http_ece-1.1.0.build.json"
+sha256sum "$TOOLS/reviewed/http_ece-1.1.0-py2.py3-none-any.whl"
+```
+
+The builder rechecks the archive against `uv.lock`, then builds twice in
+separate directories with no index, cache or dependency resolution. It fixes
+`SOURCE_DATE_EPOCH=1793145600` and the subprocess file creation mask to
+`0077` because ZIP entries include file permissions. Both wheels must contain
+the original Python module and match byte for byte before publication.
+
+The receipt contains `source_url`, `source_sha256`, `wheel_filename`,
+`wheel_sha256`, `source_date_epoch`, `reproduced_identical_twice` (true)
+and `build_tools` with the Python, pip, packaging, setuptools and wheel
+versions. Compare the wheel digest to the receipt. Keep both files together.
+On the qualified Linux x64 CPython 3.14.10 host, the wheel SHA-256 was
+`c8d2cc6f0f445dd856c3bf2d5afb24041df672188f8fc89c813e70db7d1dd32c`.
+
+### Preparing the remaining dependencies
+
+Use the connected build host for this step after reviewing the wheel.
+
+```sh
 python tools/prepare_release_wheels.py --lock uv.lock \
-  --built-wheels REVIEWED_BUILDS --destination "$TOOLS/wheelhouse"
+  --built-wheels "$TOOLS/reviewed" --destination "$TOOLS/wheelhouse"
 ```
 
 The wheel preparer selects compatible runtime wheels from `uv.lock`, verifies
 hashes and sizes, and writes `wheel-inputs.json` and the frozen requirements.
-For the source-only `http-ece==1.1.0` dependency, supply the reviewed wheel
-and `http_ece-1.1.0.build.json` in REVIEWED_BUILDS. Record the source URL,
-source and wheel SHA-256 values, build tool versions and two byte-identical
-offline builds using `SOURCE_DATE_EPOCH=1793145600`.
+Both preparation and assembly verify the receipt for the one permitted
+source build. Neither step runs the source build automatically.
+
+### Assembling the release
 
 Start offline assembly from a clean committed checkout. Keep the destination
 and archives outside it, in an owner-controlled path. The assembler resolves
@@ -151,6 +196,8 @@ assets, adapter and application wheel together. It rejects dirty source,
 supplied revision labels and prebuilt application inputs. It checks the
 wheelhouse against the exported lock and records the Git revision, tool
 versions, lock digests and component output digests in the manifest.
+It checks the application wheel name and version against the archived
+`pyproject.toml` before writing the exact hashed installation requirement.
 
 ```sh
 python -I -B tools/build_release.py \

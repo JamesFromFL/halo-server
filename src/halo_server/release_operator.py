@@ -49,9 +49,19 @@ def parser():
     preflight.add_argument("--release-id", help="Optional staged recovery release to check")
     preflight.add_argument("--manifest-sha256", help="Required with --release-id")
     rollback = commands.add_parser(
-        "rollback", help="Activate previous code only if it can read current mutable state"
+        "rollback",
+        help="Activate compatible previous code or resume an interrupted rollback",
+        description=(
+            "A new rollback swaps the active and previous releases. After interruption, "
+            "use --resume to avoid reversing a rollback that already completed."
+        ),
     )
     rollback.add_argument("--expected-revision", required=True, type=_revision)
+    rollback.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume only the saved rollback target. Fail if no rollback is pending.",
+    )
     uninstall = commands.add_parser(
         "uninstall", help="Disable user unit and remove selection; preserve state and release files"
     )
@@ -149,7 +159,10 @@ async def _run(arguments, paths, *, factory=ReleaseActivator, service=None):
         )
         return result.as_dict()
     if arguments.command == "rollback":
-        return (await operation.rollback(expected_revision=arguments.expected_revision)).as_dict()
+        result = await operation.rollback(
+            expected_revision=arguments.expected_revision, resume=arguments.resume
+        )
+        return result.as_dict()
     if arguments.command == "uninstall":
         return await operation.uninstall(expected_revision=arguments.expected_revision)
     raise ActivationError(code="bad_parameters")

@@ -123,7 +123,7 @@ def _reference(value):
     return ReleaseReference(**value)
 
 
-def _selection(value):
+def decode_selection(value):
     if (
         not isinstance(value, dict)
         or set(value) != {"version", "revision", "active", "previous"}
@@ -174,7 +174,7 @@ class SelectionStore(PrivateJsonStore):
         super().__init__(
             Path(prefix) / "selection.json",
             snapshot_type=ReleaseSelection,
-            decode=_selection,
+            decode=decode_selection,
             default=ReleaseSelection,
             max_bytes=4096,
             label="Managed release selection",
@@ -395,16 +395,17 @@ class ReleaseActivator:
             ) from error
 
     async def activate(self, reference, *, expected_revision):
-        return await self._owned(reference, expected_revision, False)
+        return await self._owned(reference, expected_revision)
 
-    async def rollback(self, *, expected_revision):
-        return await self._owned(None, expected_revision, True)
+    async def rollback(self, *, expected_revision, resume=False):
+        return await self._owned(None, expected_revision, rollback=True, resume=resume)
 
-    async def _owned(self, reference, revision, rollback):
+    async def _owned(self, reference, revision, *, rollback=False, resume=False):
         if self._task is not None and not self._task.done():
             raise ActivationError("Another release operation is running", code="busy")
         self._task = asyncio.create_task(
-            self._activate(reference, revision, rollback), name="managed-release-activation"
+            self._activate(reference, revision, rollback=rollback, resume=resume),
+            name="managed-release-activation",
         )
         try:
             return await asyncio.shield(self._task)
@@ -452,7 +453,7 @@ class ReleaseActivator:
                 possibly_saved=getattr(failure, "possibly_saved", False),
             ) from error
 
-    async def _activate(self, reference, revision, rollback):
+    async def _activate(self, reference, revision, *, rollback, resume):
         global_lock = InstallLock(self.state_directory, name="release-install.lock")
         lock = gate = None
         try:
@@ -460,8 +461,16 @@ class ReleaseActivator:
             selected = await owned_thread(self.selection.load)
             if not _integer(revision) or selected.revision != revision:
                 raise ActivationConflict("Managed release selection changed", code="conflict")
+            rollback_from = None
             if rollback:
-                reference = selected.previous
+                # Resolve under both install locks. The current previous release
+                # becomes the wrong target once the original selector write lands.
+                resolve = getattr(self.service, "resolve_rollback", None)
+                if resolve is not None:
+                    rollback_from = await resolve(selected, resume=resume)
+                elif resume:
+                    raise ActivationError(code="no_rollback_pending")
+                reference = (rollback_from or selected).previous
             if not isinstance(reference, ReleaseReference):
                 raise ActivationError(
                     "No compatible previous release is selected", code="no_previous"
@@ -489,7 +498,9 @@ class ReleaseActivator:
             await owned_thread(mode_store.preflight, self.initial_mode)
             configure = getattr(self.service, "configure", None)
             if configure is not None:
-                await configure(verified, first_install=selected.active is None)
+                await configure(
+                    verified, first_install=selected.active is None, rollback_from=rollback_from
+                )
             if self.prepare_unit:
                 await self.service.prepare(self.prefix)
             await self.service.stop()
@@ -555,7 +566,7 @@ class ReleaseActivator:
                 except Exception:
                     return ActivationResult("stopped", selected, policy, "rollback_incompatible")
                 if configure is not None:
-                    await configure(old)
+                    await configure(old, rollback_from=selected)
                 if before_select is not None:
                     await before_select(old)
                 selected = await owned_thread(

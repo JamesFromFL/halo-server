@@ -290,6 +290,37 @@ async def test_camera_and_activity_pages_are_complete_and_fenced(tmp_path):
         )
 
 
+async def test_camera_page_version_covers_live_fields_outside_summary(tmp_path, monkeypatch):
+    cameras = [Camera(f"{i:02}", capabilities=("video", "light", "battery")) for i in range(17)]
+    service, client, _ = service_fixture(tmp_path, cameras=cameras)
+    light = False
+
+    def observed(camera_id, _device):
+        return (light if camera_id == "16" else None), None
+
+    monkeypatch.setattr(service, "_observed_camera_controls", observed)
+    backend = service._owner_admin.control_backend
+    initial = await service.handle_admin("owner_state", {})
+    page = initial["pages"]["cameras"]
+    assert page["content_versioned"] and page["next"] == 16
+    assert (await service.handle_admin("owner_state", {}))["pages"]["cameras"] == page
+    revision = backend.inventory().revision
+    light = True
+    changed = await service.handle_admin("owner_state", {})
+    assert backend.inventory().revision == revision
+    assert changed["devices"] == initial["devices"]
+    assert changed["pages"]["cameras"]["version"] != page["version"]
+    with pytest.raises(AdminProtocolError, match="changed"):
+        await _collect_pages(service, initial, "cameras", initial["devices"])
+    cameras[-1].battery_life = 48
+    updated = await service.handle_admin("owner_state", {})
+    assert updated["pages"]["cameras"] != changed["pages"]["cameras"]
+    devices = await _collect_pages(service, updated, "cameras", updated["devices"])
+    assert devices[-1]["observed"]["battery_percent"] == 48
+    assert devices[-1]["observed"]["light"] is True
+    assert client.submissions == 0
+
+
 async def test_monitor_and_bridge_are_reachable_past_old_limit(tmp_path):
     from test_device_monitor import fixture, preference, record
 

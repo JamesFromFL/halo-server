@@ -1,17 +1,22 @@
 """Activation and retry across fresh operators, with disposable fake units only."""
 
+import json
+from dataclasses import replace
+
 import pytest
 from test_web_lifecycle import A, B, FakeUnits, release
 
 from halo_server.configuration import ConfigurationStore, ServerConfiguration, ServerMode
 from halo_server.release_activation import (
     READER_VERSION,
+    ActivationConflict,
     ActivationError,
     PolicyStore,
     ReleaseActivator,
     SelectionStore,
 )
 from halo_server.release_modes import ManagedModeStore
+from halo_server.release_operator import _run, parser
 from halo_server.release_service import UNIT_NAME, WEB_UNIT_NAME
 from halo_server.release_services import intent_store, startup_store
 
@@ -58,6 +63,125 @@ def operator(units, *, web=True, reader=14):
 
 def mask(units):
     return tuple((row["active"], row["enabled"]) for row in units.rows.values())
+
+
+async def interrupt_rollback(units, *, after_select, automatic=False):
+    op = operator(units)
+    if not automatic:
+        assert (await op.activate(B, expected_revision=1)).status == "active"
+        op = operator(units)
+    select = op.selection.activate
+
+    def interrupted(reference, **kwargs):
+        if reference == B:
+            return select(reference, **kwargs)
+        assert reference == A
+        if after_select:
+            select(reference, **kwargs)
+        raise Interrupted
+
+    op.selection.activate = interrupted
+    if automatic:
+
+        async def unhealthy(_reference):
+            return False
+
+        op.service.healthy = unhealthy
+    with pytest.raises(Interrupted):
+        if automatic:
+            await op.activate(B, expected_revision=1)
+        else:
+            await op.rollback(expected_revision=2)
+    selected = op.selection.load()
+    assert selected.active == (A if after_select else B)
+    assert selected.revision == (3 if after_select else 2)
+    assert op.service.intent.load().phase == "selecting"
+    return selected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_select", [False, True])
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_interrupted_rollback_pins_original_target_across_selector_write(
+    units, after_select, resume, automatic
+):
+    units.rows[UNIT_NAME]["enabled"] = False
+    desired = mask(units)
+    selected = await interrupt_rollback(units, after_select=after_select, automatic=automatic)
+    retry = operator(units)
+    current = selected.revision
+    pending = retry.service.intent.load()
+    assert pending.rollback_from.active == B and pending.rollback_from.previous == A
+    assert pending.rollback_from.revision == 2
+    calls = units.calls.copy()
+    with pytest.raises(ActivationConflict):
+        await retry.rollback(expected_revision=current - 1, resume=resume)
+    assert units.calls == calls
+
+    args = parser().parse_args(
+        [
+            "--prefix",
+            str(units.prefix),
+            "rollback",
+            "--expected-revision",
+            str(current),
+            *(["--resume"] if resume else []),
+        ]
+    )
+    result = await _run(args, units.paths, factory=lambda *a, **kw: retry, service=retry.service)
+    assert result["status"] == "active"
+    restored = retry.selection.load()
+    assert restored.active == A and restored.previous == B and restored.revision == 3
+    assert mask(units) == desired
+    assert retry.service.intent.load().phase == "idle"
+    assert "rollback_from" not in json.loads(retry.service.intent.path.read_text())
+
+    # A lost success response must not make a resume a new rollback.
+    calls = units.calls.copy()
+    with pytest.raises(ActivationError) as error:
+        await operator(units).rollback(expected_revision=3, resume=True)
+    assert error.value.code == "no_rollback_pending" and units.calls == calls
+    other = await operator(units).rollback(expected_revision=3)
+    assert other.selection.active == B and other.selection.revision == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["floor", "manifest", "revision"])
+async def test_rollback_retry_rechecks_floor_and_both_selection_references(units, change):
+    selected = await interrupt_rollback(units, after_select=True)
+    retry = operator(units)
+    calls = units.calls.copy()
+    if change == "floor":
+        retry.policy.advance(READER_VERSION)
+    elif change == "manifest":
+        # A different manifest for the same release ID is not the pinned pair.
+        altered = replace(selected, previous=replace(B, manifest_sha256="3" * 64))
+        retry.selection.path.write_text(json.dumps(altered.as_dict()))
+    else:
+        retry.selection.activate(B, expected_revision=selected.revision)
+    actual = retry.selection.load()
+    with pytest.raises(ActivationError) as error:
+        await retry.rollback(expected_revision=actual.revision, resume=True)
+    assert error.value.code == ("reader_too_old" if change == "floor" else "conflict")
+    assert retry.selection.load() == actual and units.calls == calls
+    assert retry.service.intent.load().phase == "selecting"
+
+
+@pytest.mark.asyncio
+async def test_legacy_pending_mask_requires_explicit_activation_and_survives_upgrade(units):
+    await interrupt_rollback(units, after_select=True)
+    retry = operator(units)
+    saved = retry.service.intent
+    saved.save(replace(saved.load(), version=1, rollback_from=None))
+    calls = units.calls.copy()
+    for resume in [True, False]:
+        with pytest.raises(ActivationError) as error:
+            await retry.rollback(expected_revision=3, resume=resume)
+        assert error.value.code == "explicit_activation_required" and units.calls == calls
+    result = await retry.activate(A, expected_revision=3)
+    assert result.selection.active == A and mask(units) == ((True, True), (True, True))
+    assert saved.load().phase == "idle"
 
 
 @pytest.mark.asyncio

@@ -1,10 +1,14 @@
 import { cameraDetailTarget } from './noncamera.ts';
-import { validState } from './model.ts';
+import { authority, validState } from './model.ts';
 import type { Page, PageInfo, Resource, StateEnvelope } from './types.ts';
 
 type Reply = PageInfo & { resource: Resource; epoch: string; offset: number; rows: unknown[] };
 type Read = (path: string, signal: AbortSignal) => Promise<Reply>;
 const limits = { cameras: 256, activity: 256, noncamera: 1024, bridge: 2048 };
+// Start refreshing before the hard 15-second freshness limit. A stream of
+// identical summaries must never move the original rows' deadline.
+const REUSE_MS = 10_000;
+export type PageCache = Map<Resource, { key: string; rows: unknown[]; observedAt: number }>;
 
 export function neededPages(input: StateEnvelope | null, page: Page, deviceId = '') {
   const pages = input?.state?.pages;
@@ -32,9 +36,14 @@ export async function expandPages(
   sections: Resource[],
   read: Read,
   signal: AbortSignal,
+  cache?: PageCache,
+  began = performance.now(),
 ): Promise<StateEnvelope> {
   const state = input.state;
   if (!state?.pages) return input;
+  const nextCache: PageCache = new Map();
+  const age = input.web.observation_age_seconds;
+  const observedAt = typeof age === 'number' && age >= 0 ? began - age * 1000 : -Infinity;
   const result = {
     ...state,
     activity: { ...state.activity },
@@ -63,7 +72,13 @@ export async function expandPages(
       total <= next
     )
       throw Error('Invalid owner page');
-    const all: unknown[] = [...rows];
+    // Activity history is immutable per epoch and cursor. Older camera
+    // versions and mutable monitor revisions do not attest to live fields.
+    const reusable = name === 'activity' || state.pages[name].content_versioned === true;
+    const key = JSON.stringify([authority(input), version, next, total]);
+    const saved = reusable ? cache?.get(name) : undefined;
+    const hit = saved?.key === key && performance.now() - saved.observedAt < REUSE_MS;
+    const all: unknown[] = hit ? saved.rows : [...rows];
     while (all.length < total) {
       signal.throwIfAborted();
       const value = await read('state/' + name + '/' + version + '/' + all.length, signal);
@@ -84,6 +99,7 @@ export async function expandPages(
       if (all.length > total || value.next !== (all.length === total ? null : all.length))
         throw Error('Invalid owner continuation');
     }
+    if (reusable) nextCache.set(name, hit ? saved : { key, rows: all, observedAt });
     if (name === 'cameras') result.devices = all as typeof result.devices;
     if (name === 'activity') result.activity.entries = all as typeof result.activity.entries;
     if (name === 'noncamera' && result.noncamera) {
@@ -114,5 +130,10 @@ export async function expandPages(
     )
   )
     throw Error('Invalid owner data');
+  signal.throwIfAborted();
+  if (cache) {
+    cache.clear();
+    for (const [name, entry] of nextCache) cache.set(name, entry);
+  }
   return view;
 }

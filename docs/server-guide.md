@@ -413,6 +413,32 @@ proximity event. Camera siren On remains bounded to 30 seconds; Chime sound test
 require separate permission/confirmation. Uncertain commands are not automatically
 replayed, and acknowledgement alone is not physical confirmation.
 
+### Camera control from scripts
+
+For compatibility, `halo-server camera-control` exits 0 after receiving a
+valid response, including a rejection or an unknown outcome. Scripts can
+request separate exit codes for light and siren commands with `--strict-exit`.
+Both modes print the same JSON receipt.
+
+| Strict exit code | Meaning |
+| --- | --- |
+| 0 | `accepted` means the command was accepted. Verify the physical result separately. |
+| 3 | `rejected` means the command was refused. Check the receipt's `code`. |
+| 4 | `unknown` means the command may have taken effect. Obtain a fresh observation before making another decision. |
+| 1 or 2 | A client, daemon or argument error prevented a valid receipt. |
+
+For example, to request Siren Off for camera 42 and retain the result in a
+shell script, run the command once and capture its exit code.
+
+```sh
+status=0
+receipt=$(halo-server camera-control 42 siren off --strict-exit) || status=$?
+printf '%s\n' "$receipt"
+```
+
+Do not automatically retry a command on a nonzero exit. If delivery is
+uncertain, check the current camera state first.
+
 ## Network and private data
 
 | Service | Default/allocation | Scope |

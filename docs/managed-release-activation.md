@@ -74,6 +74,46 @@ changed the revision. Re-read it before retrying.
 - `intent_completion_failed` means the final journal write could not be
   confirmed. Check storage and rerun activation with the current revision.
 
+### Recovering an interrupted rollback
+
+**Use `rollback --resume` after an interruption.** A plain rollback after
+completion swaps the releases again. Check `prefix/selection.json` and keep
+the original prefix and state directory. The operator saves both release IDs,
+both manifest digests and the starting revision with the service states before
+stopping either unit. It also records the target of an automatic rollback
+after failed health checks.
+
+For example, suppose revision 2 has release ID `B_ID` active and `A_ID`
+previous. A rollback aims to activate `A_ID`. Use the command matching the
+selector on disk.
+
+| Current revision | Active ID | Previous ID | Recovery command |
+| --- | --- | --- | --- |
+| 2 | `B_ID` | `A_ID` | `PREFIX/bin/halo-release --prefix /absolute/prefix --state-directory /absolute/state rollback --resume --expected-revision 2` |
+| 3 | `A_ID` | `B_ID` | `PREFIX/bin/halo-release --prefix /absolute/prefix --state-directory /absolute/state rollback --resume --expected-revision 3` |
+
+Both paths verify `A_ID` against the current reader floor and finish with
+`A_ID` active at revision 3. A changed pair or unexpected revision returns
+`conflict`. While that rollback is pending, plain `rollback` also uses its
+pinned target. Once complete, `--resume` returns `no_rollback_pending` without
+stopping either service. Check selection and service health before deciding
+whether to take any further action. Only use plain `rollback` at revision 3
+after completion if you intend to switch back to `B_ID`.
+
+If the selected operator predates `--resume`, use a current verified source
+operator (`python tools/install_release.py`) with the same arguments. A pending
+intent from an older operator or a regular activation has no saved rollback
+target. In that case `explicit_activation_required` means you must name the
+intended release and its verified manifest digest. For example, to finish the
+switch to `A_ID` at revision 3, run
+
+```sh
+python tools/install_release.py --prefix /absolute/prefix --state-directory /absolute/state \
+  activate --release-id "$A_ID" --manifest-sha256 "$A_MANIFEST_SHA256" --expected-revision 3
+```
+
+### Other operator commands
+
 Operator commands after staging a verified release:
 
 ```console

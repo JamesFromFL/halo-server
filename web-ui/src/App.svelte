@@ -6,12 +6,13 @@
   import {
     authority,
     isFresh,
+    MAX_OBSERVATION_MS,
     readAppearance,
     stateSequence,
     validState,
     when,
   } from './lib/model.ts';
-  import { neededPages, expandPages } from './lib/pages.ts';
+  import { neededPages, expandPages, type PageCache } from './lib/pages.ts';
   import type { Page, Session, StateEnvelope } from './lib/types.ts';
   import Icon from './components/Icon.svelte';
   import Confirm from './components/Confirm.svelte';
@@ -62,7 +63,13 @@
   let reauthResolve: ((v: boolean) => void) | undefined;
   const fresh = $derived(isFresh(snapshot, connected, receivedAt, now));
   const generation = $derived(authority(snapshot));
-  let expanded = $state.raw<{ key: string; data: StateEnvelope; began: number } | null>(null);
+  const pageCache: PageCache = new Map();
+  let expanded = $state.raw<{
+    key: string;
+    data: StateEnvelope;
+    began: number;
+    expires: number;
+  } | null>(null);
   let pagingError = $state(false);
   let pendingPages: { key: string; request: AbortController; done: Promise<void> } | undefined;
   const sections = $derived(neededPages(snapshot, page, deviceId));
@@ -86,6 +93,7 @@
     !sections.length ||
       (!!currentPage &&
         !pagingError &&
+        now < currentPage.expires &&
         isFresh(currentPage.data, connected, currentPage.began, now)),
   );
   function cancelPages() {
@@ -98,12 +106,14 @@
       began = receivedAt;
     if (!summary || !session?.authenticated || !sections.length) {
       cancelPages();
+      pageCache.clear();
       expanded = null;
       pagingError = false;
       return;
     }
     if (!connected || !summary.daemon.available) {
       cancelPages();
+      pageCache.clear();
       return;
     }
     // One read per publication at a time, even when a complete inventory
@@ -117,10 +127,15 @@
       sections,
       (path, signal) => api.get(path, signal),
       request.signal,
+      pageCache,
+      began,
     )
       .then((data) => {
         if (pendingPages?.request !== request || request.signal.aborted) return;
-        expanded = { key, data, began };
+        const expires = Math.min(
+          ...Array.from(pageCache.values(), (entry) => entry.observedAt + MAX_OBSERVATION_MS),
+        );
+        expanded = { key, data, began, expires };
         pagingError = false;
       })
       .catch(() => {
@@ -165,6 +180,8 @@
     feedReady = undefined;
   }
   function stopFeed() {
+    cancelPages();
+    pageCache.clear();
     cancelStateRead();
     finishFeed(false);
     feedSession?.abort();

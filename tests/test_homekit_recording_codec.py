@@ -469,7 +469,7 @@ async def test_faulty_child_init_cannot_relabel_output_configuration(
     assert error.value.code == "invalid_output" and worker._closed
 
 
-def recording_tail(frames, opus_count, *, rate=24000, adapt=False, offset_ms=0):
+def recording_tail(frames, opus_count, *, rate=24000, adapt=False, offset_ms=0, duration_ms=20):
     source = native_video(320, 240, 15, seconds=7)[:frames]
     sps, pps = parameter_sets(source[0][0])
     width, height = (640, 360) if adapt else (320, 240)
@@ -484,11 +484,111 @@ def recording_tail(frames, opus_count, *, rate=24000, adapt=False, offset_ms=0):
         config_epoch=1,
     )
     inputs = [sample(payload, stamp, i) for i, (payload, stamp) in enumerate(source)]
-    for i, payload in enumerate(source_audio(count=opus_count)):
-        item = sample(payload, i * 960, i, kind="audio")
+    packet_samples = int(duration_ms * 48)
+    for i, payload in enumerate(source_audio(count=opus_count, duration=duration_ms)):
+        item = sample(payload, i * packet_samples, i, kind="audio")
         item.received_at += offset_ms / 1000
         inputs.append(item)
     return worker, source, sorted(inputs, key=lambda item: item.received_at)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duration_ms", [2.5, 5, 10, 20])
+@pytest.mark.parametrize("adapt", [False, True], ids=["copy", "adapt"])
+async def test_audio_cadence_preserves_startup_and_all_media(duration_ms, adapt):
+    count = int(4000 / duration_ms)
+    worker, source, inputs = recording_tail(60, count, duration_ms=duration_ms, adapt=adapt)
+    assert len(inputs) == 60 + count
+    output = []
+    try:
+        for item in inputs:
+            output.extend(await worker.feed(item))
+        output.extend(await worker.finish())
+    finally:
+        await worker.close()
+    assert [item.kind for item in output] == ["init", "fragment", "fragment"]
+    width, height = (640, 360) if adapt else (320, 240)
+    vcl, counts = inspect_recording(
+        output, audio=True, expected_width=width, expected_height=height
+    )
+    assert counts["video"] == 60 and counts["audio"] > 0
+    if not adapt:
+        assert vcl == [
+            nal for payload, _ in source for nal in split_annexb(payload) if nal[0] & 31 in {1, 5}
+        ]
+    with av.open(BytesIO(b"".join(item.payload for item in output))) as clip:
+        audio = [packet for packet in clip.demux(audio=0) if packet.size]
+        assert audio[0].pts == -1024  # AAC priming
+        assert (audio[-1].pts + audio[-1].duration) * audio[-1].time_base == 4
+
+
+@pytest.mark.asyncio
+async def test_short_audio_can_lead_video_through_the_last_copy_decision_frame():
+    # At 24 fps the first picture past 3.8 seconds arrives at 3.833... s.
+    # A four-second GOP needs adaptation only after that picture arrives.
+    source = encode_source(
+        width=320, height=240, fps=24, profile="high", level="4.0", frames=120, gop=96
+    )
+    sps, pps = parameter_sets(source[0][0])
+    worker = RecordingWorker(
+        RecordingConfiguration(
+            VideoConfiguration(320, 240, 24, "high", "4.0", 2000),
+            RecordingAudioConfiguration(),
+            i_frame_interval_ms=4000,
+        ),
+        video_sps=sps,
+        video_pps=pps,
+        capture_epoch=1,
+        config_epoch=1,
+    )
+    inputs = [sample(data, pts, i) for i, (data, pts) in enumerate(source)]
+    inputs.extend(
+        sample(data, i * 240, i, kind="audio")
+        for i, data in enumerate(source_audio(count=1000, duration=5))
+    )
+    # Keep the timestamps aligned but deliver each audio packet up to one
+    # second before the corresponding picture.
+    inputs.sort(key=lambda item: (item.received_at - (1 if item.kind == "audio" else 0), item.kind))
+    output = []
+    try:
+        for item in inputs:
+            output.extend(await worker.feed(item))
+        output.extend(await worker.finish())
+    finally:
+        await worker.close()
+    _, counts = inspect_recording(output, audio=True, expected_width=320, expected_height=240)
+    assert counts["video"] == 120 and counts["audio"] > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padded", [False, True], ids=["media-time", "bytes"])
+async def test_audio_waiting_for_video_cannot_exceed_either_startup_limit(padded):
+    worker, _, _ = recording_tail(1, 0)
+    payload = source_audio(count=1)[0]
+    limit = 250  # 5 seconds of 20 ms packets
+    if padded:
+        # One code-3 Opus frame padded to 16 KiB. Each 255 includes its
+        # own length byte and 254 padding bytes.
+        extra = 16 * 1024 - len(payload) - 2
+        repeats, tail = divmod(extra, 255)
+        payload = (
+            bytes([payload[0] | 3, 0x41])
+            + b"\xff" * repeats
+            + bytes([tail])
+            + payload[1:]
+            + bytes(254 * repeats + tail)
+        )
+        assert len(payload) == 16 * 1024
+        limit = 32  # 512 KiB
+    try:
+        for i in range(limit):
+            assert await worker.feed(sample(payload, i * 960, i, kind="audio")) == ()
+        with pytest.raises(RecordingError) as error:
+            await worker.feed(sample(payload, limit * 960, limit, kind="audio"))
+        assert error.value.code == "audio_alignment"
+    finally:
+        await worker.close()
+    assert worker.pid is None and not worker.pending_resources
 
 
 @pytest.mark.asyncio

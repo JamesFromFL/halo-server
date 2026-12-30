@@ -509,6 +509,11 @@ When copying H.264, Halo skips a short keyframe gap only if the next full
 group of pictures and the final video or AAC samples can still fit in the
 fragment. The same bound determines when the worker commits to copying.
 
+The worker can queue up to five seconds of continuous Opus while deciding
+whether to copy video. This covers one four-second fragment and one second
+of track skew. The 512 KiB byte limit applies independently.
+Short packets can fill the same time window as 20 ms packets.
+
 One input request at a time and at most two staged output packets preserve pull
 backpressure. Two killable native recording workers, finite bytes/deadlines and
 owned TERM/KILL/reap bound conversion. Every feed, queued result and final

@@ -21,6 +21,7 @@ const requests = [],
   subscribers = new Set();
 let account = 1,
   observationAge = 0,
+  battery = 68,
   recordingRevision = 0,
   writeEnabled = true,
   available = true,
@@ -48,7 +49,7 @@ const camera = () => ({
   kind: 'camera',
   scope: { ...scope(), device_generation: account },
   capabilities: ['video', 'light', 'siren'],
-  observed: { source_available: true, battery_percent: null, light: false, siren: null },
+  observed: { source_available: true, battery_percent: battery, light: false, siren: null },
   homekit: {
     selected: true,
     published: true,
@@ -60,7 +61,7 @@ const camera = () => ({
 });
 let holdPage = false,
   releasePage;
-const pageVersion = 'a'.repeat(64);
+let pageVersion = 'a'.repeat(64);
 let stateSequence = 0;
 let webBoot = 'web-fixture',
   holdState = false,
@@ -107,8 +108,14 @@ function snapshot() {
         published_count: 1,
         recording_revision: recordingRevision,
       },
-      devices: [{ ...camera(), id: 'first', camera_id: 'first', name: 'First' }],
-      pages: { cameras: { version: pageVersion, total: 2, next: 1 } },
+      devices: Array.from({ length: 16 }, (_, i) => ({
+        ...camera(),
+        id: 'c' + i,
+        camera_id: 'c' + i,
+        name: 'First ' + i,
+        observed: { ...camera().observed, battery_percent: null },
+      })),
+      pages: { cameras: { version: pageVersion, content_versioned: true, total: 17, next: 16 } },
       activity: { epoch: 'fixture', cursor: 0, capacity: 256, entries: [], truncated: false },
       truncated: true,
     },
@@ -248,14 +255,14 @@ const server = createServer(async (request, response) => {
       }
       return send(result);
     }
-    if (path === '/api/web/v1/state/cameras/' + pageVersion + '/1') {
+    if (path === '/api/web/v1/state/cameras/' + pageVersion + '/16') {
       const payload = {
         resource: 'cameras',
         version: pageVersion,
         epoch: 'account-' + account,
-        total: 2,
+        total: 17,
         next: null,
-        offset: 1,
+        offset: 16,
         rows: [camera()],
       };
       if (holdPage) {
@@ -412,6 +419,39 @@ try {
   await expect(on).toBeEnabled();
   assert.equal(writes.length, 0);
   checks.push('A new web boot rechecks the session and a reconnect restores current controls');
+
+  const pageReads = () => requests.filter((r) => r.path.includes('/state/cameras/')).length;
+  await expect(page.getByText('68%', { exact: true })).toBeVisible();
+  const beforeIdentical = pageReads();
+  for (let i = 0; i < 4; i++) {
+    await deliver(snapshot());
+    await page.waitForTimeout(2000);
+  }
+  assert.equal(pageReads(), beforeIdentical);
+  await page.waitForTimeout(2100);
+  await deliver(snapshot());
+  await expect.poll(pageReads).toBe(beforeIdentical + 1);
+  checks.push(
+    'A 17-camera detail uses no extra continuation reads for four equal pushes and refreshes after ten seconds',
+  );
+
+  holdPage = true;
+  pageVersion = 'b'.repeat(64);
+  battery = 67;
+  await deliver(snapshot());
+  await expect.poll(() => typeof releasePage).toBe('function');
+  pageVersion = 'c'.repeat(64);
+  battery = 66;
+  await deliver(snapshot());
+  await expect(page.getByText('66%', { exact: true })).toBeVisible();
+  releasePage();
+  releasePage = undefined;
+  await deliver(snapshot());
+  await expect(page.getByText('66%', { exact: true })).toBeVisible();
+  await expect(on).toBeEnabled();
+  checks.push(
+    'A changed battery refreshes the continuation and a delayed older page cannot overwrite it',
+  );
   timer = setInterval(publish, 1000);
   await page.evaluate(() => {
     window.clockOffset = -60000;
@@ -566,7 +606,7 @@ try {
   await sound.click();
   holdPage = true;
   publish();
-  await expect.poll(() => typeof releasePage).toBe('function');
+  await expect.poll(() => typeof releasePage, { timeout: 14000 }).toBe('function');
   const count = requests.filter((r) => r.path.includes('/state/cameras/')).length;
   publish();
   await page.waitForTimeout(1100);

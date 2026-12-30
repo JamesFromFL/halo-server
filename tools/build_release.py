@@ -16,7 +16,9 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import zipfile
 from dataclasses import replace
+from email.parser import BytesHeaderParser
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
@@ -107,11 +109,14 @@ def node_inputs(source, work):
         raise ValueError("unqualified official Node input")
     home = work.parent / "gpg-home"
     home.mkdir(mode=0o700)
-    result = run(
-        ["/usr/bin/gpgv", "--homedir", home, "--keyring", keyring, "--status-fd", "1", signed]
-    )
+    try:
+        result = run(
+            ["/usr/bin/gpgv", "--homedir", home, "--keyring", keyring, "--status-fd", "1", signed]
+        )
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"Invalid Node signature in {signed}. Refresh this input") from exc
     if "[GNUPG:] VALIDSIG " + NODE_SIGNER + " " not in result.stdout:
-        raise ValueError("Node signature signer mismatch")
+        raise ValueError(f"Node signature signer mismatch in {signed}")
     prefix = "node-v26.12.1-linux-x64/"
     with tarfile.open(archive, "r:xz") as package:
         for name, destination in [
@@ -178,9 +183,38 @@ def locked_requirements(wheelhouse):
     return canonical_requirements
 
 
+def application_requirement(wheel):
+    """Bind the application wheel to the project in the same exported checkout."""
+    from packaging.utils import canonicalize_name, parse_wheel_filename
+    from packaging.version import Version
+
+    project = tomllib.loads((wheel.parent.parent / "pyproject.toml").read_text())["project"]
+    name = canonicalize_name(project["name"], validate=True)
+    version = str(Version(project["version"]))
+    wheel_name, wheel_version, _, _ = parse_wheel_filename(wheel.name)
+    if name != "halo-server" or wheel_name != name or str(wheel_version) != version:
+        raise ValueError("Application wheel filename differs from archived project")
+    with zipfile.ZipFile(wheel) as archive:
+        expected = f"halo_server-{version}.dist-info/METADATA"
+        metadata = [
+            info for info in archive.infolist() if info.filename.endswith(".dist-info/METADATA")
+        ]
+        if len(metadata) != 1 or metadata[0].filename != expected:
+            raise ValueError("Expected a single application wheel METADATA file")
+        headers = BytesHeaderParser().parsebytes(archive.read(metadata[0]))
+    names = headers.get_all("Name", [])
+    if (
+        len(names) != 1
+        or canonicalize_name(names[0], validate=True) != name
+        or headers.get_all("Version", []) != [version]
+    ):
+        raise ValueError("Application wheel metadata differs from archived project")
+    return f"{name}=={version} --hash=sha256:{digest(wheel)}\n"
+
+
 def install_python(wheel, wheelhouse, work):
     requirements = locked_requirements(wheelhouse)
-    requirements += f"halo-server==0.1.0 --hash=sha256:{digest(wheel)}\n"
+    requirements += application_requirement(wheel)
     locked = work / "notices/runtime-requirements.txt"
     locked.write_text(requirements)
     shutil.copyfile(wheelhouse / "wheel-inputs.json", work / "notices/wheel-inputs.json")
@@ -628,7 +662,7 @@ def check_wheel_lock(lock, wheelhouse):
                 ):
                     raise ValueError("Unexpected source build")
                 shutil.copyfile(wheelhouse / filename, built / filename)
-                (built / "http_ece-1.1.0.build.json").write_bytes(canonical(row["source_build"]))
+                (built / preparer.HTTP_ECE_RECEIPT).write_bytes(canonical(row["source_build"]))
         expected = preparer.select_wheels(tomllib.loads(lock.read_text()), built)
         for row in expected:
             row.pop("_path", None)

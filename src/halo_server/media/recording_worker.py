@@ -38,6 +38,8 @@ MAX_INIT = 1024 * 1024
 MAX_FRAGMENT = 8 * 1024 * 1024
 MAX_INTERLEAVE_SECONDS = load("formats").MAX_RECORDING_INTERLEAVE_SECONDS
 TARGET_MIN_FRAGMENT = Fraction(3, 2)
+MAX_COPY_DECISION_SECONDS = Fraction(19, 5)
+MAX_STARTUP_AUDIO_BYTES = 512 * 1024
 
 
 class RecordingFailure(ValueError):
@@ -138,14 +140,16 @@ class Recording:
             or not (1000 + self.video.fps - 1) // self.video.fps <= interval <= 4000
         ):
             raise ValueError
-        self.key_interval = min(Fraction(interval, 1000), Fraction(19, 5))
+        self.key_interval = min(Fraction(interval, 1000), MAX_COPY_DECISION_SECONDS)
         # Skipping a short IDR gap commits the current fragment to the
         # entire next GOP. Allow for the last picture or AAC priming and
         # rounding at the cut, whichever track could extend farther.
         tail = Fraction(1, self.video.fps)
         if self.audio_config:
             tail = max(tail, Fraction(2 * 1024, self.audio_config["sample_rate"]))
-        remaining = Fraction(config["fragment_length_ms"], 1000) - self.key_interval - tail
+        fragment_seconds = Fraction(config["fragment_length_ms"], 1000)
+        remaining = fragment_seconds - self.key_interval - tail
+        self.startup_audio_seconds = fragment_seconds + MAX_INTERLEAVE_SECONDS
         self.copy_min_fragment = min(TARGET_MIN_FRAGMENT, remaining)
         self.encoder_gop = max(1, self.video.fps * min(2000, interval) // 1000)
         self.source_key = None
@@ -436,7 +440,7 @@ class Recording:
                 or self.last_video is not None
                 and pts - self.last_video < Fraction(1, self.video.fps)
                 or self.buffered_bytes > budget
-                or elapsed >= Fraction(19, 5)
+                or elapsed >= MAX_COPY_DECISION_SECONDS
             ):
                 self.select("adapt")
             # Select at the first possible cut so the buffered prefix
@@ -523,10 +527,17 @@ class Recording:
 
     def queue_audio(self, payload, pts, duration):
         if self.container is None:
+            # Reserve one full fragment plus the permitted audio lead. A
+            # video frame can arrive just after the 3.8 s decision point.
+            # Opus continuity and its 120-sample minimum also bound the packet
+            # count, even for the shortest (2.5 ms) frames.
+            if (
+                pts + duration - self.first_track_times["audio"] > self.startup_audio_seconds
+                or self.pending_audio_bytes + len(payload) > MAX_STARTUP_AUDIO_BYTES
+            ):
+                raise RecordingFailure("audio_alignment")
             self.pending_audio.append((payload, pts, duration))
             self.pending_audio_bytes += len(payload)
-            if len(self.pending_audio) > 256 or self.pending_audio_bytes > 512 * 1024:
-                raise ValueError
         else:
             self.encode_audio(payload, pts, duration)
 

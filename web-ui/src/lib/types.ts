@@ -245,6 +245,7 @@ export interface NoncameraState {
 export type Resource = 'cameras' | 'noncamera' | 'bridge' | 'activity';
 export interface PageInfo {
   version: string;
+  content_versioned?: boolean;
   next: number | null;
   total: number;
 }

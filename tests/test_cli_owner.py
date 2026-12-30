@@ -1,11 +1,15 @@
 """Owner CLI uses exact observed scope/CAS and never silently retries effects."""
 
+import asyncio
 import json
+import subprocess
+import sys
 
 import pytest
 from test_tui_owner import OwnerClient
 
 from halo_server import cli
+from halo_server.api.admin import AdminServer
 from halo_server.tui.client import AdminClientError
 
 
@@ -66,6 +70,70 @@ def test_CLI_control_unknown_is_reported_once(client, capsys):
     assert cli.main(["camera-control", "42", "light", "on"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "unknown"
     assert len([call for call in client.calls if call[0] == "control"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,code,strict_exit",
+    [
+        ("accepted", "ok", 0),
+        ("rejected", "stale_scope", 3),
+        ("unknown", "control_timeout", 4),
+    ],
+)
+async def test_script_receives_camera_outcome_with_unchanged_json(
+    tmp_path, status, code, strict_exit
+):
+    controls = OwnerClient().controls
+    controls["cameras"][0]["has_siren"] = True
+    receipt = {"status": status, "code": code}
+    calls = []
+
+    async def handle(method, params):
+        if method == "camera_control_list":
+            return controls
+        assert method == "camera_control"
+        assert params["control"] == "siren" and params["enabled"] is False
+        calls.append(params["operation_id"])
+        return receipt
+
+    server = AdminServer(tmp_path / "admin.sock", handle)
+    await server.start()
+    try:
+        for options, expected in [([], 0), (["--strict-exit"], strict_exit)]:
+            calls.clear()
+            result = await asyncio.to_thread(
+                subprocess.run,
+                [
+                    sys.executable,
+                    "-m",
+                    "halo_server",
+                    "camera-control",
+                    "--runtime-directory",
+                    str(tmp_path),
+                    "--state-directory",
+                    str(tmp_path / "state"),
+                    "42",
+                    "siren",
+                    "off",
+                    *options,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert result.returncode == expected, result.stderr
+            assert result.stdout == json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+            assert len(calls) == 1
+    finally:
+        await server.stop()
+
+
+def test_strict_camera_control_keeps_client_errors_distinct(client, capsys):
+    assert cli.main(["camera-control", "--strict-exit", "absent", "light", "off"]) == 1
+    output = capsys.readouterr()
+    assert output.err and not output.out
+    assert not any(call[0] == "control" for call in client.calls)
 
 
 def test_CLI_support_creates_requested_private_report(client, tmp_path, capsys):

@@ -36,7 +36,7 @@ def source_audio(
     encoder.open()
     result = []
     for index in range(count):
-        size = rate * duration // 1000
+        size = int(rate * duration // 1000)
         t = (np.arange(size) + index * size) / rate
         frequency = 440 if not edge_tones or index < 2 else (1000 if index >= count - 2 else 0)
         data = (np.sin(2 * np.pi * frequency * t) * gain).astype("int16")

@@ -16,7 +16,13 @@ from uuid import UUID
 from halo_server.api.admin import AdminProtocolError
 from halo_server.media.manager import owned_thread
 from halo_server.private_json import PrivateJsonError, PrivateJsonStore
-from halo_server.release_activation import ActivationError, ReleaseReference
+from halo_server.release_activation import (
+    ActivationConflict,
+    ActivationError,
+    ReleaseReference,
+    ReleaseSelection,
+    decode_selection,
+)
 from halo_server.release_legacy import capture_owner, verify_stopped
 from halo_server.release_service import (
     HEALTH_SECONDS,
@@ -182,12 +188,21 @@ class ServiceIntent:
     daemon_enabled: bool = False
     web_active: bool = False
     web_enabled: bool = False
+    rollback_from: ReleaseSelection | None = None
 
     def __post_init__(self):
         flags = self.daemon_active, self.daemon_enabled, self.web_active, self.web_enabled
         if (
             type(self.version) is not int
-            or self.version != 1
+            or self.version != (2 if self.rollback_from is not None else 1)
+            or self.rollback_from is not None
+            and (
+                self.phase == "idle"
+                or not isinstance(self.rollback_from, ReleaseSelection)
+                or self.rollback_from.previous is None
+                or self.rollback_from.previous == self.rollback_from.active
+                or self.rollback_from.revision < 1
+            )
             or type(self.revision) is not int
             or not 0 <= self.revision < 2**53
             or any(type(value) is not bool for value in flags)
@@ -200,11 +215,17 @@ class ServiceIntent:
             raise ActivationError("Service activation intent is invalid", code="invalid_intent")
 
     def as_dict(self):
-        return asdict(self)
+        # Keep idle and ordinary activation records readable by older operators.
+        payload = asdict(self)
+        if self.rollback_from is None:
+            del payload["rollback_from"]
+        return payload
 
 
 def _decode_intent(payload):
-    if set(payload) != set(ServiceIntent.__dataclass_fields__):
+    if set(payload) == set(ServiceIntent.__dataclass_fields__):
+        payload = payload | {"rollback_from": decode_selection(payload["rollback_from"])}
+    elif set(payload) != set(ServiceIntent().as_dict()):
         raise ActivationError("Service activation intent is invalid", code="invalid_intent")
     return ServiceIntent(**payload)
 
@@ -294,6 +315,31 @@ class ManagedServicesController:
             raise ActivationError("Another prefix has unfinished work", code="activation_pending")
         return saved
 
+    async def resolve_rollback(
+        self, selected: ReleaseSelection, *, resume: bool
+    ) -> ReleaseSelection:
+        pending = await self._load_intent()
+        if pending.phase == "idle":
+            if resume:
+                raise ActivationError("No rollback is pending", code="no_rollback_pending")
+            return selected
+        original = pending.rollback_from
+        if original is None:
+            # A legacy intent has no trustworthy target. An explicit activation
+            # can still recover its saved unit states without guessing a release.
+            raise ActivationError(
+                "Unfinished work requires a release ID and manifest digest",
+                code="explicit_activation_required",
+            )
+        # Accept only the pre-switch state or its exact single committed swap.
+        if selected != original and not (
+            selected.revision == original.revision + 1
+            and selected.active == original.previous
+            and selected.previous == original.active
+        ):
+            raise ActivationConflict("Rollback selection changed", code="conflict")
+        return original
+
     @property
     def activation_pending(self):
         return self._intent is not None
@@ -324,12 +370,16 @@ class ManagedServicesController:
         # A new configure() must take a fresh snapshot of both units.
         self.original = None
 
-    async def configure(self, verified, *, first_install=False):
+    async def configure(self, verified, *, first_install=False, rollback_from=None):
         self.target_web = supports_web(verified)
         if self.original is None and self.install_web and not self.target_web:
             raise ActivationError("Target release has no web companion", code="unsupported")
         self.first_install = first_install
+        version = 2 if rollback_from is not None else 1
         if self.original is not None:
+            # Health recovery can reverse a just-completed selection. Pin
+            # that swap at the next durable phase before changing code again.
+            self._intent = replace(self._intent, version=version, rollback_from=rollback_from)
             return
         original = {unit: await self._inspect(unit) for unit in (UNIT_NAME, WEB_UNIT_NAME)}
         pending = await self._load_intent()
@@ -344,6 +394,8 @@ class ManagedServicesController:
             desired[WEB_UNIT_NAME] = UnitState(True, pending.web_active, pending.web_enabled)
         self.original, self.desired = original, desired
         self._intent = ServiceIntent(
+            version=version,
+            rollback_from=rollback_from,
             revision=pending.revision,
             phase="stopping",
             prefix=str(self.prefix),

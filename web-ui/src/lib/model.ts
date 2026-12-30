@@ -24,6 +24,8 @@ export function authority(state: StateEnvelope | null): string {
     state?.state?.homekit.registry_revision,
   ]);
 }
+export const MAX_OBSERVATION_MS = 15_000;
+
 export function isFresh(
   state: StateEnvelope | null,
   connected: boolean,
@@ -37,7 +39,7 @@ export function isFresh(
     typeof state.web.observation_age_seconds === 'number' &&
     state.web.observation_age_seconds >= 0 &&
     now >= receivedAt &&
-    state.web.observation_age_seconds * 1000 + now - receivedAt < 15_000
+    state.web.observation_age_seconds * 1000 + now - receivedAt < MAX_OBSERVATION_MS
   );
 }
 export function managementSummary(snapshot: StateEnvelope | null, fresh: boolean) {
