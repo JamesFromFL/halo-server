@@ -15,6 +15,7 @@ from halo_server.release_activation import (
     ReleaseActivator,
     SelectionStore,
 )
+from halo_server.release_guard import ReleaseGuard
 from halo_server.release_modes import ManagedModeStore
 from halo_server.release_operator import _run, parser
 from halo_server.release_service import UNIT_NAME, WEB_UNIT_NAME
@@ -361,7 +362,7 @@ async def test_failed_intent_persistence_prevents_drain_or_stop(units):
 
 
 @pytest.mark.asyncio
-async def test_immediate_post_stop_storage_fault_keeps_original_intent_for_retry(units):
+async def test_immediate_post_stop_storage_fault_restores_original_units_before_retry(units):
     op = operator(units)
     save = op.service.intent.save
 
@@ -374,8 +375,9 @@ async def test_immediate_post_stop_storage_fault_keeps_original_intent_for_retry
     with pytest.raises(ActivationError) as failure:
         await op.activate(B, expected_revision=1)
     assert failure.value.code == "activation_pending"
-    assert op.service.intent.load().phase == "stopping"
-    assert mask(units) == ((False, True), (False, True))
+    assert op.service.intent.load().phase == "idle"
+    assert mask(units) == ((True, True), (True, True))
+    assert op.selection.load().active == A
     retry = operator(units)
     assert (await retry.activate(B, expected_revision=1)).status == "active"
     assert mask(units) == ((True, True), (True, True))
@@ -447,3 +449,65 @@ async def test_uninstall_cancels_pending_startup_intent(units):
     assert (await uninstall.uninstall(expected_revision=1))["status"] == "uninstalled"
     assert mask(units) == ((False, False), (False, False))
     assert uninstall.service.intent.load().phase == "idle"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uninstall", [False, True])
+@pytest.mark.parametrize("late", [False, True], ids=["client-open", "racing-client"])
+async def test_busy_client_leaves_original_services_running(units, uninstall, late):
+    op = operator(units)
+    original_stop = op.service.stop
+    state = units.paths.state_directory
+    before = op.selection.load(), op.policy.load(), mask(units)
+    client = None
+
+    async def stop():
+        nonlocal client
+        await original_stop()
+        if late:
+            client = ReleaseGuard.acquire(state, create=True)
+
+    op.service.stop = stop
+    try:
+        if not late:
+            client = ReleaseGuard.acquire(state, create=True)
+        with pytest.raises(ActivationError, match="client") as caught:
+            if uninstall:
+                await op.uninstall(expected_revision=1)
+            else:
+                await op.activate(B, expected_revision=1)
+        assert caught.value.code == "busy"
+        assert (op.selection.load(), op.policy.load(), mask(units)) == before
+        assert op.service.intent.load().phase == "idle"
+        if late:
+            assert (UNIT_NAME, "stop") in units.calls
+            assert (UNIT_NAME, "start") in units.calls
+        else:
+            assert units.calls == []
+    finally:
+        if client:
+            client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("point", ["disable", "remove"])
+async def test_failed_uninstall_restores_both_units(units, point):
+    op = operator(units)
+    before = op.selection.load(), op.policy.load(), mask(units)
+    original_disable = op.service.disable
+
+    async def disable():
+        await original_disable()
+        if point == "disable":
+            raise ActivationError("failed disable", code="fixture")
+
+    def remove(**_):
+        raise ActivationError("failed removal", code="fixture")
+
+    op.service.disable = disable
+    op.selection.remove = remove
+    with pytest.raises(ActivationError) as caught:
+        await op.uninstall(expected_revision=1)
+    assert caught.value.code == "fixture"
+    assert (op.selection.load(), op.policy.load(), mask(units)) == before
+    assert op.service.intent.load().phase == "idle"

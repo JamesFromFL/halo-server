@@ -302,7 +302,7 @@ class ManagedServicesController:
         self._intent = None
         self.original = self.desired = None
         self.target_web = False
-        self.first_install = False
+        self.stop_attempted = False
 
     async def _inspect(self, unit):
         return await inspect_unit(
@@ -345,7 +345,6 @@ class ManagedServicesController:
         return self._intent is not None
 
     async def _phase(self, phase):
-        # A plain uninstall stop has no target and must never schedule restarts.
         if self._intent is None:
             return
         try:
@@ -374,12 +373,22 @@ class ManagedServicesController:
         self.target_web = supports_web(verified)
         if self.original is None and self.install_web and not self.target_web:
             raise ActivationError("Target release has no web companion", code="unsupported")
-        self.first_install = first_install
         version = 2 if rollback_from is not None else 1
         if self.original is not None:
             # Health recovery can reverse a just-completed selection. Pin
             # that swap at the next durable phase before changing code again.
             self._intent = replace(self._intent, version=version, rollback_from=rollback_from)
+            return
+        await self.capture_intent(first_install=first_install, rollback_from=rollback_from)
+
+    @property
+    def managed_pids(self):
+        """Only the observed active MainPIDs are expected to hold the lifetime lock."""
+        return frozenset(state.pid for state in (self.original or {}).values() if state.active)
+
+    async def capture_intent(self, *, first_install=False, rollback_from=None):
+        """Snapshot both units before an activation or uninstall can stop either."""
+        if self.original is not None:
             return
         original = {unit: await self._inspect(unit) for unit in (UNIT_NAME, WEB_UNIT_NAME)}
         pending = await self._load_intent()
@@ -394,7 +403,7 @@ class ManagedServicesController:
             desired[WEB_UNIT_NAME] = UnitState(True, pending.web_active, pending.web_enabled)
         self.original, self.desired = original, desired
         self._intent = ServiceIntent(
-            version=version,
+            version=2 if rollback_from is not None else 1,
             rollback_from=rollback_from,
             revision=pending.revision,
             phase="stopping",
@@ -441,15 +450,9 @@ class ManagedServicesController:
             )
         await self.command(UNIT_NAME, "daemon-reload")
 
-    async def _capture_intent(self):
-        # Uninstall has no target release, but still must retire both owners.
-        if self.original is None:
-            await self._load_intent()
-            self.original = {unit: await self._inspect(unit) for unit in (UNIT_NAME, WEB_UNIT_NAME)}
-            self.desired = dict(self.original)
-
     async def stop(self):
-        await self._capture_intent()
+        self.stop_attempted = False
+        await self.capture_intent()
         current = {unit: await self._inspect(unit) for unit in (UNIT_NAME, WEB_UNIT_NAME)}
         clients = {UNIT_NAME: self.client, WEB_UNIT_NAME: self.web_client}
         owners = {}
@@ -471,6 +474,7 @@ class ManagedServicesController:
                         ) from error
             for unit in (WEB_UNIT_NAME, UNIT_NAME):
                 if current[unit].exists:
+                    self.stop_attempted = True
                     await self.command(unit, "stop")
                 await verify_stopped(clients[unit], owners[unit])
             await self._phase("stopped")
@@ -488,8 +492,9 @@ class ManagedServicesController:
             self.startup.update,
             lambda row: replace(row, suppressed=False, active=False, enabled=False),
         )
-        # An explicit uninstall supersedes any interrupted activation.
-        self._intent = await self._load_intent()
+
+    async def finish_uninstall(self):
+        # Keep the original startup masks until selection removal is confirmed.
         await self._finish()
 
     async def _poll(self, client, reference, predicate):

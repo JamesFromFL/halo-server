@@ -26,6 +26,7 @@ from halo_server.private_json import MAX_REVISION, PrivateJsonError, PrivateJson
 READER_VERSION = 19
 MINIMUM_READER = 14
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+CLIENT_BUSY = "Close managed Halo clients and wait for any retiring processes, then retry."
 
 
 class ActivationError(PrivateJsonError):
@@ -390,9 +391,30 @@ class ReleaseActivator:
                 self.state_directory, exclusive=True, nonblocking=True, create=True
             )
         except ReleaseGuardError as error:
-            raise ActivationError(
-                "Managed daemon or child retirement is incomplete", code="busy"
-            ) from error
+            raise ActivationError(CLIENT_BUSY, code="busy") from error
+
+    def _check_clients(self):
+        """Linux advisory snapshot only. The post-stop exclusive flock is authoritative."""
+        from halo_server.release_guard import GUARD_NAME
+
+        owners = getattr(self.service, "managed_pids", ())
+        try:
+            info = (self.state_directory / GUARD_NAME).lstat()
+            identity = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+            with open("/proc/locks", encoding="ascii") as locks:
+                for line in locks:
+                    fields = line.split()
+                    if len(fields) < 6 or fields[1] != "FLOCK":
+                        continue
+                    major, minor, inode = fields[5].split(":")
+                    if (int(major, 16), int(minor, 16), int(inode)) == identity and int(
+                        fields[4]
+                    ) not in owners:
+                        raise ActivationError(CLIENT_BUSY, code="busy")
+        except (OSError, ValueError):
+            # First install, restricted procfs or an unfamiliar kernel format.
+            # Never use the snapshot to grant access to the selector.
+            return
 
     async def activate(self, reference, *, expected_revision):
         return await self._owned(reference, expected_revision)
@@ -433,10 +455,13 @@ class ReleaseActivator:
                 )
                 if not _integer(verified.reader_version, policy.minimum_reader):
                     raise ActivationError(code="reader_too_old")
-                await self.service.configure(verified)
-                await self.service.before_select(verified)
+                if configure := getattr(self.service, "configure", None):
+                    await configure(verified)
+                if before_select := getattr(self.service, "before_select", None):
+                    await before_select(verified)
             finally:
-                gate.close()
+                if gate is not None:
+                    gate.close()
             await self.service.start(current)
             if not await self.service.healthy(current):
                 raise ActivationError(code="local_health_failed")
@@ -503,11 +528,12 @@ class ReleaseActivator:
                 )
             if self.prepare_unit:
                 await self.service.prepare(self.prefix)
-            await self.service.stop()
-            # EX is nonblocking and only succeeds after daemon AND all inherited
-            # native/adapter owners retired. A PID disappearing is not proof.
-            gate = self.guard()
+            await owned_thread(self._check_clients)
             try:
+                await self.service.stop()
+                # EX is nonblocking and only succeeds after daemon AND all inherited
+                # native/adapter owners retired. A PID disappearing is not proof.
+                gate = self.guard()
                 # Another prefix may have raised the canonical floor while this
                 # transaction verified artifacts or waited for old processes.
                 policy = await owned_thread(self.policy.load)
@@ -531,7 +557,7 @@ class ReleaseActivator:
                     self.selection.activate, reference, expected_revision=revision
                 )
             except Exception as error:
-                if getattr(self.service, "activation_pending", False):
+                if selected.active and getattr(self.service, "stop_attempted", True):
                     recovery_gate, gate = gate, None
                     await self._restore_selected(recovery_gate, error)
                 elif getattr(error, "possibly_saved", False):
@@ -615,10 +641,21 @@ class ReleaseActivator:
             selected = await owned_thread(self.selection.load)
             if not _integer(revision) or selected.revision != revision:
                 raise ActivationConflict("Managed release selection changed", code="conflict")
-            await self.service.stop()
-            gate = self.guard()
-            await self.service.disable()
-            await owned_thread(self.selection.remove, expected_revision=revision)
+            if capture := getattr(self.service, "capture_intent", None):
+                await capture()
+            await owned_thread(self._check_clients)
+            try:
+                await self.service.stop()
+                gate = self.guard()
+                await self.service.disable()
+                await owned_thread(self.selection.remove, expected_revision=revision)
+            except Exception as error:
+                if selected.active and getattr(self.service, "stop_attempted", True):
+                    recovery_gate, gate = gate, None
+                    await self._restore_selected(recovery_gate, error)
+                raise
+            if finish := getattr(self.service, "finish_uninstall", None):
+                await finish()
             return {
                 "status": "uninstalled",
                 "code": "ok",

@@ -11,7 +11,12 @@ import threading
 from pathlib import Path
 
 from halo_server.paths import ServerPaths
-from halo_server.release_activation import ActivationError, ReleaseActivator, ReleaseReference
+from halo_server.release_activation import (
+    CLIENT_BUSY,
+    ActivationError,
+    ReleaseActivator,
+    ReleaseReference,
+)
 from halo_server.release_service import render_user_unit, render_web_unit
 
 
@@ -274,7 +279,12 @@ def main(argv=None):
     except ActivationError as error:
         print(
             json.dumps(
-                {"status": "failed", "code": error.code, "possibly_saved": error.possibly_saved},
+                {
+                    "status": "failed",
+                    "code": error.code,
+                    "possibly_saved": error.possibly_saved,
+                    **({"message": CLIENT_BUSY} if str(error) == CLIENT_BUSY else {}),
+                },
                 separators=(",", ":"),
             ),
             file=sys.stderr,
