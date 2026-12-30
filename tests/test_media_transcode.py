@@ -110,7 +110,8 @@ async def test_incompatible_source_is_scaled_letterboxed_profile_converted_and_r
 
 
 @pytest.mark.asyncio
-async def test_square_doorbell_preserves_all_four_edges_and_proportions():
+@pytest.mark.parametrize(("size", "kbps"), [(480, 132), (640, 500), (960, 299)])
+async def test_square_doorbell_preserves_all_four_edges_and_proportions(size, kbps):
     # A bright border exactly one tenth of the image width on all four sides.
     pixels = np.full((1080 * 3 // 2, 1080), 128, dtype=np.uint8)
     pixels[:1080] = 200
@@ -119,17 +120,19 @@ async def test_square_doorbell_preserves_all_four_edges_and_proportions():
     source.pts = 0
     encoder = open_encoder(asdict(VideoConfiguration(1080, 1080, 30, "high", "4.0", 2000)))
     (packet,) = encoder.encode(source)
-    adapter = AccessUnitAdapter(VideoConfiguration(640, 640, 30, "main", "3.1", 500))
+    adapter = AccessUnitAdapter(VideoConfiguration(size, size, 30, "main", "3.1", kbps))
     try:
         (unit,) = await adapter.feed(bytes(packet), 0, capture_epoch=1)
         assert unit.mode == "adapt"
         decoder = av.CodecContext.create("h264", "r")
         (frame,) = decoder.decode(av.Packet(unit.payload))
-        assert (frame.width, frame.height, decoder.sample_aspect_ratio) == (640, 640, 1)
-        luma = frame.to_ndarray(format="yuv420p")[:640]
+        assert (frame.width, frame.height, decoder.sample_aspect_ratio) == (size, size, 1)
+        luma = frame.to_ndarray(format="yuv420p")[:size]
+        border = size // 10
+        outer, inner = border - 2, border + 2
         for axis in (luma, luma.T):
-            assert (axis[:62] > 128).all() and (axis[-62:] > 128).all()
-        assert (luma[66:-66, 66:-66] < 128).all()
+            assert (axis[:outer] > 128).all() and (axis[-outer:] > 128).all()
+        assert (luma[inner:-inner, inner:-inner] < 128).all()
     finally:
         await adapter.close()
 

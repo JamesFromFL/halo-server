@@ -57,13 +57,33 @@ descriptions so HomeKit signals a configuration change to paired controllers
 when the list changes. Rebuilding the same list keeps the configuration
 number stable.
 
-Home chooses the stream size. Halo fits the complete picture into the
-requested frame and preserves the source proportions. A controller that
-requests an older landscape size will still see side borders. Snapshots
-follow the requested JPEG dimensions and recording has a separate format
-list. The [adapter tests](../homekit-adapter/test/accessories.test.ts)
-read the published stream characteristics and the
-[video tests](../tests/test_media_transcode.py) check the encoded picture.
+Home selects width, height and frame rate, with the aspect ratio implicit
+in the dimensions. Halo uses the selected size for every advertised format.
+Some paired controllers still select an older landscape size outside the
+Pro 2 list, even after a configuration update. For those four sizes only,
+Halo uses the largest advertised square within the requested pixel count
+and H.264 macroblock budget.
+
+| Home live request | Pro 2 encoded picture |
+| --- | --- |
+| 640 × 360 or 640 × 480 | 480 × 480 |
+| 1280 × 720 | 960 × 960 |
+| 1920 × 1080 | 1080 × 1080 |
+
+This compatibility fallback can produce a taller frame than Home requested.
+It keeps the bitrate, frame rate limit, profile, level and transport settings.
+The live diagnostics retain Home's request in `video_format` and report
+the observed H.264 dimensions in `actual_source_format` and
+`actual_output_format`. The controller determines the player layout.
+
+Snapshots follow the requested JPEG dimensions. Secure Video recording
+separately offers 1280 × 720 and 1920 × 1080 at 15, 24 and 30 fps. Fitting
+the full square source into these frames leaves 720 × 720 or 1080 × 1080
+pixels for the picture, respectively, with padding on both sides.
+The [adapter tests](../homekit-adapter/test/accessories.test.ts) read both
+stream characteristics. The [live tests](../tests/test_homekit_live.py)
+decode the transmitted video across a resolution change, and the
+[video tests](../tests/test_media_transcode.py) verify all four edges.
 
 ## Current recording policy
 
@@ -309,11 +329,12 @@ failed acquisition join late work and retain failed cleanup claims. SSRC, crypto
 state and sequence survive reconfiguration. Ephemeral track keys stay on private
 control channels and are excluded from status and persistent registry.
 
-The initial tested output geometries are 320x240@15, 640x360@30, 640x480@30,
-1280x720@30 and 1920x1080@30, with Baseline/Main/High and classic levels up to4.0.
-The coupled level/macroblock/rate constraints are checked after negotiation: HAP's
-separate advertised lists do not make 1080p30 at level3.1 valid. All39 legal
-catalogue combinations were actually encoded, inspected via SPS and decoded.
+The general live formats are 320x240@15, 640x360@30, 640x480@30,
+1280x720@30 and 1920x1080@30. The Doorbell Pro 2 uses the square formats and
+watch fallback above. Both support Baseline, Main and High up to level 4.0.
+Halo checks the combined level, macroblock and rate constraints after
+negotiation. For example, 1080p30 exceeds level 3.1. The tests encode,
+inspect the SPS and decode all 90 valid catalogue combinations.
 An account-free startup probe checks real native encoder/decoder behavior before
 publication. Failed/missing output capability leaves local administration and the
 control adapter available with visible degraded video health.

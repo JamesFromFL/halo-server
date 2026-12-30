@@ -90,10 +90,15 @@ session. `create_ms` measures offer creation and `set_local_ms` includes local
 ICE gathering. Both finish before Halo sends the offer to Ring. Record the
 first video sent by Halo and the first moving frame in Home separately.
 
-For a Doorbell Pro 2, compare the negotiated live size, source dimensions
-and encoded output dimensions. Confirm a square selection preserves the top,
-bottom and both sides of the scene. Check live video separately from the
-snapshot tile and note any borders the controller adds around the player.
+For a Doorbell Pro 2, compare Home's selected live size, source dimensions
+and encoded output dimensions at start and after a resolution change.
+Expect exact dimensions for an advertised square or the watch fallback.
+Check older landscape requests against the
+[Pro 2 compatibility table](direct-homekit-status.md#doorbell-pro-2-live-picture).
+Check that Home decodes the square output without stretching or losing any
+edge of the scene, and compare startup, frame pacing, audio and receiver
+loss with the previous build at the same bitrate. Check live video separately
+from the snapshot tile and note any borders the controller adds around the player.
 
 Open and refresh Home camera tiles. A cached periodic image can legitimately be older
 than a new event image; a stale tile must not be reported as fresh capture. Check a
@@ -108,8 +113,8 @@ Repeat a live open on a second authorized Apple controller and, where
 available, two selected cameras. Record the negotiated limits and any honest busy
 response; do not assume unlimited viewers.
 
-Halo's implemented catalogue is classic H.264 with a maximum advertised live target of
-1920×1080. Apple chooses a negotiated target and source compatibility determines whether
+Halo's classic H.264 catalogue offers up to 1080×1080 on the Doorbell Pro 2
+and 1920×1080 on other cameras. Apple chooses a target and source compatibility determines whether
 Halo can copy compressed video or must adapt it. Do not infer full Ring source resolution,
 codec-copy behavior or delivered frame rate from a sharp-looking Home preview. Record
 negotiation diagnostics if available; otherwise mark those measurements unobserved.

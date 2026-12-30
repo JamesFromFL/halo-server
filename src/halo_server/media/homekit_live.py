@@ -251,6 +251,26 @@ def _diagnostic(session, stage, *, payload=None, **fields):
                 trace.media(stage, "video", payload, **fields)
 
 
+def _encoder_configuration(handle, selected):
+    """Honor the Pro 2's square picture for legacy landscape selections.
+
+    Home can still request sizes outside the advertised list. Use the largest
+    advertised square that fits both the selected pixel count and H.264 block
+    budget. Keep the Watch fallback and all explicit square requests intact.
+    """
+    if getattr(handle, "camera_kind", None) != "lpd_v4":
+        return selected
+    side = {
+        (640, 360): 480,
+        (640, 480): 480,
+        (1280, 720): 960,
+        (1920, 1080): 1080,
+    }.get((selected.width, selected.height))
+    if side is None:
+        return selected
+    return replace(selected, width=side, height=side)
+
+
 def _configuration_fields(config):
     return {
         "width": config.width,
@@ -897,7 +917,9 @@ class HomeKitLiveManager:
                         clock_rate=90000,
                     )
             factory = self._adapter_factory or AccessUnitAdapter
-            session.adapter = factory(session.config)
+            # Retain Home's selection in session.config for idempotency and
+            # diagnostics. The encoded SPS is reported separately.
+            session.adapter = factory(_encoder_configuration(session.handle, session.config))
             session.timeline = LiveTimeline(
                 audio_rate=session.audio_config.sample_rate if session.audio_config else None,
                 video_origin=session.output_base,
@@ -964,12 +986,14 @@ class HomeKitLiveManager:
                     if old_fields[name] != new_fields[name]
                 )
                 decoder_before = getattr(session.adapter, "decoder_generation", None)
+                previous_target = _encoder_configuration(session.handle, session.config)
+                target = _encoder_configuration(session.handle, config)
                 reset_video = (
-                    replace(session.config, rtcp_interval=config.rtcp_interval, mtu=config.mtu)
-                    != config
+                    replace(previous_target, rtcp_interval=config.rtcp_interval, mtu=config.mtu)
+                    != target
                 )
                 mtu_changed = session.config.mtu != config.mtu
-                await session.adapter.reconfigure(config)
+                await session.adapter.reconfigure(target)
                 self._current(session)
                 # Repair sends own this lock too: finish an already admitted
                 # repair before installing a smaller MTU and clearing its cache.
@@ -1165,7 +1189,7 @@ class HomeKitLiveManager:
             raise RtpError("Video IDR lacks current parameters")
         try:
             info = parse_sps(sps)
-            selected = session.config
+            selected = _encoder_configuration(session.handle, session.config)
             valid = (
                 pps_sequence_id(pps) == info.sequence_id
                 and info.profile == selected.profile

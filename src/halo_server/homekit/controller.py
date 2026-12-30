@@ -76,6 +76,7 @@ class _Claim:
     scope: MediaScope
     kind: str
     deadline: float
+    camera_kind: str | None = None
     task: asyncio.Task | None = None
     resource: Any = None
     handle: Any = None
@@ -442,9 +443,10 @@ class HomeKitController:
             return claim, True
 
     async def open_live(self, boot_id: str, scope: MediaScope, *, session_id: str | None = None):
-        if not self._camera(scope).capabilities.video:
+        camera = self._camera(scope)
+        if not camera.capabilities.video:
             raise HomeKitOperationError("capability_unsupported")
-        return await self._open(boot_id, scope, "live", session_id)
+        return await self._open(boot_id, scope, "live", session_id, camera_kind=camera.kind)
 
     async def open_speaker(self, boot_id: str, scope: MediaScope, *, session_id: str | None = None):
         if not self._camera(scope).capabilities.talkback:
@@ -480,9 +482,10 @@ class HomeKitController:
             if self._claims.get(session_id) is claim:
                 raise HomeKitOperationError("cleanup_pending")
 
-    async def _open(self, boot_id, scope, kind, session_id):
+    async def _open(self, boot_id, scope, kind, session_id, *, camera_kind=None):
         claim, created = self._reserve(boot_id, scope, kind, session_id, ACQUIRE_SECONDS)
         if created:
+            claim.camera_kind = camera_kind
             claim.task = asyncio.create_task(self._acquire(claim))
             claim.task.add_done_callback(lambda task: self._claim_done(claim, task))
         with self._lock:
@@ -768,6 +771,10 @@ class NativeLiveHandle:
         self._reading = asyncio.Lock()
         self._audio_cursor = self._audio_epoch = None
         self._audio_reading = asyncio.Lock()
+
+    @property
+    def camera_kind(self):
+        return self._claim.camera_kind
 
     @property
     def capture_epoch(self):

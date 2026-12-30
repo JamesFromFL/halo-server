@@ -6,12 +6,14 @@ import math
 import signal
 import struct
 import sys
+from dataclasses import asdict
 from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import av
+import numpy as np
 import pytest
 from test_homekit_audio_codec import source_audio
 from test_media_h264 import encode_source
@@ -27,6 +29,7 @@ from halo_server.media.recording import (
     recording_capabilities,
     retire_recording_workers,
 )
+from halo_server.media.transcode_worker import open_encoder
 
 
 def sample(payload, timestamp, sequence, *, kind="video", epoch=1):
@@ -194,6 +197,37 @@ async def convert(source, selected, *, audio=False, rate=24000, mode="vbr", rece
         await worker.close()
     assert worker.pid is None and not worker.pending_resources
     return output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("width", "height"), [(1280, 720), (1920, 1080)])
+async def test_square_doorbell_recording_fills_height_and_preserves_all_edges(width, height):
+    # A bright border occupies the outer tenth of each side of the square.
+    pixels = np.full((1080 * 3 // 2, 1080), 128, dtype=np.uint8)
+    pixels[:1080] = 200
+    pixels[108:972, 108:972] = 64
+    encoder = open_encoder(asdict(VideoConfiguration(1080, 1080, 15, "high", "4.0", 2000)))
+    source = []
+    for stamp in (0, 6000):
+        frame = av.VideoFrame.from_ndarray(pixels, format="yuv420p")
+        frame.pts = stamp
+        (packet,) = encoder.encode(frame)
+        source.append((bytes(packet), stamp))
+
+    output = await convert(source, VideoConfiguration(width, height, 15, "high", "4.0", 2000))
+    with av.open(BytesIO(b"".join(item.payload for item in output))) as movie:
+        first, second = movie.decode(video=0)
+        assert not first.is_corrupt and not second.is_corrupt
+        assert (first.width, first.height) == (width, height)
+        assert movie.streams.video[0].sample_aspect_ratio in (None, 1)
+        luma = first.to_ndarray(format="yuv420p")[:height]
+    pad, border = (width - height) // 2, height // 10
+    assert (luma[:, :pad] < 40).all() and (luma[:, -pad:] < 40).all()
+    square = luma[:, pad:-pad]
+    for axis in (square, square.T):
+        assert (axis[: border - 2] > 128).all() and (axis[-border + 2 :] > 128).all()
+    inner = border + 2
+    assert (square[inner:-inner, inner:-inner] < 128).all()
 
 
 @pytest.mark.asyncio

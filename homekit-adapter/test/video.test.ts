@@ -121,6 +121,34 @@ test("public HAP delegates prepare/start/reconfigure/stop with real scoped RPC a
   await delegate.value.close(); peer.session.close();
 });
 
+for (const [width, height, nextWidth, nextHeight] of [
+  [640, 360, 1280, 720], [480, 480, 1080, 1080], [320, 240, 320, 320],
+] as const) {
+  test(`Pro 2 forwards exact HomeKit selections from ${width}x${height} to ${nextWidth}x${nextHeight}`, async context => {
+    const peer = new Peer();
+    peer.current.kind = "lpd_v4";
+    await peer.ready();
+    const {value} = peer.delegate();
+    context.after(async () => { await value.close(); peer.session.close(); });
+    const sessionID = "live";
+    await prepare(value, prepareRequest(sessionID));
+    const selected = {width, height, fps: width === 320 ? 15 : 30, max_bit_rate: 132, rtcp_interval: .5};
+    const request = startRequest(sessionID, 4321);
+    request.video = {...request.video, ...selected, level: H264Level.LEVEL4_0, profile: H264Profile.HIGH, pt: 102, mtu: 1198};
+    await handle(value, request);
+    const fixed = {level: "4.0", profile: "high", payload_type: 102, mtu: 1198};
+    const started = peer.sent.find(message => message.kind === "video_start")!;
+    assert.deepEqual(started.payload.config, {...fixed, ...selected});
+
+    const next = {width: nextWidth, height: nextHeight, fps: nextWidth === 320 ? 15 : 24,
+      max_bit_rate: 299, rtcp_interval: 1};
+    await handle(value, {sessionID, type: StreamRequestTypes.RECONFIGURE, video: {...next}});
+    const updated = peer.sent.find(message => message.kind === "video_reconfigure")!;
+    assert.equal(updated.payload.session_id, started.payload.session_id);
+    assert.deepEqual(updated.payload.config, {...fixed, ...next});
+  });
+}
+
 test("endpoint addresses reject DNS, multicast, unspecified and malformed scopes without touching native IPC", async () => {
   for (const address of ["example.invalid", "0.0.0.0", "224.1.1.1", "255.255.255.255", "127.00.0.1"]) assert.equal(literalUnicastAddress(address, "ipv4"), false);
   for (const address of ["::", "0:0:0:0:0:0:0:0", "ff02::1", "::ffff:e000:1", "::ffff:0.0.0.0",

@@ -20,11 +20,12 @@ import pylibsrtp
 import pytest
 from aiortc.rtp import RtcpPacket, RtcpPsfbPacket, RtcpRrPacket, RtcpRtpfbPacket
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from test_media_h264 import encode_source, source_sps
 
 from halo_server.homekit.models import HomeKitOperationError, MediaScope
 from halo_server.media import homekit_live as module
 from halo_server.media.buffer import EncodedMediaBuffer
-from halo_server.media.h264 import VideoConfiguration
+from halo_server.media.h264 import VIDEO_CATALOG, VideoConfiguration
 from halo_server.media.homekit_live import HomeKitLiveManager, _SourceChanged
 from halo_server.media.rtp import (
     MAX_UDP_PAYLOAD_BYTES,
@@ -675,6 +676,82 @@ async def test_failed_capture_cleanup_retains_reservation_and_blocks_overlapping
         receiver.close()
         await manager.close()
     assert controller.handle.closed and manager.pending_resources == 0
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "side"),
+    [(640, 360, 480), (640, 480, 480), (1280, 720, 960), (1920, 1080, 1080)],
+)
+def test_pro_2_legacy_selection_uses_largest_square_within_video_budget(width, height, side):
+    def blocks(w, h):
+        return ((w + 15) // 16) * ((h + 15) // 16)
+
+    selected = VideoConfiguration(width, height, 24, "high", "4.0", 299, 102, 1, 1378)
+    target = module._encoder_configuration(SimpleNamespace(camera_kind="lpd_v4"), selected)
+    assert target == replace(selected, width=side, height=side)
+    assert side == max(
+        entry.width
+        for entry in VIDEO_CATALOG
+        if entry.width == entry.height
+        and entry.width**2 <= width * height
+        and blocks(entry.width, entry.height) <= blocks(width, height)
+        and entry.fps >= selected.fps
+    )
+    for other in (SimpleNamespace(camera_kind="lpd_v3"), SimpleNamespace()):
+        assert module._encoder_configuration(other, selected) == selected
+
+
+def test_pro_2_honors_square_watch_and_custom_live_selections():
+    handle = SimpleNamespace(camera_kind="lpd_v4")
+    for selected in (CONFIG, replace(CONFIG, width=512, height=288), *VIDEO_CATALOG):
+        if selected.width == selected.height or selected.width in (320, 512):
+            assert module._encoder_configuration(handle, selected) == selected
+
+
+@pytest.mark.asyncio
+async def test_pro_2_start_and_reconfigure_keep_home_selection_and_send_square_video():
+    source = encode_source(width=1080, height=1080, fps=30, level="4.0", frames=2)
+    start = VideoConfiguration(640, 360, 30, "main", "3.1", 132)
+    changed = replace(start, width=1280, height=720, max_bit_rate=299)
+    manager, controller, identity, result, receiver = await prepared()
+    controller.handle.camera_kind = "lpd_v4"
+    crypto = native_crypto(result.ssrc)
+    try:
+        for operation, selected, side, picture in (
+            (manager.start, start, 480, source[0]),
+            (manager.reconfigure, changed, 960, source[1]),
+        ):
+            await operation(controller.boot, controller.scope, identity, selected)
+            session = manager._sessions[identity]
+            assert session.config == selected
+            assert session.adapter.configuration == replace(selected, width=side, height=side)
+            controller.handle.buffer.append_video(*picture)
+            packets = []
+            async with asyncio.timeout(5):
+                while True:
+                    protected = await asyncio.get_running_loop().sock_recv(receiver, 2048)
+                    if 192 <= protected[1] <= 223:  # RTCP sender report
+                        continue
+                    packets.append(crypto.unprotect(protected))
+                    if packets[-1][1] & 0x80:
+                        break
+            payload = b"".join(b"\0\0\0\1" + nal for nal in reconstruct(packets))
+            info = source_sps(payload)
+            assert (info.width, info.height) == (side, side)
+            (frame,) = av.CodecContext.create("h264", "r").decode(av.Packet(payload))
+            assert (frame.width, frame.height) == (side, side)
+        # A controller switching to the exact square already in flight
+        # changes the selected size without invalidating picture references.
+        square = replace(changed, width=960, height=960)
+        generation = session.adapter.configuration_generation
+        await manager.reconfigure(controller.boot, controller.scope, identity, square)
+        assert session.config == square
+        assert session.adapter.configuration_generation == generation
+        assert not session.awaiting_idr and session.pending_reconfiguration is None
+        assert controller.opens == 1
+    finally:
+        receiver.close()
+        await manager.close()
 
 
 @pytest.mark.asyncio

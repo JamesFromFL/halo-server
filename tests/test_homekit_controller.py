@@ -191,6 +191,7 @@ async def test_session_id_coalesces_matching_live_but_rejects_other_kind_or_boot
     controller, backend, boot, (scope,) = await configured()
     session = str(uuid4())
     first = await controller.open_live(boot, scope, session_id=session)
+    assert first.camera_kind == backend.cameras[0].kind
     assert await controller.open_live(boot, scope, session_id=session) is first
     assert len(backend.resources) == 1
     with pytest.raises(HomeKitOperationError) as error:
