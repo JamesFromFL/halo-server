@@ -749,7 +749,13 @@ class HomeKitBridge:
             return
         if message["kind"] == "status":
             return  # Never elevate media readiness from a peer's generic status.
-        await self._broker.notice(message)
+        try:
+            await self._broker.notice(message)
+        except HomeKitOperationError as exc:
+            # A cancellation is a one-way notice. Its camera is already
+            # fenced and the broker owns retries for a retained transfer.
+            if message["kind"] != "snapshot_cancel" or exc.code != "cleanup_pending":
+                raise
 
     async def _configure(self):
         runtime, boot = self._runtime, self._broker.boot_id
@@ -1316,7 +1322,9 @@ class HomeKitBridge:
             "recording_warm_ready": 0,
             "snapshots_ready": self._snapshots.ready,
             "snapshot_resources": self._snapshots.pending_resources,
-            "snapshot_cleanup_failures": self._snapshots.cleanup_failures,
+            "snapshot_cleanup_failures": (
+                self._snapshots.cleanup_failures + self._broker.snapshot_cleanup_failures
+            ),
             "snapshot_cache_bytes": self._snapshots.cache_bytes,
             "bulk_resources": bulk.pending_resources if bulk is not None else 0,
             "bulk_cleanup_pending": bulk.cleanup_pending if bulk is not None else 0,

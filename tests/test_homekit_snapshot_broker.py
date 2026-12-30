@@ -180,3 +180,154 @@ async def test_failed_snapshot_cleanup_reports_retained_job_and_recovers_on_retr
         for prepared in channel.handles:
             prepared.fail_cancel = False
         await broker.retired(boot)
+
+
+@pytest.mark.parametrize("failure", [BulkTransferError("source-failed"), BrokenPipeError()])
+async def test_failed_snapshot_send_with_retired_source_never_disables_broker(tmp_path, failure):
+    from unittest.mock import AsyncMock
+
+    broker, boot, _, _, channel, _, envelope = await configured(tmp_path)
+    try:
+        result = await broker.request(envelope)
+        handle = channel.handles[0]
+        handle.send = AsyncMock(side_effect=failure)
+        await broker.replied(envelope, {"payload": result})
+        delivery = broker._snapshot_jobs[envelope["payload"]["job_id"]]
+        await delivery.task
+        assert not broker.cleanup_failed
+        assert handle.retirement_complete and not broker._snapshot_jobs
+    finally:
+        await broker.retired(boot)
+
+
+async def test_snapshot_cleanup_is_per_camera_and_releases_on_retry(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from test_homekit_bridge import wait_until
+    from test_native_service import Camera
+
+    from halo_server.homekit.models import CameraPolicy
+
+    broker, boot, peer, _, _, _ = await setup_broker(tmp_path, cameras=[Camera("42"), Camera("43")])
+    channel = peer.bulk_channel = Channel()
+    broker.snapshot_manager = Images()
+    first = await permit(broker, boot, snapshots=True)
+    second = await broker.controller.update_policy(
+        boot,
+        broker.controller.inventory().cameras[1].scope,
+        CameraPolicy(synchronized=True, snapshots=True),
+    )
+
+    def picture(scope):
+        return request(
+            boot,
+            "snapshot_request",
+            dict(scope=scope, job_id=str(uuid4()), width=320, height=240, reason="unknown"),
+        )
+
+    try:
+        envelope = picture(first)
+        result = await broker.request(envelope)
+        handle = channel.handles[0]
+        handle.send = AsyncMock(side_effect=BulkTransferError("cleanup_pending"))
+        handle.fail_cancel = True
+        await broker.replied(envelope, {"payload": result})
+        delivery = broker._snapshot_jobs[envelope["payload"]["job_id"]]
+        await delivery.task
+        assert delivery.cleanup_failed and not broker.cleanup_failed
+        assert broker.snapshot_cleanup_failures == 1
+        assert (await broker.request(picture(first)))["code"] == "busy"
+        assert (await broker.request(picture(asdict(second))))["status"] == "ready"
+        handle.fail_cancel = False
+        await wait_until(lambda: delivery.identity not in broker._snapshot_jobs)
+        assert handle.retirement_complete and not broker.snapshot_cleanup_failures
+        assert (await broker.request(picture(first)))["status"] == "ready"
+    finally:
+        for handle in channel.handles:
+            handle.fail_cancel = False
+        await broker.retired(boot)
+
+
+async def test_snapshot_cancel_notice_cannot_turn_camera_cleanup_into_child_failure(tmp_path):
+    from test_homekit_bridge import wait_until
+
+    broker, boot, service, _, channel, _, envelope = await configured(tmp_path)
+    bridge = service._homekit_bridge
+    bridge._broker = broker
+    await broker.request(envelope)
+    handle = channel.handles[0]
+    handle.fail_cancel = True
+    try:
+        payload = envelope["payload"]
+        await bridge._notice(
+            request(
+                boot,
+                "snapshot_cancel",
+                {"scope": payload["scope"], "job_id": payload["job_id"]},
+            )
+        )
+        assert bridge.status()["snapshot_cleanup_failures"] == 1
+        assert not broker.cleanup_failed
+        handle.fail_cancel = False
+        await wait_until(lambda: not broker._snapshot_jobs)
+        assert bridge.status()["snapshot_cleanup_failures"] == 0
+    finally:
+        handle.fail_cancel = False
+        await broker.retired(boot)
+
+
+async def test_failed_snapshot_cancel_after_retirement_releases_the_camera(tmp_path):
+    broker, boot, _, _, channel, _, envelope = await configured(tmp_path)
+    await broker.request(envelope)
+    handle = channel.handles[0]
+
+    async def cancelled_before_failure(code):
+        handle.cancelled = code
+        raise BrokenPipeError
+
+    handle.cancel = cancelled_before_failure
+    await broker.retired(boot)
+    assert handle.retirement_complete and not broker._snapshot_jobs and not broker.cleanup_failed
+
+
+async def test_late_snapshot_cancel_retry_releases_a_completed_sender(tmp_path):
+    broker, boot, _, _, channel, _, envelope = await configured(tmp_path)
+    await broker.request(envelope)
+    handle = channel.handles[0]
+    handle.fail_cancel = True
+    payload = envelope["payload"]
+    cancel = request(
+        boot,
+        "snapshot_cancel",
+        {"scope": payload["scope"], "job_id": payload["job_id"]},
+    )
+    try:
+        with pytest.raises(RuntimeError):
+            await broker.notice(cancel)
+        delivery = broker._snapshot_jobs[payload["job_id"]]
+        await delivery.task
+        handle.fail_cancel = False
+        await broker.notice(cancel)
+        assert handle.retirement_complete and not broker._snapshot_jobs
+    finally:
+        handle.fail_cancel = False
+        await broker.retired(boot)
+
+
+async def test_snapshot_release_that_finishes_during_retirement_does_not_poison_boot(tmp_path):
+    broker, boot, _, _, channel, _, envelope = await configured(tmp_path)
+    await broker.request(envelope)
+    handle = channel.handles[0]
+    cancel = handle.cancel
+    attempts = []
+
+    async def delayed_cancel(code):
+        attempts.append(code)
+        if len(attempts) == 1:
+            raise RuntimeError
+        await cancel(code)
+
+    handle.cancel = delayed_cancel
+    await broker.retired(boot)
+    assert len(attempts) == 2 and handle.retirement_complete
+    assert not broker._snapshot_jobs and not broker.cleanup_failed

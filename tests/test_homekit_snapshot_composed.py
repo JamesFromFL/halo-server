@@ -250,3 +250,102 @@ async function exercise(){
     finally:
         await runtime.stop()
         await images.close()
+
+
+async def test_killed_adapter_at_snapshot_open_recovers_without_daemon_restart(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from test_homekit_bridge import wait_until
+    from test_native_service import service_fixture
+
+    from halo_server.homekit.bridge import AdapterResources
+
+    # Use the real private channels but no HAP listener, Ring request or image file.
+    marker = tmp_path / "exited"
+    entry = tmp_path / "snapshot-exit.mjs"
+    script = SCENARIO.replace("__ROOT__", json.dumps(ADAPTER.as_uri()))
+    script = script.replace("const hap=await import(__HAP__);", "")
+    start = script.index("async function exercise()")
+    end = script.index("channel.on('message'", start)
+    script = (
+        script[:start]
+        + """
+import {existsSync, writeFileSync} from 'node:fs';
+const marker = __MARKER__;
+async function exercise(){
+  if(existsSync(marker))return;
+  for(let i=0;i<1000&&!session.inventoryComplete;i++)await new Promise(r=>setTimeout(r,2));
+  const native=session.camera('42');
+  await native.updatePolicy({synchronized:true,streaming:false,live_audio:false,snapshots:true,
+    recording:false,recording_audio:false,talkback:false,controls:false});
+  await native.snapshot(320,240);
+}
+""".replace("__MARKER__", json.dumps(str(marker)))
+        + script[end:]
+    )
+    script = script.replace(
+        " await session.receive(message);",
+        """
+ if(message.kind==='accessory_config'){
+   const {scope,revision,generation,page_index}=message.payload;
+   await channel.send({...message,kind:'accessory_config_ack',
+     payload:{scope,revision,generation,page_index,accepted:true,code:'ok'}});return;
+ }
+ if(message.kind==='transfer_open'){
+   writeFileSync(marker,boot);
+   process.kill(process.pid,'SIGKILL');
+ }
+ await session.receive(message);""",
+    )
+    entry.write_text(script)
+    service, client, _ = service_fixture(tmp_path)
+    service._main_loop = asyncio.get_running_loop()
+    bridge = service._homekit_bridge
+    bridge._events = None
+    bridge._resources = AdapterResources(NODE, entry)
+    for manager in (bridge._live, bridge._snapshots, bridge._recording):
+        manager.qualify = AsyncMock()
+    bridge._snapshots.ready = True
+    bridge._snapshots.get = AsyncMock(return_value=SimpleNamespace(data=bytes(300000)))
+    await bridge._load_registry()
+    service.paths.homekit_pairing_directory.mkdir(mode=0o700)
+    bridge._registry = bridge._store.set_selected(
+        bridge._backend.inventory().profile_id,
+        ["42"],
+        expected_revision=bridge._registry.revision,
+    )
+    cleanup_alerts = []
+
+    def changed():
+        if bridge._broker.cleanup_failed:
+            cleanup_alerts.append(True)
+        bridge.notify_inventory()
+
+    bridge._broker._changed = changed
+    bridge.start()
+    try:
+        await wait_until(marker.exists)
+        failed_boot = marker.read_text()
+        start = asyncio.get_running_loop().time()
+        await wait_until(
+            lambda: (
+                bridge._task.done()
+                or (
+                    bridge._runtime.state == "ready"
+                    and bridge._broker.boot_id is not None
+                    and bridge._broker.boot_id != failed_boot
+                )
+            ),
+            timeout=10,
+        )
+        elapsed = asyncio.get_running_loop().time() - start
+        print(f"snapshot SIGKILL recovered in {elapsed:.3f}s")
+        assert elapsed < 30
+        assert bridge.state == "control_ready" and not bridge._task.done()
+        assert bridge._runtime.state == "ready" and bridge._runtime.restart_count == 1
+        assert not cleanup_alerts
+        assert not bridge._broker.cleanup_failed and not bridge._broker._snapshot_jobs
+        assert client.submissions == 0
+    finally:
+        await bridge.stop()

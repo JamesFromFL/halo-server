@@ -126,6 +126,8 @@ class _SnapshotDelivery:
     task: asyncio.Task | None = None
     request_task: asyncio.Task | None = None
     cleanup_failed: bool = False
+    retry_at: float = 0
+    closing: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass
@@ -207,6 +209,10 @@ class HomeKitBroker:
             job.scope.source_key == scope.source_key and job.event.generation == generation
             for job in self._recording_jobs.values()
         )
+
+    @property
+    def snapshot_cleanup_failures(self):
+        return sum(job.cleanup_failed for job in self._snapshot_jobs.values())
 
     @property
     def recording_resources(self):
@@ -394,13 +400,11 @@ class HomeKitBroker:
                                     self._changed()
                                     return
                 for delivery in tuple(self._snapshot_jobs.values()):
-                    if not self._snapshot_current(delivery) and not delivery.cancelled:
-                        try:
+                    if (delivery.cleanup_failed and now >= delivery.retry_at) or (
+                        not delivery.cancelled and not self._snapshot_current(delivery)
+                    ):
+                        with contextlib.suppress(HomeKitOperationError):
                             await self._cancel_snapshot(delivery)
-                        except Exception:
-                            self.cleanup_failed = True
-                            self._changed()
-                            return
                 for identity, resource in tuple(self._resources.items()):
                     if now >= resource.deadline or resource.scope not in current:
                         try:
@@ -489,9 +493,13 @@ class HomeKitBroker:
             return result | {"status": "rejected", "code": "not-ready"}
         if data["job_id"] in self._snapshot_jobs:
             return result | {"status": "rejected", "code": "conflict"}
-        if len(self._snapshot_jobs) >= 16:
+        scope = _scope(data)
+        if len(self._snapshot_jobs) >= 16 or any(
+            job.cancelled and job.scope.source_key == scope.source_key
+            for job in self._snapshot_jobs.values()
+        ):
             return result | {"status": "rejected", "code": "busy"}
-        delivery = _SnapshotDelivery(boot, _scope(data), data["job_id"], str(uuid4()))
+        delivery = _SnapshotDelivery(boot, scope, data["job_id"], str(uuid4()))
         delivery.request_task = asyncio.current_task()
         self._snapshot_jobs[delivery.identity] = delivery
         try:
@@ -518,7 +526,6 @@ class HomeKitBroker:
             delivery.task = asyncio.create_task(
                 self._deliver_snapshot(delivery), name="homekit-snapshot-delivery"
             )
-            delivery.task.add_done_callback(self._snapshot_done)
         except HomeKitOperationError as exc:
             return result | {"status": "rejected", "code": _code(exc)}
         except BulkTransferError as exc:
@@ -553,40 +560,35 @@ class HomeKitBroker:
         ):
             delivery.ready.set()
 
-    async def _deliver_snapshot(self, delivery):
-        from halo_server.homekit.bulk import BulkTransferError
+    def _forget_snapshot(self, delivery):
+        if not delivery.cleanup_failed and self._snapshot_jobs.get(delivery.identity) is delivery:
+            self._snapshot_jobs.pop(delivery.identity)
 
+    async def _deliver_snapshot(self, delivery):
         async def chunks():
             image = delivery.image.data
             for offset in range(0, len(image), 65536):
                 yield memoryview(image)[offset : offset + 65536]
 
+        sent = False
         try:
             await asyncio.wait_for(delivery.ready.wait(), 5.0)
-            if not self._snapshot_current(delivery):
-                await self._cancel_snapshot(delivery)
-                return
-            await delivery.prepared.send(chunks())
-        except asyncio.CancelledError:
-            await self._cancel_snapshot(delivery)
-            raise
-        except BulkTransferError as exc:
-            if exc.code not in {"cancelled", "invalidated", "timeout"}:
-                self.cleanup_failed = True
-                delivery.cleanup_failed = exc.code == "cleanup_pending"
-                self._changed()
-        except Exception:
-            self.cleanup_failed = True
-            self._changed()
-            await self._cancel_snapshot(delivery)
+            if self._snapshot_current(delivery):
+                await delivery.prepared.send(chunks())
+                sent = True
+        except Exception as exc:
+            # Losing the peer after READY is a failed image, not proof that a
+            # producer still owns anything. Only retirement can tell us that.
+            logging.getLogger(__name__).debug(
+                "HomeKit snapshot transfer failed error_class=%s", type(exc).__name__
+            )
         finally:
-            if (
-                not delivery.cleanup_failed
-                and self._snapshot_jobs.get(delivery.identity) is delivery
-            ):
-                self._snapshot_jobs.pop(delivery.identity)
+            if not sent:
+                with contextlib.suppress(HomeKitOperationError):
+                    await self._cancel_snapshot(delivery)
+            self._forget_snapshot(delivery)
 
-    def _snapshot_done(self, task):
+    def _recording_done(self, task):
         if not task.cancelled() and task.exception() is not None:
             self.cleanup_failed = True
             self._changed()
@@ -596,15 +598,27 @@ class HomeKitBroker:
         delivery.ready.set()
         if self.snapshot_manager is not None:
             self.snapshot_manager.cancel(delivery.boot, delivery.scope, delivery.identity)
-        if delivery.prepared is not None:
+        prepared = delivery.prepared
+        if prepared is None:
+            return
+        async with delivery.closing:
             try:
-                await delivery.prepared.cancel("cancelled")
-                if not delivery.prepared.retirement_complete:
-                    raise HomeKitOperationError("cleanup_pending")
-            except BaseException:
-                delivery.cleanup_failed = True
-                raise
-            delivery.cleanup_failed = False
+                if not prepared.retirement_complete:
+                    # The channel owns its cancellation task. Keep a bounded
+                    # join here so a slow camera cannot stall expiry or IPC.
+                    async with asyncio.timeout(1):
+                        await prepared.cancel("cancelled")
+            except Exception as exc:
+                if not prepared.retirement_complete:
+                    raise HomeKitOperationError("cleanup_pending") from exc
+            finally:
+                delivery.cleanup_failed = not prepared.retirement_complete
+                if delivery.cleanup_failed:
+                    delivery.retry_at = asyncio.get_running_loop().time() + 1
+            if delivery.cleanup_failed:
+                raise HomeKitOperationError("cleanup_pending")
+            if delivery.task is not None and delivery.task.done():
+                self._forget_snapshot(delivery)
 
     async def _close_snapshots(self):
         deliveries = tuple(self._snapshot_jobs.values())
@@ -620,16 +634,16 @@ class HomeKitBroker:
             if (task := delivery.task or delivery.request_task) is not None
             and task is not asyncio.current_task()
         }
+        pending = set()
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=5.0)
-            if pending:
-                failures.append(HomeKitOperationError("cleanup_pending"))
         for delivery in deliveries:
-            if delivery.task is not None and delivery.task.done() and not delivery.cleanup_failed:
-                self._snapshot_jobs.pop(delivery.identity, None)
-        if self._snapshot_jobs:
+            if delivery.task is not None and delivery.task.done():
+                self._forget_snapshot(delivery)
+        # A transfer can finish retiring in the sender while we join it.
+        # Only actual retained jobs or tasks can block the next boot.
+        if self._snapshot_jobs or pending:
             failures.append(HomeKitOperationError("cleanup_pending"))
-        if failures:
             raise ExceptionGroup("Snapshot delivery retirement incomplete", failures)
 
     def _authorize_audio_policy(self, scope, policy):
@@ -876,7 +890,7 @@ class HomeKitBroker:
                 delivery.task = asyncio.create_task(
                     self._deliver_recording(job, delivery), name="homekit-recording-delivery"
                 )
-                delivery.task.add_done_callback(self._snapshot_done)
+                delivery.task.add_done_callback(self._recording_done)
                 return result | {
                     "status": "ready",
                     "code": "ok",
@@ -1269,7 +1283,11 @@ class HomeKitBroker:
         if envelope["kind"] == "snapshot_cancel":
             data = envelope["payload"]
             delivery = self._snapshot_jobs.get(data["job_id"])
-            if delivery is not None and delivery.scope == _scope(data):
+            if (
+                delivery is not None
+                and delivery.scope == _scope(data)
+                and not delivery.closing.locked()
+            ):
                 await self._cancel_snapshot(delivery)
             return
         if envelope["kind"] != "transfer_open":
