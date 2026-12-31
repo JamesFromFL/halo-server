@@ -78,11 +78,19 @@ class ThreeOutputs(CopyAudio):
 
 
 async def replay_pair(
-    video, audio, *, prefetch=False, picture=None, adapter_factory=None, config=CONFIG, change=None
+    video,
+    audio,
+    *,
+    live_smoothing,
+    prefetch=False,
+    picture=None,
+    adapter_factory=None,
+    config=CONFIG,
+    change=None,
 ):
     """Inputs are pairs of monotonic arrival and source time, both in seconds."""
     manager, controller, identity, prepared, video_peer, audio_peer = await prepared_audio(
-        audio_factory=ThreeOutputs
+        audio_factory=ThreeOutputs, live_smoothing=live_smoothing
     )
     session = manager._sessions[identity]
     if adapter_factory is not None:
@@ -156,9 +164,10 @@ async def replay_pair(
 
 
 def run_pair(monkeypatch, enabled, video, audio, **options):
-    monkeypatch.setenv("HALO_LIVE_SMOOTHING", "1" if enabled else "0")
+    # A stale service environment must not reverse the supplied startup setting.
+    monkeypatch.setenv("HALO_LIVE_SMOOTHING", "0" if enabled else "1")
     with asyncio.Runner(loop_factory=virtual_loop) as runner:
-        return runner.run(replay_pair(video, audio, **options))
+        return runner.run(replay_pair(video, audio, live_smoothing=enabled, **options))
 
 
 def offsets(pictures, sound):

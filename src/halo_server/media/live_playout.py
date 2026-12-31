@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 
-SMOOTHING_ENV = "HALO_LIVE_SMOOTHING"
 MAX_DELAY = 0.500
 
 

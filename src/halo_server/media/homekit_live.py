@@ -528,6 +528,7 @@ class HomeKitLiveManager:
         controller,
         *,
         on_ended: Callable[..., Awaitable[None]] = _noop,
+        live_smoothing: bool = True,
         adapter_factory=None,
         audio_adapter_factory=None,
         audio_decoder_factory=None,
@@ -535,6 +536,7 @@ class HomeKitLiveManager:
     ):
         self.controller = controller
         self._on_ended = on_ended
+        self._live_smoothing = live_smoothing
         self._adapter_factory = adapter_factory
         self._audio_adapter_factory = audio_adapter_factory
         self._audio_decoder_factory = audio_decoder_factory
@@ -627,7 +629,9 @@ class HomeKitLiveManager:
             "terminal": copy.deepcopy(session.terminal),
             "video": session.metrics.snapshot(),
             "playout": {
-                "enabled": getattr(session.timeline, "playout", None) is not None,
+                "enabled": self._live_smoothing
+                if session.timeline is None
+                else session.timeline.playout is not None,
                 "delay_us": session.diagnostic_playout_us,
                 "peak_us": session.diagnostic_peak_playout_us,
             },
@@ -1068,6 +1072,7 @@ class HomeKitLiveManager:
                 if endpoint is not None:
                     session.adapter.comparison = endpoint
             session.timeline = LiveTimeline(
+                live_smoothing=self._live_smoothing,
                 audio_rate=session.audio_config.sample_rate if session.audio_config else None,
                 video_origin=session.output_base,
                 audio_origin=session.audio.rtp_origin if session.audio is not None else None,

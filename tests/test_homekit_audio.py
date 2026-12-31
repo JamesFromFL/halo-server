@@ -208,13 +208,16 @@ class CopyAudio:
         self.closed = True
 
 
-async def prepared_audio(*, controller=None, audio_factory=None, decoder_factory=None):
+async def prepared_audio(
+    *, controller=None, audio_factory=None, decoder_factory=None, live_smoothing=True
+):
     controller = controller or AudioController()
     manager = HomeKitLiveManager(
         controller,
         adapter_factory=DeferredAdapter,
         audio_adapter_factory=audio_factory,
         audio_decoder_factory=decoder_factory,
+        live_smoothing=live_smoothing,
     )
     video, audio = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
     for sock in (video, audio):

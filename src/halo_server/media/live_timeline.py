@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import math
-import os
 import secrets
 import time
 from dataclasses import dataclass, field
 
-from halo_server.media.live_playout import SMOOTHING_ENV, LivePlayout
+from halo_server.media.live_playout import LivePlayout
 
 _NS = 1_000_000_000
 _NTP = 1 << 32
@@ -107,6 +106,7 @@ class LiveTimeline:
         *,
         audio_rate: int | None,
         video_origin: int,
+        live_smoothing: bool = True,
         audio_origin: int | None = None,
         clock=time.monotonic,
         wall_clock=time.time,
@@ -139,7 +139,7 @@ class LiveTimeline:
         self._reference = None
         self._epoch_changes = 0
         self._epoch_shift = 0
-        self.playout = LivePlayout() if os.environ.get(SMOOTHING_ENV) == "1" else None
+        self.playout = LivePlayout() if live_smoothing else None
 
     @property
     def mode(self):

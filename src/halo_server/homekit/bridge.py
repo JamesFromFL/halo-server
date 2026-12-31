@@ -186,6 +186,7 @@ class HomeKitBridge:
         incidents=dict,
         source_state=lambda: "offline",
         live_manager=None,
+        live_smoothing: bool = True,
         snapshot_manager=None,
         recording_manager=None,
         publication_enabled=True,
@@ -197,7 +198,9 @@ class HomeKitBridge:
         self._paths, self._backend = paths, backend
         self._recording_incidents, self._recording_source_state = incidents, source_state
         self._publication_enabled = publication_enabled
-        self._live = live_manager or HomeKitLiveManager(controller, on_ended=self._video_ended)
+        self._live = live_manager or HomeKitLiveManager(
+            controller, on_ended=self._video_ended, live_smoothing=live_smoothing
+        )
         self._snapshots = snapshot_manager or HomeKitSnapshots(controller)
         # S11 prepares bounded native samples without publishing HKSV or
         # starting capture. Recording policy/HDS transport are separate gates.

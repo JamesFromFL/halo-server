@@ -25,12 +25,17 @@ def read_live(buffer, cursor=None):
     return buffer.read(after_sequence=cursor, timeout=0, maximum_age=0.5)
 
 
-def start_sender(session, clock):
+def start_sender(session, clock, *, live_smoothing=True):
     """Use live buffer semantics and advance the test clock instead of sleeping on reads."""
     session.state = "active"
     session.active_started_at = clock()
     session.capture_epoch = None
-    session.timeline = LiveTimeline(audio_rate=None, video_origin=session.output_base, clock=clock)
+    session.timeline = LiveTimeline(
+        audio_rate=None,
+        video_origin=session.output_base,
+        clock=clock,
+        live_smoothing=live_smoothing,
+    )
     session.adapter = AccessUnitAdapter(session.config)
     handle = session.handle
     handle.buffer = EncodedMediaBuffer(clock=clock)

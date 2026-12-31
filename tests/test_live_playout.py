@@ -12,8 +12,6 @@ from test_homekit_video_recovery import controlled
 from halo_server.media.live_playout import LivePlayout
 from halo_server.media.live_timeline import LiveTimeline
 
-SWITCH = "HALO_LIVE_SMOOTHING"
-
 
 def arrivals(count=420, pause=0.45):
     # Hold one burst every two seconds, then deliver the entire backlog.
@@ -21,12 +19,8 @@ def arrivals(count=420, pause=0.45):
 
 
 async def replay(monkeypatch, times, enabled, *, hook=None, stall=False, restart=None):
-    if enabled is None:
-        monkeypatch.delenv(SWITCH, raising=False)
-    else:
-        monkeypatch.setenv(SWITCH, enabled)
     async with controlled(monkeypatch) as (manager, _, session, clock, sink):
-        poll = start_sender(session, clock)
+        poll = start_sender(session, clock, live_smoothing=enabled)
         handle = session.handle
         adapter = session.adapter = DeferredAdapter(session.config)
         feeds, delays = [], []
@@ -82,11 +76,12 @@ async def replay(monkeypatch, times, enabled, *, hook=None, stall=False, restart
 @pytest.mark.asyncio
 async def test_live_bursts_start_immediately_then_play_at_source_rate(monkeypatch):
     times = arrivals()
-    baseline, unused = await replay(monkeypatch, times, None)
+    baseline, unused = await replay(monkeypatch, times, False)
     assert max(unused) == 0
-    assert (await replay(monkeypatch, times, "0"))[0] == baseline
+    monkeypatch.setenv("HALO_LIVE_SMOOTHING", "1")
+    assert (await replay(monkeypatch, times, False))[0] == baseline
     assert max(b[2] - a[2] for a, b in pairwise(baseline)) > 0.45
-    paced, delays = await replay(monkeypatch, times, "1")
+    paced, delays = await replay(monkeypatch, times, True)
     assert paced[0] == baseline[0]
     assert max(b[2] - a[2] for a, b in pairwise(paced[240:])) < 0.1
     assert 0.4 <= max(delays) <= 0.5
@@ -109,21 +104,21 @@ async def test_quality_change_and_keyframe_request_can_run_during_playout(monkey
         assert session.adapter.keyframe_requests
         changes.append(at)
 
-    frames, _ = await replay(monkeypatch, arrivals(), "1", hook=change)
+    frames, _ = await replay(monkeypatch, arrivals(), True, hook=change)
     first = next(timestamp for timestamp, generation, _ in frames if generation == 2)
     assert first / 90000 < changes[0] - 0.25
 
 
 @pytest.mark.asyncio
 async def test_real_receipt_sets_deadline_even_when_last_picture_is_held(monkeypatch):
-    await replay(monkeypatch, arrivals(), "1", stall=True)
+    await replay(monkeypatch, arrivals(), True, stall=True)
 
 
-def test_clock_only_allocates_playout_for_explicit_opt_in(monkeypatch):
-    for value in ("0", "yes", "true", "2", "1"):
-        monkeypatch.setenv(SWITCH, value)
-        timeline = LiveTimeline(video_origin=0, audio_rate=None)
-        assert (getattr(timeline, "playout", None) is not None) == (value == "1")
+@pytest.mark.parametrize("enabled", [True, False])
+def test_clock_uses_supplied_smoothing_even_with_old_override(monkeypatch, enabled):
+    monkeypatch.setenv("HALO_LIVE_SMOOTHING", "0" if enabled else "1")
+    timeline = LiveTimeline(video_origin=0, audio_rate=None, live_smoothing=enabled)
+    assert (timeline.playout is not None) is enabled
 
 
 def test_coincident_receipts_do_not_share_processing_budgets_or_cross_epochs():
@@ -164,7 +159,6 @@ def test_same_timestamp_parameter_sets_do_not_reset_the_playout_clock():
 
 @pytest.mark.asyncio
 async def test_stale_native_read_never_gets_playout_credit(monkeypatch):
-    monkeypatch.setenv(SWITCH, "1")
     async with controlled(monkeypatch) as (manager, _, session, clock, sink):
         poll = start_sender(session, clock)
         session.adapter = DeferredAdapter(session.config)
@@ -198,7 +192,7 @@ async def test_stale_native_read_never_gets_playout_credit(monkeypatch):
 @pytest.mark.asyncio
 async def test_over_limit_pause_recovers_without_dumping_a_burst(monkeypatch):
     times = [max(t, 12.6) if t >= 12 else t for t in arrivals()]
-    frames, _ = await replay(monkeypatch, times, "1")
+    frames, _ = await replay(monkeypatch, times, True)
     gaps = [b[2] - a[2] for a, b in pairwise(frames[240:])]
     assert 0.1 < max(gaps) < 0.2
     assert min(gaps) >= 0.033
@@ -208,7 +202,7 @@ async def test_over_limit_pause_recovers_without_dumping_a_burst(monkeypatch):
 @pytest.mark.asyncio
 async def test_source_restart_after_a_pause_starts_again_without_inheriting_the_hold(monkeypatch):
     times = arrivals(240) + [11 + t for t in arrivals(240)]
-    frames, delays = await replay(monkeypatch, times, "1", restart=240)
+    frames, delays = await replay(monkeypatch, times, True, restart=240)
     assert frames[240][2] == 11
     assert delays[239] > 0.4 and delays[240] == 0 and delays[-1] > 0.4
 
@@ -234,13 +228,12 @@ async def test_packet_repair_does_not_wait_for_buffer_or_displace_a_new_picture(
         assert sent[-1][0] - when < 0.05
         repaired.append(sequence)
 
-    await replay(monkeypatch, arrivals(300), "1", hook=loss)
+    await replay(monkeypatch, arrivals(300), True, hook=loss)
     assert len(repaired) == 1
 
 
 @pytest.mark.asyncio
 async def test_stopping_while_holding_a_frame_cancels_instead_of_draining(monkeypatch):
-    monkeypatch.setenv(SWITCH, "1")
     async with controlled(monkeypatch) as (manager, _, session, clock, sink):
         poll = start_sender(session, clock)
         session.adapter = DeferredAdapter(session.config)
