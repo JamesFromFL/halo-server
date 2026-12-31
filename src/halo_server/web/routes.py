@@ -992,6 +992,35 @@ class WebConsole:
             )
         )
 
+    async def live_smoothing_get(self, request):
+        try:
+            return success(await self.pool.call(self.client.live_smoothing_get))
+        except AdminClientError as error:
+            # The web companion can briefly outlive a daemon upgrade or rollback.
+            if error.code != "unknown_method":
+                raise
+            return success({"available": False, "code": "unsupported"})
+
+    async def live_smoothing_set(self, request):
+        value = await body(request, ("enabled", "expected_revision", "operation_id"))
+        enabled = boolean(value["enabled"])
+        revision = integer(value["expected_revision"])
+        identifier = operation_id(value["operation_id"])
+
+        async def apply():
+            try:
+                return await self.pool.call(self.client.live_smoothing_set, revision, enabled)
+            except AdminClientError as error:
+                if error.code != "unknown_method":
+                    raise
+                raise WebError("unsupported", "This daemon cannot save live smoothing") from error
+
+        return success(
+            await self.operations.run(
+                identifier, "configuration", {"target": "live_smoothing", **value}, apply
+            )
+        )
+
     async def ring_login(self, request):
         value = await body(request, ("email", "password", "epoch"))
         return success(await self.ring.begin(request[SESSION], **value))
@@ -1250,6 +1279,8 @@ def create_application(console, *, static_root=None):
         web.post(PREFIX + "/recording/warm", console.warm),
         web.post(PREFIX + "/privacy", console.privacy),
         web.post(PREFIX + "/configuration", console.configuration),
+        web.get(PREFIX + "/live-smoothing", console.live_smoothing_get),
+        web.post(PREFIX + "/live-smoothing", console.live_smoothing_set),
         web.post(PREFIX + "/ring/login", console.ring_login),
         web.post(PREFIX + "/ring/resume", console.ring_resume),
         web.post(PREFIX + "/ring/challenge", console.ring_challenge),
