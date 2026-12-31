@@ -14,6 +14,7 @@ OWNER_ACTIONS = frozenset(
         "login",
         "logout",
         "configuration_set",
+        "live_smoothing_set",
         "devices_monitoring_set",
         "devices_keypad_policy_set",
         "devices_keypad_brightness_set",

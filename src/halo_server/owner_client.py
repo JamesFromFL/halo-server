@@ -367,6 +367,16 @@ class AdminClient:
             enabled=enabled,
         )
 
+    async def live_smoothing_get(self) -> dict[str, Any]:
+        return _live_smoothing_result(await self._object("live_smoothing_get"))
+
+    async def live_smoothing_set(self, expected_revision: int, enabled: bool) -> dict[str, Any]:
+        return _live_smoothing_result(
+            await self._object(
+                "live_smoothing_set", expected_revision=expected_revision, enabled=enabled
+            )
+        )
+
     async def configuration_get(self) -> dict[str, Any]:
         return _configuration_result(await self._object("configuration_get"))
 
@@ -644,6 +654,28 @@ def _camera_page(value: dict[str, Any], offset: int) -> dict[str, Any]:
     ):
         raise AdminClientError("bad_response", "Daemon returned an invalid camera page")
     return value
+
+
+def _live_smoothing_result(result):
+    from halo_server.private_json import MAX_REVISION
+
+    if type(result.get("applied")) is bool:
+        if (
+            set(result) == {"available", "code", "applied"}
+            and result["available"] is False
+            and result["code"] == "unreadable"
+        ):
+            return result
+        if (
+            set(result) == {"available", "revision", "saved", "applied", "restart_required"}
+            and result["available"] is True
+            and type(result["revision"]) is int
+            and 0 <= result["revision"] <= MAX_REVISION
+            and type(result["saved"]) is bool
+            and result["restart_required"] is (result["saved"] != result["applied"])
+        ):
+            return result
+    raise AdminClientError("bad_response", "Daemon returned invalid live smoothing settings")
 
 
 def _configuration_result(result):

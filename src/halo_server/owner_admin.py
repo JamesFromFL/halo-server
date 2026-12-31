@@ -9,12 +9,14 @@ from uuid import UUID
 
 from halo_server.api.admin import AdminProtocolError
 from halo_server.configuration import (
+    MAX_REVISION,
     ConfigurationConflictError,
     ConfigurationError,
     ConfigurationStore,
 )
 from halo_server.homekit.models import HomeKitOperationError, MediaScope
 from halo_server.homekit.service_backend import ServiceHomeKitBackend
+from halo_server.live_smoothing import LiveSmoothing, LiveSmoothingStore
 from halo_server.media.manager import owned_thread, settle_owned
 from halo_server.operation_history import SeenIds, reserve_receipt
 
@@ -42,6 +44,8 @@ class OwnerAdministration:
             "devices_bridge_pairing_reveal",
             "devices_bridge_pairing_reset",
             "configuration_get",
+            "live_smoothing_get",
+            "live_smoothing_set",
             "configuration_set",
             "camera_control_list",
             "camera_control",
@@ -62,6 +66,7 @@ class OwnerAdministration:
     def __init__(self, service):
         self.service = service
         self.configuration = ConfigurationStore(service.paths.configuration_file)
+        self.live_smoothing = LiveSmoothingStore(service.paths.state_directory)
         self.configuration_lock = asyncio.Lock()
         self.probe_lock = asyncio.Lock()
         self.control_backend = ServiceHomeKitBackend(service, owner_controls=True)
@@ -178,6 +183,8 @@ class OwnerAdministration:
             if set(params) != required:
                 raise AdminProtocolError("bad_params", "Device monitoring parameters are required")
             return await self.service._device_monitor.set_enabled(**params)
+        if method in {"live_smoothing_get", "live_smoothing_set"}:
+            return await self._live_smoothing(method, params)
         if method.startswith("configuration_"):
             return await self._configuration(method, params)
         if method == "camera_privacy_list":
@@ -334,11 +341,13 @@ class OwnerAdministration:
         except AdminProtocolError:
             saved = {"saved": {"mode": "unavailable"}, "restart_required": True}
             runtime["configuration_available"] = False
+        smoothing = await self._live_smoothing("live_smoothing_get", {})
         runtime.update(
             {
                 "mode": self.service.configuration.mode.value,
                 "saved_mode": saved["saved"]["mode"],
-                "restart_required": saved["restart_required"],
+                "restart_required": saved["restart_required"]
+                or smoothing.get("restart_required", False),
                 "account_authenticated": self.service._sessions.active_client is not None
                 and self.service._account_authority_current(),
                 "event_connected": str(self.service._event_state) == "connected",
@@ -350,6 +359,43 @@ class OwnerAdministration:
             "local": local,
             "runtime": runtime,
             "limitations": ["real-ring-apple-not-qualified"],
+        }
+
+    async def _live_smoothing(self, method, params):
+        writing = method == "live_smoothing_set"
+        _only(params, {"expected_revision", "enabled"} if writing else set())
+        applied = self.service.live_smoothing
+        try:
+            if writing:
+                revision = params.get("expected_revision")
+                enabled = params.get("enabled")
+                if (
+                    type(revision) is not int
+                    or not 0 <= revision <= MAX_REVISION
+                    or type(enabled) is not bool
+                ):
+                    raise AdminProtocolError("bad_params", "Invalid live smoothing settings")
+                saved = await owned_thread(
+                    self.live_smoothing.save, LiveSmoothing(revision, enabled)
+                )
+            else:
+                saved = await owned_thread(self.live_smoothing.load)
+        except ConfigurationConflictError as error:
+            raise AdminProtocolError(
+                "configuration_conflict", "Live smoothing changed. Reload before saving."
+            ) from error
+        except ConfigurationError as error:
+            if not writing:
+                return {"available": False, "code": "unreadable", "applied": applied}
+            raise AdminProtocolError(
+                "configuration_unavailable", "Could not confirm live smoothing. Reload to check."
+            ) from error
+        return {
+            "available": True,
+            "revision": saved.revision,
+            "saved": saved.enabled,
+            "applied": applied,
+            "restart_required": saved.enabled != applied,
         }
 
     async def _configuration(self, method, params):

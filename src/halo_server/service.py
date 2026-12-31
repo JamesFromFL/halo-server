@@ -42,7 +42,7 @@ from halo_server.camera_privacy import (
     CameraPrivacyError,
     Preference,
 )
-from halo_server.configuration import ServerConfiguration
+from halo_server.configuration import ConfigurationError, ServerConfiguration
 from halo_server.homekit.bridge import HomeKitBridge
 from halo_server.homekit.controller import HomeKitController
 from halo_server.homekit.controls import (
@@ -270,6 +270,14 @@ class HaloService:
         from halo_server.owner_admin import OwnerAdministration
 
         self._owner_admin = OwnerAdministration(self)
+        # Freeze this once for the daemon lifetime, including adapter restarts.
+        try:
+            self.live_smoothing = self._owner_admin.live_smoothing.load().enabled
+        except ConfigurationError as error:
+            _log.warning(
+                "Cannot read live-smoothing.json (%s). Live smoothing defaults to on.", error
+            )
+            self.live_smoothing = True
         if not self.configuration.compatibility_enabled and (
             plugin_host is not None or rtsp_host is not None
         ):
@@ -381,6 +389,7 @@ class HaloService:
                 self.homekit,
                 self._homekit_backend,
                 resources=homekit_resources,
+                live_smoothing=self.live_smoothing,
                 paths=paths,
                 journal=self._plugin_events,
                 incidents=lambda: {key: value.snapshot() for key, value in self._incidents.items()},
