@@ -398,15 +398,20 @@ variable for subsequently started services. To restore the default, use
 the daemon again. Keep the installed units unchanged. Managed activation
 and rollback reject drop-ins. No pairing changes are needed.
 
-### Optional live smoothing
+### Live video smoothing
 
-Live smoothing is off by default. Only `HALO_LIVE_SMOOTHING=1` in the
-daemon environment enables it. For an idle managed server, set the variable
-with `systemctl --user set-environment HALO_LIVE_SMOOTHING=1` and restart
-`halo-server.service`. To restore normal timing, run
-`systemctl --user unset-environment HALO_LIVE_SMOOTHING` and restart the
-daemon again. Both changes interrupt Halo briefly. This is a temporary
-user-manager setting that can disappear when the user manager restarts.
+In the web console, open **Settings → Live video**, choose **Smooth live
+video** and save. The default is on. If the saved choice differs from the
+running value, Settings shows both. Use **Restart Halo** and confirm when
+ready. Saving alone leaves current and future views unchanged until the
+daemon restarts. The computer can stay on.
+
+Halo reads the setting once per daemon startup. It stores the choice and
+its own revision in the private state file `live-smoothing.json` (0600).
+A missing file means on. If the setting is unreadable, Halo logs a warning,
+leaves the file untouched and starts with smoothing on. Settings reports
+the read error. The operating mode file and reader version are unchanged.
+A rollback to batch 5b ignores this file and defaults to off.
 
 The first picture goes straight to the encoder. Each view learns from its
 own delivery pauses and gradually adds up to 500 ms of live playout delay.

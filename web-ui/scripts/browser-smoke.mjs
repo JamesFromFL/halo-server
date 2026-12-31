@@ -434,6 +434,30 @@ try {
   checks.push(
     'concurrent real configuration save rejects stale revision and preserves draft; reload/save restores original configuration',
   );
+  const smooth = page.getByRole('switch', { name: 'Smooth live video' });
+  const saveSmoothing = page.getByRole('button', { name: 'Save smoothing' });
+  const restartNotice = page.getByText('Smoothing is on. Restart Halo to turn it off.');
+  await smooth.waitFor();
+  assert.ok(await smooth.isChecked());
+  const modeBeforeSmoothing = await readApi('configuration');
+  await smooth.uncheck();
+  await saveSmoothing.click();
+  await restartNotice.waitFor();
+  assert.deepEqual(await readApi('live-smoothing'), {
+    available: true,
+    saved: false,
+    applied: true,
+    revision: 1,
+    restart_required: true,
+  });
+  await smooth.check();
+  await saveSmoothing.click();
+  await restartNotice.waitFor({ state: 'hidden' });
+  await page.getByText('Unsaved smoothing change').waitFor({ state: 'hidden' });
+  assert.equal((await readApi('live-smoothing')).restart_required, false);
+  assert.deepEqual(await readApi('configuration'), modeBeforeSmoothing);
+  assert.ok(!requests.some((r) => r.method === 'POST' && r.path.endsWith('/restart')));
+  checks.push('real smoothing saves and reverts preserve running video and operating mode');
   await page.getByRole('button', { name: 'Change password…', exact: true }).click();
   for (const label of ['Current Halo password', 'New Halo password', 'Repeat new password']) {
     const field = page.getByLabel(label, { exact: true });

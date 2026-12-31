@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_hash": "3c5c3c37aaf1689e05b8ab1f97fc2262c60e2f36c32e59a82ec9f51bc417f28e",
+  "source_hash": "15a4caf7f85e636d43834780ee8861a94ba0c1c890977fede62911d80c777648",
   "source_files": [
     {
       "path": ".prettierignore",
@@ -48,7 +48,7 @@
     },
     {
       "path": "scripts/browser-smoke.mjs",
-      "sha256": "45ec77ba35ada6081d9fc20a9884b3d4026edde31737396e87b2391c7f8647a1"
+      "sha256": "3630eba20b17716458a2dd44b4e150b68a35ec1c7358b388baaa9ad9006d6225"
     },
     {
       "path": "scripts/build-manifest.mjs",
@@ -96,7 +96,7 @@
     },
     {
       "path": "scripts/shell-smoke.mjs",
-      "sha256": "688302198209e266106de794e980b0e9afbf992412a0ff357d23b74b246edf44"
+      "sha256": "b2f0163e54f3b1236b5c619354a662aa44efb1dc19e678fe354412932fde6cea"
     },
     {
       "path": "scripts/upgrade-smoke.mjs",
@@ -145,6 +145,10 @@
     {
       "path": "src/components/LightControls.svelte",
       "sha256": "62cd8e77636eee6434bf6cf0ae1551f327e306125348331f3566e7bb5bf153f9"
+    },
+    {
+      "path": "src/components/LiveSmoothing.svelte",
+      "sha256": "ca9fe5764fb782be232a724bf3c3274bc17ab1f42d196668ca22d2d7ea969e67"
     },
     {
       "path": "src/components/NoncameraDevices.svelte",
@@ -260,7 +264,7 @@
     },
     {
       "path": "src/pages/Settings.svelte",
-      "sha256": "582fb046baa769b17065e5d7a56c14a1e4c92c2586aedf42a0cef2f85045930d"
+      "sha256": "6e6534687ad61d7ad166c54c08a2d9fa858603e5a3e0e43ce540aecdcc64c5f5"
     },
     {
       "path": "src/pages/SignIn.svelte",
@@ -341,12 +345,12 @@
       "sha256": "27b3a540203dab45ee90ade440f4840b513dd2055969a84a9ebccb561fd14799"
     },
     {
-      "path": "assets/index-CokvtHF3.css",
-      "sha256": "ae72a099b645366507d6c4b29b7963f1f3ba17de9f6f3b67c091c160b63970de"
+      "path": "assets/index-BiA1MQNQ.js",
+      "sha256": "023e419d5f259fbc505151af85624bdd619b5709ff948a52d227fcb4ebe2b2c0"
     },
     {
-      "path": "assets/index-CqV6vnYg.js",
-      "sha256": "33cc94c7643b062262b627a6ee0d3f36709a1b8e6540fc20cde935be53086d4f"
+      "path": "assets/index-CokvtHF3.css",
+      "sha256": "ae72a099b645366507d6c4b29b7963f1f3ba17de9f6f3b67c091c160b63970de"
     },
     {
       "path": "halo.png",
@@ -354,7 +358,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "949ddde897f95ddcb43a1f9b35f3d59d140136c41273f82a2ff1e526832fc8ab"
+      "sha256": "29ea77eacdfc0e32ba370c9f7a99db26b0053448000ba66edb392a717da87334"
     }
   ]
 }

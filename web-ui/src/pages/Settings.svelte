@@ -15,6 +15,7 @@
   import Row from '../components/Row.svelte';
   import Confirm from '../components/Confirm.svelte';
   import OperationStatus from '../components/OperationStatus.svelte';
+  import LiveSmoothing from '../components/LiveSmoothing.svelte';
   let {
     snapshot,
     fresh,
@@ -39,6 +40,7 @@
   let appearance = $state(readAppearance());
   let configuration = $state<ConfigurationView | null>(null);
   let draft = $state<Configuration | null>(null);
+  let smoothingDraft = $state<boolean | null>(null);
   let access = $state<Record<string, unknown> | null>(null);
   let restart = $state<{
     available: boolean;
@@ -69,9 +71,10 @@
   let destroyed = false;
   let loadSerial = 0;
   let challengeGeneration = 0;
-  const dirty = $derived(
+  const configurationDirty = $derived(
     !!draft && !!configuration && JSON.stringify(draft) !== JSON.stringify(configuration.saved),
   );
+  const dirty = $derived(configurationDirty || smoothingDraft !== null);
   const unsettled = $derived(operation?.status === 'pending' || operation?.status === 'unknown');
   const challengeRemaining = $derived(
     challenge ? Math.max(0, Math.ceil((deadline - now) / 1000)) : 0,
@@ -669,19 +672,28 @@
         </div>{/if}
     </div>
     <div class="actions">
-      <button class="primary" disabled={!dirty || busy || !fresh || unsettled}>Save settings</button
+      <button class="primary" disabled={!configurationDirty || busy || !fresh || unsettled}
+        >Save settings</button
       ><button
         type="button"
         disabled={busy || loading}
         onclick={() => {
-          if (dirty) confirmation = 'discard';
+          if (configurationDirty) confirmation = 'discard';
           else void load();
         }}>Reload saved settings</button
-      >{#if dirty}<span class="status warning">Unsaved changes</span>{/if}
+      >{#if configurationDirty}<span class="status warning">Unsaved changes</span>{/if}
     </div>
   </form>{:else}<div class="notice">
     Server settings are unavailable while the owner connection is down.
   </div>{/if}
+<LiveSmoothing
+  {fresh}
+  {unsettled}
+  bootId={snapshot?.state?.daemon.boot_id}
+  restarted={restartOperation?.status === 'completed'}
+  bind:busy
+  bind:draft={smoothingDraft}
+/>
 <h3>Recovery</h3>
 <div class="group">
   <Row

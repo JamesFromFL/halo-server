@@ -82,6 +82,9 @@ const configuration = {
   rtsp_host: '127.0.0.1',
   rtsp_port: 18554,
 };
+let smoothing = { available: false, code: 'unsupported' };
+let pendingId;
+const smoothingIds = new Set();
 let session = {
   authenticated: true,
   setup_required: false,
@@ -142,10 +145,38 @@ await context.route('**/*', async (route) => {
           },
         },
       });
+    } else if (path === 'live-smoothing') {
+      const { operation_id, expected_revision, enabled } = request.postDataJSON();
+      assert.equal(typeof operation_id, 'string');
+      assert.ok(!smoothingIds.has(operation_id));
+      smoothingIds.add(operation_id);
+      assert.equal(enabled, smoothingIds.size === 3);
+      assert.equal(expected_revision, smoothingIds.size - 1);
+      if (expected_revision !== smoothing.revision)
+        return route.fulfill({
+          json: {
+            ok: true,
+            result: { operation_id, status: 'rejected', code: 'configuration_conflict' },
+          },
+        });
+      smoothing = {
+        ...smoothing,
+        saved: enabled,
+        revision: expected_revision + 1,
+        restart_required: true,
+      };
+      if (enabled) {
+        pendingId = operation_id;
+        return route.fulfill({ json: { ok: true, result: { operation_id, status: 'pending' } } });
+      }
+      return route.fulfill({
+        json: { ok: true, result: { operation_id, status: 'completed', result: smoothing } },
+      });
     } else if (path === 'reauth') {
       session = { ...session, csrf_token: 'fixture-reauth', session_id: 'reauth-session' };
     } else if (path === 'restart') {
       assert.equal(request.postDataJSON().expected_revision, 7);
+      smoothing = { ...smoothing, applied: smoothing.saved, restart_required: false };
       return route.fulfill({ json: { ok: true, result: { status: 'completed' } } });
     } else if (path === 'ring/resume') {
       assert.deepEqual(request.postDataJSON(), { challenge_id: 'fixture-challenge' });
@@ -198,6 +229,9 @@ await context.route('**/*', async (route) => {
     result = state;
   } else if (path === 'configuration')
     result = { saved: configuration, applied: configuration, restart_required: false };
+  else if (path === 'live-smoothing') result = smoothing;
+  else if (pendingId && path === `operations/${pendingId}`)
+    result = { operation_id: pendingId, status: 'completed', result: smoothing };
   else if (path === 'access') result = { canonical_url: origin, lan_enabled: false };
   else if (path === 'restart') result = { available: true, code: null, selection_revision: 7 };
   else if (path === 'sessions')
@@ -302,6 +336,80 @@ try {
 
   await navigate('settings');
   await page.getByRole('button', { name: 'Reload saved settings', exact: true }).waitFor();
+  const smooth = page.getByRole('switch', { name: 'Smooth live video', exact: true });
+  const saveSmoothing = page.getByRole('button', { name: 'Save smoothing', exact: true });
+  const reloadSmoothing = page.getByRole('button', { name: 'Reload smoothing', exact: true });
+  await page
+    .getByText('This version of Halo does not support live smoothing.')
+    .waitFor({ timeout: 5000 });
+  assert.equal(await smooth.count(), 0);
+  assert.ok(await page.getByLabel('Operating mode').isEnabled());
+  smoothing = { available: false, code: 'unreadable', applied: true };
+  await reloadSmoothing.click();
+  await page
+    .getByText('Halo could not read the saved smoothing setting.', { exact: false })
+    .waitFor();
+  assert.equal(await smooth.count(), 0);
+  smoothing = { available: true, saved: true, applied: true, revision: 0, restart_required: false };
+  await reloadSmoothing.click();
+  await smooth.waitFor();
+  assert.equal(await smooth.isChecked(), true);
+  assert.equal(await saveSmoothing.isDisabled(), true);
+  checks.push('older daemons and unreadable smoothing settings leave the mode controls usable');
+
+  await smooth.press('Space');
+  assert.equal(await smooth.isChecked(), false);
+  const dialog = page.waitForEvent('dialog');
+  await page.evaluate(() => {
+    location.hash = '/overview';
+  });
+  await (await dialog).dismiss();
+  await page.waitForURL('**/#/settings');
+  assert.equal(await smooth.isChecked(), false);
+  assert.ok(await page.getByRole('button', { name: 'Save settings', exact: true }).isDisabled());
+  await page.getByLabel('Operating mode').selectOption('ring-only');
+  smoothing.revision++;
+  await saveSmoothing.click();
+  await page.getByText('Live smoothing changed in another session.', { exact: false }).waitFor();
+  assert.equal(await smooth.isChecked(), false);
+  page.once('dialog', (dialog) => dialog.accept());
+  await reloadSmoothing.click();
+  await page.waitForFunction(() => document.querySelector('input[role="switch"]')?.checked);
+  assert.equal(await page.getByLabel('Operating mode').inputValue(), 'ring-only');
+  await page.getByLabel('Operating mode').selectOption('dual');
+  checks.push(
+    'keyboard access, guard, revision conflict and independent draft recovery for smoothing',
+  );
+
+  await smooth.uncheck();
+  await saveSmoothing.click();
+  const pending = page.getByText('Smoothing is on. Restart Halo to turn it off.');
+  await pending.waitFor();
+  assert.ok(await saveSmoothing.isDisabled());
+  assert.equal(
+    await page
+      .getByText('Saved settings differ from the running server.', { exact: false })
+      .count(),
+    0,
+  );
+  assert.deepEqual(writes, ['live-smoothing', 'live-smoothing']);
+  await page.locator('.toast').waitFor({ state: 'hidden' });
+  for (const [width, height] of [
+    [1440, 720],
+    [390, 844],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await page.getByRole('heading', { name: 'Live video', exact: true }).evaluate((el) => {
+      window.scrollBy(0, el.getBoundingClientRect().top - 77);
+    });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await page.screenshot({ path: `${output}/smoothing-${width}.png` });
+  }
+  checks.push(
+    'saving smoothing shows the running value and pending restart without issuing other commands',
+  );
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.evaluate(() => window.__shellFeeds.at(-1).push());
   await page.evaluate(() => {
     window.__delayConfiguration = true;
   });
@@ -344,8 +452,19 @@ try {
   assert.ok(!writes.includes('restart'));
   await page.getByRole('button', { name: 'Confirm', exact: true }).click();
   await page.getByText('Restart: completed', { exact: true }).waitFor();
+  await pending.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => !document.querySelector('input[role="switch"]')?.disabled);
+  assert.equal(await smooth.isChecked(), false);
   assert.deepEqual(writes.slice(-2), ['reauth', 'restart']);
   checks.push('mobile restart waits for reauthentication and uses the original selection revision');
+  await smooth.check();
+  await saveSmoothing.click();
+  await page.getByRole('button', { name: 'Check outcome', exact: true }).click();
+  await page.getByText('Smoothing is off. Restart Halo to turn it on.').waitFor();
+  assert.equal(await smooth.isChecked(), true);
+  assert.equal(writes.filter((path) => path === 'live-smoothing').length, 3);
+  assert.equal(writes.filter((path) => path === 'restart').length, 1);
+  checks.push('a pending smoothing receipt can be checked without sending another save or restart');
   await page.getByRole('button', { name: 'Connect account…', exact: true }).click();
   await page.getByLabel('Ring email', { exact: true }).fill('fixture@example.invalid');
   await page.getByLabel('Ring password', { exact: true }).fill('synthetic-ring-password');
