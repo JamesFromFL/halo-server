@@ -7,6 +7,7 @@ import struct
 import pylibsrtp
 import pytest
 from test_homekit_audio_live_edge import drain, observe_audio_clock, setup, source
+from test_homekit_audio_timing import make_track
 
 from halo_server.media import homekit_audio
 from halo_server.media.homekit_audio import (
@@ -195,6 +196,53 @@ async def test_retention_uses_original_receipt_without_adding_playout_delay(monk
             )
             assert decoder.unprotect(context.sent[0][1])[12:] == unit(0).payload
             assert values["output_stale_samples"] == 0
+    finally:
+        await track.close()
+
+
+@pytest.mark.asyncio
+async def test_expiry_after_srtp_numbering_consumes_one_index_and_sends_no_packet(monkeypatch):
+    now = [100.0]
+    track = make_track(monkeypatch, now)
+    track.config = AudioConfiguration(24000, 20, "cbr", 24)
+    track._sequence = 65534
+    sent = []
+
+    def send(packet):
+        sent.append(int.from_bytes(packet[2:4], "big"))
+        return len(packet)
+
+    track.socket.send = send
+    original_send = track._send
+
+    async def expire_before_send(packet, **options):
+        assert int.from_bytes(packet[2:4], "big") == 65535
+        assert track._sequence == 0
+        assert now[0] < options["fresh_until"] == 100 + MAX_AUDIO_AGE
+        now[0] = options["fresh_until"] + 0.001
+        return await original_send(packet, **options)
+
+    try:
+        await queue(track, 2)
+        await track._send_output(track._outputs[0])
+        assert sent == [65534]
+        now[0] += 0.02
+        # Advance only after protection. Exercise the real final freshness check.
+        with monkeypatch.context() as patch:
+            patch.setattr(track, "_send", expire_before_send)
+            await drain(track)
+        assert sent == [65534] and track.sent_packets == 1
+        assert track._sequence == 0
+
+        await track._audio_outputs((unit(2),), source(1, now[0]))
+        await drain(track)
+        assert sent == [65534, 0] and track._sequence == 1
+        values = track.diagnostics()["metrics"]["counters"]
+        assert values["output_generated_packets"] == 3
+        assert values["output_sent_packets"] == track.sent_packets == 2
+        assert values["output_send_fenced_packets"] == 1
+        assert values["output_send_fenced_samples"] == 960
+        assert values["output_stale_packets"] == values["output_unfinished_packets"] == 0
     finally:
         await track.close()
 

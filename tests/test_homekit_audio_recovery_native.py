@@ -90,6 +90,23 @@ async def test_native_live_reuses_bursts_without_reset_discard_cascade(arrival):
     queued = asyncio.Queue()
     adapters, received, failures = [], [], []
     key, salt = b"A" * 16, b"S" * 14
+    numbered, sent = [], []
+
+    class MeasuredTrack(AudioTrack):
+        async def _send(self, packet, **options):
+            delivered = await super()._send(packet, **options)
+            if "fresh_until" in options:  # RTP only, not sender reports
+                sequence = int.from_bytes(packet[2:4], "big")
+                numbered.append(sequence)
+                if delivered:
+                    sent.append(sequence)
+                else:
+                    # With a fixed epoch and generation, only expiry can reject
+                    # a protected packet on this loopback track.
+                    assert options["epoch"] == self._current_epoch()
+                    assert options["generation"] == self._delivery_generation
+                    assert self._clock() > options["fresh_until"]
+            return delivered
 
     class MeasuredAdapter(AudioAdapter):
         """Test-only logical timeline ledger, not a resampler support claim."""
@@ -124,7 +141,7 @@ async def test_native_live_reuses_bursts_without_reset_discard_cascade(arrival):
                 packets = ()
             return SimpleNamespace(packets=packets, capture_epoch=1, resynchronized=False)
 
-    track = AudioTrack(
+    track = MeasuredTrack(
         AudioEndpointRequest(receiver.getsockname()[1], key, salt),
         bind=("127.0.0.1", 0),
         endpoint=receiver.getsockname(),
@@ -141,6 +158,7 @@ async def test_native_live_reuses_bursts_without_reset_discard_cascade(arrival):
         last_feedback=time.monotonic,
         adapter_factory=factory,
     )
+    first_sequence = track._sequence
     decoder = pylibsrtp.Session(
         pylibsrtp.Policy(
             key=key + salt,
@@ -241,10 +259,14 @@ async def test_native_live_reuses_bursts_without_reset_discard_cascade(arrival):
         assert maximum["retained_output_packets"] <= 32
         assert maximum["retained_output_bytes"] <= 40 * 1024
         assert all(parse_opus(packet.payload).duration_samples == 960 for packet in received)
-        assert all(
-            (b.sequence_number - a.sequence_number) & 65535 == 1
-            for a, b in zip(received, received[1:], strict=False)
-        )
+        # SRTP consumes the index even if the final freshness check rejects it.
+        # Check every index, then match the exact survivors to the wire in order.
+        assert numbered == [(first_sequence + i) & 65535 for i in range(len(numbered))]
+        assert track._sequence == (first_sequence + len(numbered)) & 65535
+        assert [packet.sequence_number for packet in received] == sent
+        assert len(numbered) - len(sent) == values["output_send_fenced_packets"]
+        if arrival != "1200ms_burst":
+            assert numbered == sent
         steps = [
             (b.timestamp - a.timestamp) & 0xFFFFFFFF
             for a, b in zip(received, received[1:], strict=False)
