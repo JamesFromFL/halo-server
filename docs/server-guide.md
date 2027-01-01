@@ -156,8 +156,11 @@ macOS compatibility work uses Homebrew `gstreamer` and matching Python with
 
 A managed archive includes Python dependencies, production adapter, web assets
 and official Node runtime. It supports `homekit` and `ring-only`, without bundled
-GStreamer RTSP. It is **not a portable Linux binary**: interpreter, ABI and library
-hashes must match the qualified host. An OS update may require a rebuilt archive.
+GStreamer RTSP. The archive requires a compatible host. Release file hashes,
+the Python interpreter path and the Python ABI must match. If an OS update
+changes the hash of the host interpreter or a host library, Halo logs a warning
+and checks imports and codecs before continuing. A failed check may require a
+rebuilt archive.
 
 Obtain the archive and receipt through a trusted channel. Verify its SHA-256
 before executing the installer. A checksum from the same untrusted download
@@ -233,8 +236,9 @@ or request snapshots. The [web guide](web-interface.md) covers TLS and sessions.
 
 ## Connect to Apple Home
 
-In **Settings → Ring account**, choose **Connect Ring** and complete Ring login
-and verification privately. `halo-server tui` also supports two-factor login.
+In **Settings → Ring account**, choose **Connect account…** to open the sign-in
+form. Enter your Ring credentials, choose **Connect Ring** and complete any
+verification privately. `halo-server tui` also supports two-factor login.
 Keep an existing connected account during upgrades. Halo owns one active Ring
 session; identities/preferences/control grants are scoped to that account.
 
@@ -446,7 +450,8 @@ uncertain, check the current camera state first.
 | Owner web | HTTPS TCP **18444**, initially `127.0.0.1` | LAN binding explicit |
 | Owner administration | Unix socket `admin.sock` | Same local user |
 | HomeKit discovery | mDNS/Bonjour | Reachable controller/home hub LAN |
-| HomeKit accessory/HDS | Dynamic TCP ports | No fixed `51826` setting |
+| HomeKit accessories | Stable preferred TCP port per camera and bridge | Halo tries another port if the preferred one is unavailable |
+| HomeKit Data Stream (HDS) | Dynamic TCP port | Reachable controller/home hub path |
 | HomeKit media | Negotiated UDP/SRTP | Reachable controller/home hub path |
 | Compatibility API | `127.0.0.1:18443` HTTP/WebSocket | Authenticated loopback |
 | Compatibility RTSP | `127.0.0.1:18554` | Digest-authenticated loopback |
@@ -489,10 +494,12 @@ and let controls settle. Use the current selection revision:
   --expected-revision CURRENT_REVISION
 ```
 
-Activation retires daemon/web owners before switching code and preserves enabled/
-active states separately. Inspect/wait on busy work; never delete locks or edit
-immutable releases. `halo-release rollback --expected-revision CURRENT_REVISION`
-selects compatible previous code with current data; minimum reader versions still
+Activation stops the daemon and web service before switching code. It preserves
+each service's startup setting and restarts services that were running. It also
+tries to start a failed service or an enabled but inactive daemon. Wait for busy
+work to finish. Never delete locks or edit immutable releases.
+`halo-release rollback --expected-revision CURRENT_REVISION`
+selects compatible previous code with current data. Minimum reader versions still
 apply. Follow the [activation guide](managed-release-activation.md).
 
 For source updates, stop daemon/companion, update source, repeat locked dependency
